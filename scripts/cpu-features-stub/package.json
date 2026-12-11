@@ -1,0 +1,8 @@
+{
+  "name": "cpu-features",
+  "version": "0.0.99",
+  "description": "Pure-JS stub so ssh2's optional native CPU detector is not bundled by bb plugin build.",
+  "main": "index.js",
+  "license": "MIT",
+  "private": true
+}

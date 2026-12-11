@@ -1,0 +1,86 @@
+// SSH FS config helpers: host validation and ssh2 connection options.
+import { existsSync, readFileSync } from "node:fs";
+import type { ConnectConfig } from "ssh2";
+import {
+  secretsSchema,
+  type ConfigSecrets,
+  type SshFsConfig,
+} from "../contract";
+import { validateConfigList } from "./connection-file";
+import { normalizeRoot } from "./paths";
+
+/**
+ * Full ssh2 options for one config, with secrets applied. The SSH username
+ * always comes from the `user` field — `host` is the host only.
+ */
+export function sshConnectConfig(
+  config: SshFsConfig,
+  secrets: ConfigSecrets,
+): ConnectConfig {
+  const user = config.user;
+  if (!user) throw new Error(`No SSH user for "${config.host}" (set "user" in the config)`);
+  const secret = secrets[config.name] ?? {};
+
+  const options: ConnectConfig = {
+    host: config.host,
+    port: config.port ?? 22,
+    username: user,
+    readyTimeout: 10_000,
+    // Detect a silently dead transport (Wi-Fi drop, NAT timeout) instead of
+    // hanging on a zombie socket forever: send a keepalive every 15 s and give
+    // up after 3 unanswered ones (~45 s). Without this, ssh2 waits on TCP
+    // retransmits for minutes and the mount still reads as "connected".
+    keepaliveInterval: 15_000,
+    keepaliveCountMax: 3,
+  };
+
+  // Explicit credentials win: keyPath/password auth, else ssh-agent (the
+  // vscode-sshfs default). Mixing agent + password makes ssh2 attempt the
+  // agent first and fail confusingly when it holds no matching key.
+  if (config.keyPath) {
+    const path = config.keyPath.replace(/^~(?=\/|$)/, process.env.HOME ?? "");
+    if (!existsSync(path)) throw new Error(`Private key not found: ${config.keyPath}`);
+    options.privateKey = readFileSync(path);
+    if (secret.passphrase) options.passphrase = secret.passphrase;
+  } else if (secret.password) {
+    options.password = secret.password;
+  } else {
+    options.agent = process.env.SSH_AUTH_SOCK;
+  }
+  return options;
+}
+
+/** Validate a full config list; throws with a readable first problem. */
+export function validateConfigs(configs: unknown): SshFsConfig[] {
+  return validateConfigList(configs);
+}
+
+/** Parse the secret JSON setting into a typed map. */
+export function parseSecrets(raw: string | undefined): ConfigSecrets {
+  if (!raw || raw.trim() === "") return {};
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw new Error("The secrets setting must be a JSON object");
+  }
+  const parsed = secretsSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new Error(
+      `Invalid secrets: ${parsed.error.issues[0]?.message ?? "bad JSON shape"}`,
+    );
+  }
+  return parsed.data;
+}
+
+/** Normalize a saved config list: default root, stripped empties, stable order. */
+export function normalizeConfigs(configs: SshFsConfig[]): SshFsConfig[] {
+  return configs.map((config) => ({
+    ...config,
+    group: config.group?.trim() || undefined,
+    user: config.user?.trim() || undefined,
+    port: config.port,
+    root: normalizeRoot(config.root),
+    keyPath: config.keyPath?.trim() || undefined,
+  }));
+}

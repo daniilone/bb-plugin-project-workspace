@@ -1,0 +1,46 @@
+import { parseWorkspaceRoute } from "./workspace-route";
+
+export const PROJECT_PICKER_PATH = "projects";
+const locationKey = "project-workspace:workspace-location";
+
+function read(key: string): string | null {
+  try { return window.localStorage.getItem(key); } catch { return null; }
+}
+
+function write(key: string, value: string): void {
+  try { window.localStorage.setItem(key, value); } catch {}
+}
+
+export function workspaceSubPath(subPath: string): string {
+  if (subPath !== "" && subPath !== "/") return subPath;
+  const last = read(locationKey);
+  return last !== null && (last === PROJECT_PICKER_PATH || parseWorkspaceRoute(last) !== null) ? last : subPath;
+}
+
+export function rememberWorkspaceSubPath(subPath: string): void {
+  if (subPath === PROJECT_PICKER_PATH || parseWorkspaceRoute(subPath) !== null) write(locationKey, subPath);
+}
+
+export function readWorkspaceThread(projectId: string): string | undefined {
+  return read(`project-workspace:workspace-thread:${projectId}`) ?? undefined;
+}
+
+export function rememberWorkspaceThread(projectId: string, threadId: string): void {
+  write(`project-workspace:workspace-thread:${projectId}`, threadId);
+}
+
+export function readWorkspaceFolders(projectId: string): Record<string, string> {
+  try {
+    const saved: unknown = JSON.parse(read(`project-workspace:workspace-folders:${projectId}`) ?? "{}");
+    if (saved === null || typeof saved !== "object" || Array.isArray(saved)) return {};
+    return Object.fromEntries(Object.entries(saved).filter((entry): entry is [string, string] =>
+      typeof entry[1] === "string" && entry[1].split("/").every((part) => part !== ".." && part !== "."),
+    ));
+  } catch {
+    return {};
+  }
+}
+
+export function rememberWorkspaceFolder(projectId: string, key: string, path: string): void {
+  write(`project-workspace:workspace-folders:${projectId}`, JSON.stringify({ ...readWorkspaceFolders(projectId), [key]: path }));
+}
