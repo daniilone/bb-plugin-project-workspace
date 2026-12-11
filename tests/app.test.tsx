@@ -12,7 +12,7 @@ import type * as SdkApp from "@get-bb/plugin-sdk/app";
 import { rpcContract } from "../contract";
 import type { FsEntry, SshFsConfig } from "../contract";
 import { RemoteFileEditor } from "../components/file-editor";
-import { WorkspacePage } from "../components/workspace-page";
+import { WorkspacePage, WorkspaceSidebar } from "../components/workspace-page";
 import { getDirtyDraft, resetDraftStore, setDirtyDraft } from "../components/draft-store";
 import { resetSessionStore, markMountConnected } from "../components/session-store";
 import { resetUploadStore } from "../components/upload-store";
@@ -123,6 +123,14 @@ const PROD_VIEW = {
 };
 
 describe("SSH connections page", () => {
+  it("puts Threads before Files in the project sidebar", () => {
+    const slot = renderSlot({ component: WorkspaceSidebar }, { subPath: "project/proj_main" });
+
+    const sidebar = within(screen.getByRole("navigation", { name: "Project navigation" }));
+    expect(sidebar.getAllByRole("button").map((button) => button.textContent)).toEqual(["Threads", "Files"]);
+    slot.lifecycle.unmount();
+  });
+
   it("opens project threads, edits local files, and transfers matching paths", async () => {
     const makeResponse = globalThis.Response;
     const localFile = {
@@ -157,7 +165,13 @@ describe("SSH connections page", () => {
     vi.stubGlobal("showDirectoryPicker", pickFolder);
     vi.stubGlobal("fetch", fetchTransfer);
     vi.stubGlobal("crypto", webcrypto);
+    let newThreadCreated = false;
+    const spawnThread = vi.fn(async () => {
+      newThreadCreated = true;
+      return { id: "thr_workspace" } as never;
+    });
     const listThreads = vi.fn(async ({ projectId }: { projectId?: string }) => [
+      ...(newThreadCreated && projectId === "proj_main" ? [{ id: "thr_workspace", title: "Workspace discussion", titleFallback: null }] : []),
       { id: projectId === "proj_main" ? "thr_demo" : "thr_other", title: projectId === "proj_main" ? "Project discussion" : "Other discussion", titleFallback: null },
     ] as never);
     const connectCalls: string[] = [];
@@ -169,8 +183,7 @@ describe("SSH connections page", () => {
             { id: "proj_main", name: "Main site" },
             { id: "proj_other", name: "Other site" },
           ] as never,
-          get: async ({ projectId }) => ({ id: projectId, name: projectId === "proj_main" ? "Main site" : "Other site" }) as never,
-        }, threads: { list: listThreads } },
+        }, threads: { list: listThreads, spawn: spawnThread } },
         rpc: {
           configs_list: () => ({ configs: [
             { ...PROD_VIEW, connected },
@@ -252,9 +265,12 @@ describe("SSH connections page", () => {
     projectSettings.set("proj_main", { mount: "prod", activeMapping: "", mappings: [] });
     let slot = renderSlot(app.navPanels[1]!, { subPath: "" }, options);
     fireEvent.click(await screen.findByRole("button", { name: "Main site" }));
-    expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "project/proj_main" } });
+    expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "project/proj_main/threads" } });
     expect(screen.getByRole("button", { name: "Other site" })).toBeTruthy();
     expect(screen.queryByRole("region", { name: "Local files" })).toBeNull();
+    slot.lifecycle.rerender(<WorkspacePage subPath="project/proj_main/threads" />);
+    expect(await screen.findByRole("button", { name: "Project discussion" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Files" }));
     slot.lifecycle.rerender(<WorkspacePage subPath="project/proj_main" />);
     expect(await screen.findByRole("heading", { name: "Main site" })).toBeTruthy();
     expect(screen.queryByText("Other site")).toBeNull();
@@ -457,6 +473,7 @@ describe("SSH connections page", () => {
     fireEvent.click(server.getByTitle("Open sub"));
     fireEvent.click(screen.getByRole("button", { name: "Threads" }));
     fireEvent.click(await screen.findByRole("button", { name: "Project discussion" }));
+    expect(screen.queryByRole("button", { name: "SSH connection" })).toBeNull();
     expect((await screen.findByTestId("bb-thread-chat")).getAttribute("data-thread-id")).toBe("thr_demo");
     expect(listThreads).toHaveBeenCalledWith(expect.objectContaining({ projectId: "proj_main" }));
 
@@ -469,13 +486,42 @@ describe("SSH connections page", () => {
     expect(slot.navigateCalls).toContainEqual({
       method: "toPluginPanel", path: "workspace", options: { subPath: "project/proj_main/threads", replace: true },
     });
+    const navigationBeforeCompose = slot.navigateCalls.length;
+    const threadPanel = within(screen.getByRole("region", { name: "Project threads" }));
+    fireEvent.click(threadPanel.getByRole("button", { name: "New thread" }));
+    expect(threadPanel.getByTestId("bb-new-thread-composer").getAttribute("data-default-project-id")).toBe("proj_main");
+    expect(slot.navigateCalls).toHaveLength(navigationBeforeCompose);
+    fireEvent.click(threadPanel.getByRole("button", { name: "Cancel" }));
+    expect(threadPanel.getByTestId("bb-thread-chat").getAttribute("data-thread-id")).toBe("thr_demo");
+    fireEvent.click(threadPanel.getByRole("button", { name: "New thread" }));
+    fireEvent.change(threadPanel.getByTestId("bb-new-thread-composer-input"), { target: { value: "Inspect the project" } });
+    fireEvent.click(threadPanel.getByRole("button", { name: "Start thread" }));
+    expect(spawnThread).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      projectId: "proj_main",
+      input: [{ type: "text", text: "Inspect the project", mentions: [] }],
+    }));
+    const newThreadPath = "project/proj_main/thread/thr_workspace";
+    await waitFor(() => expect(slot.navigateCalls.slice(navigationBeforeCompose)).toEqual([
+      { method: "toPluginPanel", path: "workspace", options: { subPath: newThreadPath } },
+    ]));
+    slot.lifecycle.rerender(<WorkspacePage subPath={newThreadPath} />);
+    expect(screen.getByTestId("bb-thread-chat").getAttribute("data-thread-id")).toBe("thr_workspace");
+    expect((await screen.findByRole("button", { name: "Workspace discussion" })).getAttribute("aria-current")).toBe("true");
     fireEvent.click(screen.getByRole("button", { name: "Files" }));
+    slot.lifecycle.rerender(<WorkspacePage subPath="project/proj_main" />);
     expect(await screen.findByTitle("Compare server-only.txt")).toBeTruthy();
+    const sshConnection = screen.getByRole("button", { name: "SSH connection" });
+    expect(sshConnection.parentElement?.contains(screen.getByRole("button", { name: "Add mapping" }))).toBe(true);
 
-    fireEvent.click(screen.getByRole("button", { name: "Back to projects" }));
+    expect(screen.queryByRole("button", { name: "Back to projects" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Open project" }));
     expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "projects" } });
     slot.lifecycle.rerender(<WorkspacePage subPath="projects" />);
-    expect(await screen.findByRole("button", { name: "Other site" })).toBeTruthy();
+    const picker = within(screen.getByRole("list", { name: "Projects" }));
+    expect(screen.getByRole("navigation", { name: "Open projects" })).toBeTruthy();
+    fireEvent.click(picker.getByRole("button", { name: "Other site" }));
+    const otherThreadsPath = "project/proj_other/threads";
+    expect(slot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: otherThreadsPath } });
     expect(screen.queryByTestId("bb-thread-chat")).toBeNull();
 
     projectSettings.set("proj_other", {
@@ -483,19 +529,54 @@ describe("SSH connections page", () => {
       activeMapping: "other-mapping",
       mappings: [{ id: "other-mapping", name: "Other folder", remoteRoot: "other" }],
     });
+    slot.lifecycle.rerender(<WorkspacePage subPath={otherThreadsPath} />);
+    expect(await screen.findByRole("button", { name: "Other discussion" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Files" }));
     slot.lifecycle.rerender(<WorkspacePage subPath="project/proj_other" />);
     expect(await screen.findByRole("heading", { name: "Other site" })).toBeTruthy();
     fireEvent.click(await screen.findByTitle("Open other"));
     expect(await screen.findByText("other-only.txt")).toBeTruthy();
-    expect(screen.queryByText("Main site")).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Main site" })).toBeNull();
     expect(screen.queryByText("Project discussion")).toBeNull();
     expect(screen.queryByRole("option", { name: "Website" })).toBeNull();
     expect(screen.queryByText("remote.txt")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Threads" }));
     expect(await screen.findByRole("button", { name: "Other discussion" })).toBeTruthy();
     expect(screen.queryByText("Project discussion")).toBeNull();
+    slot.lifecycle.rerender(<WorkspacePage subPath={otherThreadsPath} />);
+    let openProjects = within(screen.getByRole("navigation", { name: "Open projects" }));
+    expect(within(openProjects.getByRole("list")).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "Main site", "Other site", "Open project",
+    ]);
+    expect(openProjects.getByRole("button", { name: "Other site" }).getAttribute("aria-current")).toBe("page");
+    fireEvent.click(openProjects.getByRole("button", { name: "Main site" }));
+    expect(slot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "project/proj_main" } });
     slot.lifecycle.rerender(<WorkspacePage subPath="project/proj_main" />);
     expect(await screen.findByRole("option", { name: "Website" })).toBeTruthy();
+    fireEvent.click(openProjects.getByRole("button", { name: "Other site" }));
+    expect(slot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: otherThreadsPath } });
+    slot.lifecycle.rerender(<WorkspacePage subPath={otherThreadsPath} />);
+    slot.lifecycle.unmount();
+
+    slot = renderSlot(app.navPanels[1]!, { subPath: "" }, options);
+    expect(await screen.findByRole("button", { name: "Other discussion" })).toBeTruthy();
+    openProjects = within(screen.getByRole("navigation", { name: "Open projects" }));
+    expect(await openProjects.findByRole("button", { name: "Main site" })).toBeTruthy();
+    expect(openProjects.getByRole("button", { name: "Other site" }).getAttribute("aria-current")).toBe("page");
+    const navigationBeforeClose = slot.navigateCalls.length;
+    fireEvent.click(openProjects.getByRole("button", { name: "Close Main site" }));
+    expect(openProjects.queryByRole("button", { name: "Main site" })).toBeNull();
+    expect(slot.navigateCalls).toHaveLength(navigationBeforeClose);
+
+    slot.lifecycle.rerender(<WorkspacePage subPath="project/proj_main" />);
+    fireEvent.click(openProjects.getByRole("button", { name: "Close Main site" }));
+    expect(slot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: otherThreadsPath, replace: true } });
+    slot.lifecycle.rerender(<WorkspacePage subPath={otherThreadsPath} />);
+    fireEvent.click(openProjects.getByRole("button", { name: "Close Other site" }));
+    expect(slot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "projects", replace: true } });
+    slot.lifecycle.rerender(<WorkspacePage subPath="projects" />);
+    expect(screen.queryByRole("navigation", { name: "Open projects" })).toBeNull();
+    expect(screen.getByRole("heading", { name: "Projects" })).toBeTruthy();
     slot.lifecycle.unmount();
   });
 

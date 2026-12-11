@@ -181,13 +181,14 @@ bb project-workspace disconnect prod
 ## Project workspace
 
 Open **Project workspace** from the BB sidebar, or choose **Open project
-workspace** in a thread's action menu. The project picker is a separate
-screen. After picking a project, the workspace sidebar and **Threads**
-and **Files** show that project. Returning from the BB navigation rail
-restores the last project, open section, folders, and selected thread on
-this device. Use **Back to projects** to switch.
+workspace** in a thread's action menu. Use **Open project** to open another
+project in a tab. New tabs start in **Threads**. Select a tab to switch
+projects or click its **×** to close it. Project Workspace remembers open
+tabs, the last section of each tab, folders, and selected threads on this device.
 The Threads view opens the existing BB conversation in the workspace.
-**New thread** opens the native composer for that project.
+**New thread** opens the native composer in the Threads view, with the current
+project selected. After sending the first message, the new conversation opens
+in Project Workspace.
 
 1. In **Files**, open **SSH connection** to create or edit the project's
    connection. Use the separate **SSH connections** page to manage shared

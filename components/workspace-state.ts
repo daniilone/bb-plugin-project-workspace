@@ -2,6 +2,12 @@ import { parseWorkspaceRoute } from "./workspace-route";
 
 export const PROJECT_PICKER_PATH = "projects";
 const locationKey = "project-workspace:workspace-location";
+const tabsKey = "project-workspace:workspace-tabs";
+
+export interface WorkspaceTab {
+  projectId: string;
+  path: string;
+}
 
 function read(key: string): string | null {
   try { return window.localStorage.getItem(key); } catch { return null; }
@@ -19,6 +25,26 @@ export function workspaceSubPath(subPath: string): string {
 
 export function rememberWorkspaceSubPath(subPath: string): void {
   if (subPath === PROJECT_PICKER_PATH || parseWorkspaceRoute(subPath) !== null) write(locationKey, subPath);
+}
+
+export function readWorkspaceTabs(): WorkspaceTab[] {
+  try {
+    const saved: unknown = JSON.parse(read(tabsKey) ?? "[]");
+    if (!Array.isArray(saved)) return [];
+    const tabs = new Map<string, WorkspaceTab>();
+    for (const path of saved) {
+      if (typeof path !== "string") continue;
+      const project = parseWorkspaceRoute(path);
+      if (project !== null) tabs.set(project.id, { projectId: project.id, path });
+    }
+    return [...tabs.values()];
+  } catch {
+    return [];
+  }
+}
+
+export function rememberWorkspaceTabs(tabs: readonly WorkspaceTab[]): void {
+  write(tabsKey, JSON.stringify(tabs.map((tab) => tab.path)));
 }
 
 export function readWorkspaceThread(projectId: string): string | undefined {

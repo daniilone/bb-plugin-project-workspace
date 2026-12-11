@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { ThreadChat, useBbNavigate, useSdk } from "@get-bb/plugin-sdk/app";
+import { experimental_NewThreadComposer as NewThreadComposer, ThreadChat, useBbNavigate, useSdk, type NewThreadRequest } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { errorMessage } from "./utils";
+import { WORKSPACE_PATH } from "./workspace-route";
 import { readWorkspaceThread, rememberWorkspaceThread } from "./workspace-state";
 
 const pageSize = 40;
@@ -12,6 +13,7 @@ export function ProjectThreads({ projectId, initialThread }: { projectId: string
   const navigate = useBbNavigate();
   const [threads, setThreads] = useState<{ id: string; title: string | null; titleFallback: string | null }[]>([]);
   const [selected, setSelected] = useState(() => initialThread ?? readWorkspaceThread(projectId));
+  const [composing, setComposing] = useState(false);
   const [offset, setOffset] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [refresh, setRefresh] = useState(0);
@@ -43,11 +45,16 @@ export function ProjectThreads({ projectId, initialThread }: { projectId: string
     return () => controller.abort();
   }, [sdk, projectId, offset, refresh]);
 
+  const createThread = async (request: NewThreadRequest) => {
+    const thread = await sdk.threads.spawn(request);
+    navigate.toPluginPanel(WORKSPACE_PATH, { subPath: `project/${request.projectId}/thread/${thread.id}` });
+  };
+
   return (
     <section aria-label="Project threads" className="flex min-h-0 flex-1 flex-col @lg:flex-row">
-      <div className="flex min-h-0 shrink-0 flex-col border-b border-border @lg:w-56 @lg:border-b-0 @lg:border-r">
+      <div className="flex min-h-0 shrink-0 flex-col border-b border-border @lg:w-84 @lg:max-w-[50%] @lg:border-b-0 @lg:border-r">
         <div className="flex items-center gap-2 border-b border-border p-2">
-          <Button size="sm" onClick={() => navigate.toCompose({ projectId })}>New thread</Button>
+          <Button size="sm" onClick={() => setComposing(true)}>New thread</Button>
           <Button size="sm" variant="ghost" onClick={() => { setOffset(0); setRefresh((value) => value + 1); }}>Refresh</Button>
         </div>
         <div className="max-h-48 overflow-auto p-2 @lg:max-h-none">
@@ -58,9 +65,9 @@ export function ProjectThreads({ projectId, initialThread }: { projectId: string
             <button
               key={thread.id}
               type="button"
-              aria-current={selected === thread.id ? "true" : undefined}
-              className={cn("block w-full truncate rounded px-2 py-1.5 text-left text-sm hover:bg-accent", selected === thread.id && "bg-accent")}
-              onClick={() => setSelected(thread.id)}
+              aria-current={!composing && selected === thread.id ? "true" : undefined}
+              className={cn("block w-full truncate rounded px-2 py-1.5 text-left text-sm hover:bg-accent", !composing && selected === thread.id && "bg-accent")}
+              onClick={() => { setSelected(thread.id); setComposing(false); }}
             >
               {thread.title ?? thread.titleFallback ?? "Untitled thread"}
             </button>
@@ -69,7 +76,20 @@ export function ProjectThreads({ projectId, initialThread }: { projectId: string
         </div>
       </div>
       <div className="min-h-0 min-w-0 flex-1">
-        {selected === undefined ? <p className="p-4 text-sm text-muted-foreground">Select a thread to open it here.</p> : (
+        {composing ? (
+          <div className="flex h-full min-h-0 flex-col">
+            <div className="flex shrink-0 justify-end p-2">
+              <Button size="sm" variant="ghost" onClick={() => setComposing(false)}>Cancel</Button>
+            </div>
+            <NewThreadComposer
+              defaultProjectId={projectId}
+              draftKey={`project-workspace:new-thread:${projectId}`}
+              focusRequest={1}
+              className="min-h-0 flex-1"
+              onSubmit={createThread}
+            />
+          </div>
+        ) : selected === undefined ? <p className="p-4 text-sm text-muted-foreground">Select a thread to open it here.</p> : (
           <ThreadChat key={selected} threadId={selected} variant="compact" className="h-full" />
         )}
       </div>

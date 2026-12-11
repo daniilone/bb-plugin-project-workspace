@@ -99,7 +99,7 @@ function groupNames(configs: ConfigView[] | null): string[] {
   return groupConfigs(configs ?? []).map((group) => group.name);
 }
 
-export function SshFsPage({ subPath }: { subPath: string }) {
+export function SshFsPage({ subPath, projectName }: { subPath: string; projectName?: string }) {
   const rpc = useRpc<typeof rpcContract>();
   const { configs, error, reload } = useConfigs();
   const sdk = useSdk();
@@ -113,7 +113,6 @@ export function SshFsPage({ subPath }: { subPath: string }) {
   const toast = useWorkspaceToast(project !== null);
   const routeThread = project?.threadId;
   const [workspaceView, setWorkspaceView] = useState<"files" | "threads">(project?.view ?? "files");
-  const [projectName, setProjectName] = useState("");
   const [projectTool, setProjectTool] = useState<{ kind: "editor" | "terminal"; mount: string; path: string; name: string } | null>(null);
   const [bindings, setBindings] = useState(readProjectBindings);
   const workspaceWrites = useRef(new Map<string, number>());
@@ -168,15 +167,6 @@ export function SshFsPage({ subPath }: { subPath: string }) {
     }
     return [...unique.values()];
   }, [statuses, mappings]);
-
-  useEffect(() => {
-    if (fileProject === "") return;
-    const controller = new AbortController();
-    void Promise.resolve().then(() => sdk.projects.get({ projectId: fileProject, signal: controller.signal })).then(({ name }) => {
-      if (!controller.signal.aborted) setProjectName(name);
-    }).catch(() => {});
-    return () => controller.abort();
-  }, [sdk, fileProject]);
 
   const cacheWorkspace = useCallback((id: string, workspace: ProjectFolders) => {
     setBindings((previous) => ({ ...previous, [id]: workspace }));
@@ -1280,11 +1270,7 @@ export function SshFsPage({ subPath }: { subPath: string }) {
           </div>
         ) : (
           <header aria-label="Current project" className="shrink-0 border-b border-border bg-card/40 px-4 py-3">
-            <Button variant="ghost" size="sm" className="-ml-2 h-7 px-2 text-xs text-muted-foreground" onClick={() => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: PROJECT_PICKER_PATH })}>Back to projects</Button>
-            <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
-              <h1 className="min-w-0 break-all text-lg font-semibold">{projectName || "Project workspace"}</h1>
-              <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setConfigDialog(selectedConfig === null ? { mode: "add" } : { mode: "edit", config: selectedConfig })}>SSH connection</Button>
-            </div>
+            <h1 className="min-w-0 truncate text-lg font-semibold" title={projectName}>{projectName ?? "Project workspace"}</h1>
             <nav aria-label="Workspace sections" className="mt-2 flex gap-1">
               <Button variant={workspaceView === "threads" ? "secondary" : "ghost"} aria-pressed={workspaceView === "threads"} size="sm" className="h-7 text-xs" onClick={() => showWorkspaceView("threads")}>Threads</Button>
               <Button variant={workspaceView === "files" ? "secondary" : "ghost"} aria-pressed={workspaceView === "files"} size="sm" className="h-7 text-xs" onClick={() => showWorkspaceView("files")}>Files</Button>
@@ -1293,7 +1279,8 @@ export function SshFsPage({ subPath }: { subPath: string }) {
         )}
         {workspaceView === "threads" && fileProject !== "" ? <ProjectThreads key={`${fileProject}:${routeThread ?? ""}`} projectId={fileProject} initialThread={routeThread} /> : null}
         <div className={cn("flex min-h-0 flex-1 flex-col", workspaceView === "threads" && "hidden")}>
-        {fileProject !== "" ? <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2">
+        {fileProject !== "" && workspaceView === "files" ? <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2">
+          <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setConfigDialog(selectedConfig === null ? { mode: "add" } : { mode: "edit", config: selectedConfig })}>SSH connection</Button>
           {binding !== undefined && binding.mappings.length > 0 ? (
             <label className="flex items-center gap-1.5 text-xs">
               Mapping
@@ -1302,12 +1289,8 @@ export function SshFsPage({ subPath }: { subPath: string }) {
               </select>
             </label>
           ) : null}
-          {fileProject !== "" ? (
-            <>
-              <Button variant="outline" size="sm" className="h-7 text-xs" disabled={selectedConfig === null || comparisonRuleSaving} onClick={() => setMappingDialog("add")}>Add mapping</Button>
-              {mapping === undefined ? null : <Button variant="ghost" size="sm" className="h-7 text-xs" disabled={comparisonRuleSaving} onClick={() => setMappingDialog("edit")}>Edit mapping</Button>}
-            </>
-          ) : null}
+          <Button variant="outline" size="sm" className="h-7 text-xs" disabled={selectedConfig === null || comparisonRuleSaving} onClick={() => setMappingDialog("add")}>Add mapping</Button>
+          {mapping === undefined ? null : <Button variant="ghost" size="sm" className="h-7 text-xs" disabled={comparisonRuleSaving} onClick={() => setMappingDialog("edit")}>Edit mapping</Button>}
           {selectedConfig === null ? null : (
             <div className="flex items-center gap-2 text-xs text-muted-foreground">
               <span>{selectedConfig.host}</span>
