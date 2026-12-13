@@ -1,6 +1,7 @@
 import { parseWorkspaceRoute } from "./workspace-route";
 
 export const PROJECT_PICKER_PATH = "projects";
+export const GLOBAL_AGENTS_PATH = "agent-profiles";
 const locationKey = "project-workspace:workspace-location";
 const tabsKey = "project-workspace:workspace-tabs";
 
@@ -20,11 +21,11 @@ function write(key: string, value: string): void {
 export function workspaceSubPath(subPath: string): string {
   if (subPath !== "" && subPath !== "/") return subPath;
   const last = read(locationKey);
-  return last !== null && (last === PROJECT_PICKER_PATH || parseWorkspaceRoute(last) !== null) ? last : subPath;
+  return last !== null && (last === PROJECT_PICKER_PATH || last === GLOBAL_AGENTS_PATH || parseWorkspaceRoute(last) !== null) ? last : subPath;
 }
 
 export function rememberWorkspaceSubPath(subPath: string): void {
-  if (subPath === PROJECT_PICKER_PATH || parseWorkspaceRoute(subPath) !== null) write(locationKey, subPath);
+  if (subPath === PROJECT_PICKER_PATH || subPath === GLOBAL_AGENTS_PATH || parseWorkspaceRoute(subPath) !== null) write(locationKey, subPath);
 }
 
 export function readWorkspaceTabs(): WorkspaceTab[] {
@@ -51,8 +52,13 @@ export function readWorkspaceThread(projectId: string): string | undefined {
   return read(`project-workspace:workspace-thread:${projectId}`) ?? undefined;
 }
 
-export function rememberWorkspaceThread(projectId: string, threadId: string): void {
-  write(`project-workspace:workspace-thread:${projectId}`, threadId);
+export function rememberWorkspaceThread(projectId: string, threadId: string | undefined): void {
+  const key = `project-workspace:workspace-thread:${projectId}`;
+  if (threadId === undefined) {
+    try { window.localStorage.removeItem(key); } catch {}
+    return;
+  }
+  write(key, threadId);
 }
 
 export function readWorkspaceFolders(projectId: string): Record<string, string> {

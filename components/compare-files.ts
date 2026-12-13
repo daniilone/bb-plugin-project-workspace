@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { MAX_COMPARE_BYTES, type FolderMapping, type FsEntry } from "../contract";
-import { downloadUrl, listLocalDirectory, lookupLocalDirectory, type LocalEntry } from "./local-files";
+import { downloadUrl, listLocalDirectory, lookupLocalDirectory, type LocalEntry, type LocalFolderHandle, type LocalFileHandle } from "./local-files";
 import { mappingPath, mappingRelative } from "./project-folders";
 import { baseName, errorMessage, joinRel, parentRel } from "./utils";
 
@@ -82,7 +82,7 @@ function limitReads(max: number) {
 function createComparison(
   pluginId: string,
   mount: string,
-  localRoot: FileSystemDirectoryHandle,
+  localRoot: LocalFolderHandle,
   remoteRead: ReadRemoteFolder,
   signal: AbortSignal,
   run: ReturnType<typeof limitReads>,
@@ -119,7 +119,7 @@ function createComparison(
   });
   const difference = new Map<string, Promise<ComparisonStatus>>();
 
-  async function compareFile(local: FileSystemFileHandle, path: string, size: number): Promise<ComparisonStatus> {
+  async function compareFile(local: LocalFileHandle, path: string, size: number): Promise<ComparisonStatus> {
     const file = await local.getFile();
     if (file.size !== size) return "changed";
     if (file.size > MAX_COMPARE_BYTES || !crypto.subtle) return "unknown";
@@ -227,7 +227,7 @@ export function useMappedComparison({
 }: {
   pluginId: string;
   mount: string | undefined;
-  localRoot: FileSystemDirectoryHandle | null;
+  localRoot: LocalFolderHandle | null;
   localPaths: readonly string[];
   remotePaths: readonly string[];
   mappings: readonly FolderMapping[];

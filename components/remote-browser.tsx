@@ -29,16 +29,23 @@ import { cn } from "@/lib/utils";
 import { ConfirmDialog } from "./confirm-dialog";
 import { clearDirtyDraft, getDirtyDraft } from "./draft-store";
 import { EmptyState, LoadingState } from "./empty-state";
-import { copyRemoteToLocal, downloadUrl, lookupLocalDirectory } from "./local-files";
+import { copyRemoteToLocal, downloadUrl, lookupLocalDirectory, type LocalFolderHandle } from "./local-files";
 import { ComparisonDot } from "./comparison-dot";
+import { FileTypeIcon, PhpFileTypeIcon } from "./file-type-icon";
+import { isPhpFile, PHP_ICON_READ_BYTES } from "./php-file-kind";
 import { comparisonLabels, matchMapping, type ComparisonStatus } from "./compare-files";
 import { mappingPath } from "./project-folders";
 import { enqueueUploads, getUploads, isActive, subscribeUploads } from "./upload-store";
 import { absoluteRemotePath, errorMessage, formatBytes, formatMtime, formatTerminalTarget, joinRel, parentRel, parsePathInput, segmentsRel } from "./utils";
 
-function EntryIcon({ kind, className }: { kind: FsEntry["kind"]; className?: string }) {
-  const name = kind === "dir" ? "FolderOpen" : kind === "link" ? "Link" : "FileText";
-  return <Icon name={name} className={cn("size-4 shrink-0 text-muted-foreground", className)} />;
+function RemotePhpIcon({ entry, path, readSource }: {
+  entry: FsEntry;
+  path: string;
+  readSource: (path: string) => Promise<string>;
+}) {
+  // A fresh listing invalidates the preview even if the filename is unchanged.
+  const read = useCallback(() => readSource(path), [entry, path, readSource]);
+  return <PhpFileTypeIcon name={entry.name} read={read} />;
 }
 
 /** A small labeled-input dialog used for new file / new folder / rename. */
@@ -138,8 +145,8 @@ export function RemoteBrowser({
   /** Directory to land on at mount (restored from the session store). */
   initialPath?: string;
   onCwdChange?: (cwd: string) => void;
-  localDirectory: FileSystemDirectoryHandle | null;
-  mappedLocalRoot?: FileSystemDirectoryHandle | null;
+  localDirectory: LocalFolderHandle | null;
+  mappedLocalRoot?: LocalFolderHandle | null;
   onLocalCopy: () => void;
   mappings?: readonly FolderMapping[];
   statuses?: ReadonlyMap<string, ComparisonStatus>;
@@ -154,6 +161,10 @@ export function RemoteBrowser({
   const rpc = useRpc<typeof rpcContract>();
   const panel = experimental_useAppPanel();
   const pluginId = experimental_usePluginId();
+  const readPhpSource = useCallback(async (path: string) => {
+    const file = await rpc.call("fs_read", { mount: config.name, path, maxBytes: PHP_ICON_READ_BYTES });
+    return file.content;
+  }, [config.name, rpc]);
 
   type SortKey = "name" | "size" | "mtimeMs";
   type SortDir = "asc" | "desc";
@@ -776,7 +787,9 @@ export function RemoteBrowser({
             }}
             title={isDir ? `Open ${entry.name}` : onCompare && mapped ? `Compare ${entry.name}` : `Edit ${entry.name}`}
           >
-            <EntryIcon kind={entry.kind} />
+            {entry.kind === "file" && entry.size > 0 && entry.size <= PHP_ICON_READ_BYTES && isPhpFile(entry.name)
+              ? <RemotePhpIcon entry={entry} path={path} readSource={readPhpSource} />
+              : <FileTypeIcon kind={entry.kind} name={entry.name} />}
             <span className="truncate">{entry.name}</span>
           </button>
           <ComparisonDot name={entry.name} status={status} onCheck={match?.mapping.localRoot !== undefined && onCheckStatus !== undefined ? () => onCheckStatus(path) : undefined} />

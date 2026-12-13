@@ -1,7 +1,7 @@
 # Project Workspace for BB
 
 Project Workspace brings each BB project's threads, local files, and server
-files into one place. Choose a working folder, connect to a server over SSH,
+files into one place. Open a BB project, connect to a server over SSH,
 and configure which folders to compare and transfer over SFTP.
 
 Based on [SSH FS by mifhud](https://github.com/mifhud/bb-plugin-sshfs), under the
@@ -25,11 +25,12 @@ npm run build
 bb plugin install .
 ```
 
-Open **Project Workspace** in the BB sidebar and choose a project. Use
-**SSH connection** to add a server, **Choose working folder** to grant local
-access, and **Add mapping** to pair a relative local folder with a server folder.
+Open **Project Workspace** in the BB sidebar and choose a project. The **Files**
+tab opens that project’s default source folder on its BB machine. Use **SSH
+connection** to add a server and **Add mapping** to pair a project folder with
+a server folder.
 
-This plugin has its own settings and local folder permissions. If you already
+This plugin has its own connection and mapping settings. If you already
 use SSH FS, set up the connection and mappings in Project Workspace.
 
 ## 1. Add a config
@@ -188,26 +189,85 @@ tabs, the last section of each tab, folders, and selected threads on this device
 The Threads view opens the existing BB conversation in the workspace.
 **New thread** opens the native composer in the Threads view, with the current
 project selected. After sending the first message, the new conversation opens
-in Project Workspace.
+in Project Workspace. When no thread is selected, the composer opens automatically.
+
+Use the row’s **…** button or right-click to open BB’s thread actions, including
+rename, pin, move, read state, archive, and delete. The list shows live statuses,
+pinned threads, and sections for the selected project. Use **Archive** to browse
+and restore archived threads, or **Select** to act on several threads together.
+The title filter applies to the threads loaded in the current view.
+
+Open **Agent profiles → Teams** to configure teams with a lead and workers, each with
+its own provider, model, and instructions. Use **Agent profiles → Coordinators**
+to set up a coordinator with its own model, instructions, and available teams.
+Use **This project** for profiles within one project and **Global library** for profiles
+available across projects. The Projects page also links directly to **Global agent
+profiles**. A global coordinator can use global teams. A project coordinator can
+use both global teams and teams in its own project.
+
+**New team** and **New coordinator** open editable templates. Use **Start blank**
+to fill in the profile yourself. Use **Duplicate** to create a copy, then choose
+where to save it. A coordinator copied to the global library can use existing
+global teams or copies of its linked project teams.
+
+In **Threads**, choose a team or team coordinator before starting a new thread.
+Selecting a profile instructs the agent to delegate every new request,
+including short questions. A team lead assigns work to at least one worker.
+A team coordinator assigns work to at least one available team and uses its
+report in the final answer. Team and worker threads appear under their respective
+parents. Choose **No profile** to remove this instruction from the thread.
+New Codex threads started in Project Workspace look up the active profile before
+each new request. Older Codex sessions can retain their original instructions and
+tool list when resumed. Start a new Project Workspace thread to use profile
+switching in that case.
+
+Open **Team chat** in a team lead or worker thread in Project Workspace to see
+the team's assignments, updates, and results in order, with links to the working
+threads. Each team assigned by a coordinator has its own discussion. The
+ordinary **Thread** view contains the participant's work and is where you can
+continue talking to that agent.
+
+The lead posts a plan and sends the relevant context with each assignment.
+Follow-up instructions and rechecks go to the existing worker thread. Workers
+can read the shared discussion on demand and post progress or blockers without
+starting turns for other participants. Worker outcomes are added when BB reports
+that their thread has settled. The lead records the final team report for the
+coordinator when the workers' assignments have finished.
+
+For an existing thread, use **Agent profile** above the conversation once the thread
+and its assignments have finished their work. Changing the selection keeps the
+thread's provider, model, and history. **Thread info**
+shows BB's related threads, changed files, and environment details for the
+selected conversation. **Open in BB** opens the conversation as a standard BB
+thread page.
+
+Open **Git**, next to **Files**, to select a project checkout, a BB worktree,
+or a repository discovered inside a BB environment. Use **Changes** to inspect
+diffs, stage files or individual hunks, resolve conflicts, and commit. **History**
+shows commits and their patches. **Review** compares against a branch and shares
+Viewed marks with BB. **Git actions** includes sync, rebase, stash, tag, reset,
+and other repository operations.
+
+**Git terminal** opens a BB shell in the selected checkout. It supports the
+Git commands, interactive editors, and credential prompts available on that
+machine. With a connected SSH mapping, **SSH Git terminal** opens in the
+mapped server folder.
 
 1. In **Files**, open **SSH connection** to create or edit the project's
    connection. Use the separate **SSH connections** page to manage shared
    connection settings.
-2. Under **Local files**, choose the project's working folder on this
-   computer.
-3. Click **Add mapping** and fill in **Local folder** and **Server folder**.
-   The local path is relative to the working folder. For example, pair
-   `src/assets` with `public/images`. Use `.` for the working folder
+2. Click **Add mapping** and fill in **Local folder** and **Server folder**.
+   The local path is relative to the project’s source folder. For example, pair
+   `src/assets` with `public/images`. Use `.` for the source folder
    itself. The server path can be relative to the connection root or a
    full path within that root. A project can have several mappings with
-   the same working folder and SSH connection.
+   the same source folder and SSH connection.
 
-BB stores connection assignments and mapping paths on its server. The
-browser keeps access to the local working folder on each device separately.
-Older mappings keep their previously chosen local folder until a relative
-path is set in **Edit mapping**.
+BB stores connection assignments and mapping paths on its server. For older
+mappings that were created by choosing a folder in the browser, set the path
+relative to the project’s source folder in **Edit mapping**.
 
-Browse the local working folder and the SSH root independently. Use the
+Browse the project’s source folder and the SSH root independently. Use the
 chevrons to expand folders in either tree. The server lists folders before
 files in every sort order. Rows outside the mappings have a faint orange
 tint. The dot beside
@@ -225,17 +285,18 @@ shows such exceptions with a leading `!`.
 
 On the local side, Git changes appear in the filename color. Blue marks
 changed tracked files, red marks untracked files, and orange marks ignored
-files. Git status is read from Git metadata inside the permitted working
-folder. Browser file access does not expose Unix permission bits.
+files. Git status is read from metadata inside the project’s source folder.
 
 Click a file and choose **Local** → **Edit local file** to edit in BB. **Save local file** and the
-editor's save shortcut write to the selected folder on disk.
+editor's save shortcut write to the project folder on its BB machine.
 
 Use **Download to project** or **Upload to server** in the file view to copy
 to the exact mapped path. BB asks before replacing an existing file.
 An upload is staged on the server before it replaces an existing file.
-Status checks compare the contents of equally sized files up to 64 MiB. Text preview,
-editing and line diffs support files up to 4 MiB.
+Text preview, editing and line diffs support files up to 4 MiB.
+The project file list follows BB’s directory browser filters. Project reads and
+comparisons use BB’s file API, and downloads into the project are limited to
+25 MiB per file.
 
 ## Constraints
 

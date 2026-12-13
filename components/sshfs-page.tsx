@@ -19,12 +19,17 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import { ProjectThreads } from "./project-threads";
-import { parseWorkspaceRoute, WORKSPACE_PATH } from "./workspace-route";
+import { ProjectAgents } from "./project-agents";
+import { ProjectAiUsagePage } from "./project-ai-usage";
+import { ProjectGit } from "./project-git";
+import { parseWorkspaceRoute, projectViewPath, workspaceViews, type WorkspaceView, WORKSPACE_PATH } from "./workspace-route";
 import { PROJECT_PICKER_PATH, readWorkspaceFolders, rememberWorkspaceFolder, rememberWorkspaceSubPath } from "./workspace-state";
 import { RemoteFileEditor } from "./file-editor";
 import { SshTerminal } from "./ssh-terminal";
-import { LocalBrowser, type LegacyLocalMapping, type SelectedLocalFile } from "./local-browser";
+import type { LocalFileHandle, LocalFolderHandle } from "./local-files";
+import { LocalBrowser, type SelectedLocalFile } from "./local-browser";
 import { FileComparisonDialog, type FileComparisonTarget } from "./file-comparison";
+import { projectSourceId } from "./project-files";
 import { comparisonLabels, matchMapping, setComparisonExcluded, useMappedComparison } from "./compare-files";
 import { FolderMappingDialog, mappingPath, projectWorkspace, readProjectBindings, storeProjectBindings, type FolderMapping } from "./project-folders";
 import { RemoteBrowser } from "./remote-browser";
@@ -104,7 +109,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
   const { configs, error, reload } = useConfigs();
   const sdk = useSdk();
   const pluginId = experimental_usePluginId();
-  const [localDirectory, setLocalDirectory] = useState<FileSystemDirectoryHandle | null>(null);
+  const [localDirectory, setLocalDirectory] = useState<LocalFolderHandle | null>(null);
   const [localRefresh, setLocalRefresh] = useState(0);
   const { projectId } = useBbContext();
   const navigate = useBbNavigate();
@@ -112,7 +117,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
   const fileProject = project?.id ?? "";
   const toast = useWorkspaceToast(project !== null);
   const routeThread = project?.threadId;
-  const [workspaceView, setWorkspaceView] = useState<"files" | "threads">(project?.view ?? "files");
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>(project?.view ?? "files");
   const [projectTool, setProjectTool] = useState<{ kind: "editor" | "terminal"; mount: string; path: string; name: string } | null>(null);
   const [bindings, setBindings] = useState(readProjectBindings);
   const workspaceWrites = useRef(new Map<string, number>());
@@ -125,14 +130,9 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     setProjectFolders((previous) => ({ ...previous, [key]: path }));
     rememberWorkspaceFolder(fileProject, key, path);
   };
-  const [localRoot, setLocalRoot] = useState<FileSystemDirectoryHandle | null>(null);
-  const [legacyLocalRoot, setLegacyLocalRoot] = useState<LegacyLocalMapping | undefined>();
+  const [localRoot, setLocalRoot] = useState<LocalFolderHandle | null>(null);
   const [localPaths, setLocalPaths] = useState<readonly string[]>([]);
   const [remotePaths, setRemotePaths] = useState<readonly string[]>([]);
-  const changeLocalRoot = useCallback((root: FileSystemDirectoryHandle | null, legacy?: LegacyLocalMapping) => {
-    setLocalRoot(root);
-    setLegacyLocalRoot(legacy);
-  }, []);
   const [comparisonTarget, setComparisonTarget] = useState<FileComparisonTarget | null>(null);
   const [filesRefresh, setFilesRefresh] = useState(0);
   const binding = fileProject === "" ? undefined : bindings[fileProject];
@@ -140,12 +140,9 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
   const relativePath = projectFolders.local ?? "";
   const projectCwd = projectFolders.server ?? "";
   const getProjectCwd = useCallback(() => projectCwd, [projectCwd]);
-  const mappings = useMemo(() => {
-    const values = binding?.mappings.map((entry) => entry.localRoot === undefined && entry.id === legacyLocalRoot?.id
-      ? { ...entry, localRoot: legacyLocalRoot.path }
-      : entry) ?? [];
-    return values.sort((a, b) => Number(b.id === binding?.activeMapping) - Number(a.id === binding?.activeMapping));
-  }, [binding, legacyLocalRoot]);
+  const mappings = useMemo(() => [...binding?.mappings ?? []].sort(
+    (a, b) => Number(b.id === binding?.activeMapping) - Number(a.id === binding?.activeMapping),
+  ), [binding]);
   const mount = binding?.mount;
   const readRemoteFolder = useCallback((path: string) => rpc.call("fs_list", { mount: mount!, path: path || "." }), [rpc, mount]);
   const { statuses, ready: canCheck, checkingAll, checkPath, checkAll } = useMappedComparison({
@@ -721,9 +718,9 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     setWorkspaceView(project?.view ?? "files");
   }, [project?.view, routeThread]);
 
-  const showWorkspaceView = (view: "files" | "threads") => {
+  const showWorkspaceView = (view: WorkspaceView) => {
     setWorkspaceView(view);
-    const path = `project/${fileProject}${view === "threads" ? "/threads" : ""}`;
+    const path = projectViewPath(fileProject, view);
     rememberWorkspaceSubPath(path);
     navigate.toPluginPanel(WORKSPACE_PATH, { subPath: path });
   };
@@ -772,13 +769,15 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
 
   const navigateLocal = (next: string) => changeFolder("local", next);
 
-  const openLocalFile = (file: FileSystemFileHandle, path: string) => {
+  const openLocalFile = (file: LocalFileHandle, path: string) => {
     const match = matchMapping(mappings, "local", path);
     const connected = selectedConfig?.connected === true;
     checkPath("local", path);
+    const sourceId = projectSourceId(localRoot);
     setComparisonTarget({
       name: file.name,
       localFile: file,
+      git: sourceId === undefined ? undefined : { projectId: fileProject, sourceId, path },
       localRoot,
       relative: match === undefined ? undefined : path,
       server: match !== undefined && selectedConfig?.connected
@@ -794,8 +793,10 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     if (match === undefined) return false;
     if (entry.kind === "file") checkPath("remote", path);
     const localPath = match.mapping.localRoot === undefined ? undefined : mappingPath(match.mapping.localRoot, match.relative);
+    const sourceId = projectSourceId(localRoot);
     setComparisonTarget({
       name: entry.name,
+      git: sourceId === undefined || localPath === undefined ? undefined : { projectId: fileProject, sourceId, path: localPath },
       localRoot: localPath === undefined ? null : localRoot,
       relative: localPath,
       server: { mount: selectedConfig.name, path },
@@ -1271,14 +1272,20 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
         ) : (
           <header aria-label="Current project" className="shrink-0 border-b border-border bg-card/40 px-4 py-3">
             <h1 className="min-w-0 truncate text-lg font-semibold" title={projectName}>{projectName ?? "Project workspace"}</h1>
-            <nav aria-label="Workspace sections" className="mt-2 flex gap-1">
-              <Button variant={workspaceView === "threads" ? "secondary" : "ghost"} aria-pressed={workspaceView === "threads"} size="sm" className="h-7 text-xs" onClick={() => showWorkspaceView("threads")}>Threads</Button>
-              <Button variant={workspaceView === "files" ? "secondary" : "ghost"} aria-pressed={workspaceView === "files"} size="sm" className="h-7 text-xs" onClick={() => showWorkspaceView("files")}>Files</Button>
+            <nav aria-label="Workspace sections" className="mt-2 flex flex-wrap gap-1">
+              {(Object.keys(workspaceViews) as WorkspaceView[]).map((view) => (
+                <Button key={view} variant={workspaceView === view ? "secondary" : "ghost"} aria-pressed={workspaceView === view} size="sm" className="h-7 text-xs" onClick={() => showWorkspaceView(view)}>{workspaceViews[view]}</Button>
+              ))}
             </nav>
           </header>
         )}
         {workspaceView === "threads" && fileProject !== "" ? <ProjectThreads key={`${fileProject}:${routeThread ?? ""}`} projectId={fileProject} initialThread={routeThread} /> : null}
-        <div className={cn("flex min-h-0 flex-1 flex-col", workspaceView === "threads" && "hidden")}>
+        {workspaceView === "agents" && fileProject !== "" ? <ProjectAgents key={fileProject} projectId={fileProject} /> : null}
+        {workspaceView === "ai-usage" && fileProject !== "" ? <ProjectAiUsagePage key={fileProject} projectId={fileProject} /> : null}
+        {workspaceView === "git" && fileProject !== "" ? <ProjectGit projectId={fileProject} onSshTerminal={selectedConfig?.connected && mapping !== undefined ? () => setProjectTool({
+          kind: "terminal", mount: selectedConfig.name, path: mapping.remoteRoot || ".", name: "Git terminal",
+        }) : undefined} /> : null}
+        <div className={cn("flex min-h-0 flex-1 flex-col", workspaceView !== "files" && "hidden")}>
         {fileProject !== "" && workspaceView === "files" ? <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2">
           <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setConfigDialog(selectedConfig === null ? { mode: "add" } : { mode: "edit", config: selectedConfig })}>SSH connection</Button>
           {binding !== undefined && binding.mappings.length > 0 ? (
@@ -1350,11 +1357,10 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
           <div className="min-h-0 min-w-0 border-b border-border @lg:border-b-0 @lg:border-r">
             <LocalBrowser
               key={fileProject}
-              storageKey={fileProject === "" ? undefined : `project:${fileProject}`}
-              legacyStorageKey={mapping !== undefined && mapping.localRoot === undefined ? mapping.id : undefined}
+              projectId={fileProject || undefined}
               relativePath={fileProject === "" ? undefined : relativePath}
               onNavigate={navigateLocal}
-              onRootChange={changeLocalRoot}
+              onRootChange={setLocalRoot}
               onVisiblePaths={fileProject === "" ? undefined : setLocalPaths}
               mappings={mappings}
               statuses={statuses.local}

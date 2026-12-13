@@ -46,6 +46,11 @@ import { isTmuxMissing, isTmuxSessionGone, parseTmuxList, shellQuote, tmuxSessio
 import { connectProbeReady, createConnectProbe, removeConnectProbe, runTmux, type ConnectProbe } from "./lib/tmux-server";
 import { ShellChannel, SftpManager, type MountInfo, type SftpSession } from "./lib/sftp";
 
+import { registerWorkspaceGit } from "./lib/git-server";
+import { registerProjectSections } from "./lib/project-sections-server";
+import { registerAgentTeams } from "./lib/agent-teams";
+import { registerProjectAiUsage } from "./lib/project-ai-usage";
+
 export { rpcContract } from "./contract";
 
 const configsJsonSchema = z
@@ -230,6 +235,9 @@ async function capturePaneTail(session: string): Promise<string> {
 }
 
 export default async function plugin(bb: BbPluginApi): Promise<void> {
+  registerWorkspaceGit(bb);
+  registerProjectSections(bb);
+  registerProjectAiUsage(bb, await registerAgentTeams(bb));
   const settings = bb.settings.define({
     configs: {
       type: "string",
@@ -826,11 +834,11 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
         };
       });
     },
-    fs_read: async ({ mount, path }) => {
+    fs_read: async ({ mount, path, maxBytes = MAX_FILE_BYTES }) => {
       await guardPaths(mount, [path]);
       return withMount(mount, async (session, root) => {
         const abs = resolveRemote(root, path);
-        const { buffer, mtimeMs } = await session.readFile(abs, MAX_FILE_BYTES);
+        const { buffer, mtimeMs } = await session.readFile(abs, maxBytes);
         const isBinary = isBinaryBuffer(buffer);
         return {
           path,

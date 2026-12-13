@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useSdk } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
@@ -12,23 +13,19 @@ import {
   restoreLocalDirectory,
   type LocalDirectory,
   type LocalEntry,
+  type LocalFolderHandle,
+  type LocalFileHandle,
 } from "./local-files";
+import { openProjectFolder, projectSourceId } from "./project-files";
 import { ComparisonDot } from "./comparison-dot";
+import { FileTypeIcon, LocalFileTypeIcon } from "./file-type-icon";
 import { comparisonLabels, isExcluded, matchMapping, type ComparisonStatus } from "./compare-files";
 import type { FolderMapping } from "../contract";
 import { cn } from "@/lib/utils";
-import { useLocalGit } from "./local-git";
+import { gitStatusColors, gitStatusLabels, useProjectGitTree } from "./git-file-data";
 import { errorMessage, joinRel, segmentsRel } from "./utils";
 
-export type SelectedLocalFile = { handle: FileSystemFileHandle; path: string };
-export type LegacyLocalMapping = { id: string; path: string };
-
-async function legacyMapping(id: string | undefined, root: FileSystemDirectoryHandle, saved: FileSystemDirectoryHandle | undefined): Promise<LegacyLocalMapping | undefined> {
-  if (id === undefined || saved === undefined) return undefined;
-  if (root === saved) return { id, path: "" };
-  const path = await root.resolve(saved).catch(() => null);
-  return path === null ? undefined : { id, path: path.join("/") };
-}
+export type SelectedLocalFile = { handle: LocalFileHandle; path: string };
 
 type LocalTreeRow = { entry: LocalEntry; path: string; depth: number };
 
@@ -37,8 +34,7 @@ export function LocalBrowser({
   refreshVersion,
   onDirectoryChange,
   onUpload,
-  storageKey = "root",
-  legacyStorageKey,
+  projectId,
   relativePath,
   onNavigate,
   onVisiblePaths,
@@ -52,39 +48,41 @@ export function LocalBrowser({
 }: {
   remoteConnected: boolean;
   refreshVersion: number;
-  onDirectoryChange: (directory: FileSystemDirectoryHandle | null) => void;
+  onDirectoryChange: (directory: LocalFolderHandle | null) => void;
   onUpload: (files: SelectedLocalFile[]) => Promise<void>;
-  storageKey?: string;
-  legacyStorageKey?: string;
+  projectId?: string;
   relativePath?: string;
   onNavigate?: (path: string) => void;
   onVisiblePaths?: (paths: readonly string[]) => void;
-  onRootChange?: (root: FileSystemDirectoryHandle | null, legacy?: LegacyLocalMapping) => void;
+  onRootChange?: (root: LocalFolderHandle | null) => void;
   mappings?: readonly FolderMapping[];
   statuses?: ReadonlyMap<string, ComparisonStatus>;
   onCheckStatus?: (path: string) => void;
   comparisonRuleSaving?: boolean;
   onSetComparisonExcluded?: (path: string, excluded: boolean) => void;
-  onOpenFile: (file: FileSystemFileHandle, path: string) => void;
+  onOpenFile: (file: LocalFileHandle, path: string) => void;
 }) {
   const [contextPath, setContextPath] = useState<string | null>(null);
   const contextMatch = contextPath === null ? undefined : matchMapping(mappings, "local", contextPath);
   const contextExcluded = contextMatch !== undefined && isExcluded(contextMatch);
-  const supported = canPickLocalDirectory();
+  const sdk = useSdk();
+  const projectFiles = projectId !== undefined;
+  const supported = !projectFiles && canPickLocalDirectory();
+  const [projectRoot, setProjectRoot] = useState<LocalFolderHandle | null>(null);
+  const [projectRetry, setProjectRetry] = useState(0);
   const [saved, setSaved] = useState<LocalDirectory | null>(null);
-  const [trail, setTrail] = useState<FileSystemDirectoryHandle[]>([]);
-  const [listing, setListing] = useState<{ folder: FileSystemDirectoryHandle; entries: LocalEntry[] } | null>(null);
+  const [trail, setTrail] = useState<LocalFolderHandle[]>([]);
+  const [listing, setListing] = useState<{ folder: LocalFolderHandle; entries: LocalEntry[] } | null>(null);
   const [selected, setSelected] = useState<SelectedLocalFile[]>([]);
-  const [legacyRoot, setLegacyRoot] = useState<LegacyLocalMapping | undefined>();
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const [childFolders, setChildFolders] = useState<Record<string, LocalEntry[]>>({});
-  const openDirectories = useRef(new Map<string, FileSystemDirectoryHandle>());
+  const openDirectories = useRef(new Map<string, LocalFolderHandle>());
   const [error, setError] = useState<string | null>(null);
   const [opening, setOpening] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [manualRefresh, setManualRefresh] = useState(0);
-  const [mappedFolder, setMappedFolder] = useState<{ path: string; root: FileSystemDirectoryHandle; folder: FileSystemDirectoryHandle | null } | null>(null);
-  const root = trail[0] ?? null;
+  const [mappedFolder, setMappedFolder] = useState<{ path: string; root: LocalFolderHandle; folder: LocalFolderHandle | null } | null>(null);
+  const root = projectFiles ? projectRoot : trail[0] ?? null;
   const resolved = mappedFolder?.path === relativePath && mappedFolder?.root === root ? mappedFolder : null;
   const folder = relativePath === undefined ? trail.at(-1) ?? null : resolved?.folder ?? null;
   const missing = resolved !== null && folder === null;
@@ -103,7 +101,22 @@ export function LocalBrowser({
     if (entries !== undefined) visit(entries, viewRoot, 0);
     return result;
   }, [entries, viewRoot, expanded, childFolders]);
-  const gitInfo = useLocalGit(relativePath === undefined ? null : root, rows, manualRefresh + refreshVersion);
+  const gitInfo = useProjectGitTree(projectId, projectSourceId(root), manualRefresh + refreshVersion);
+
+  useEffect(() => {
+    if (projectId === undefined) return;
+    const controller = new AbortController();
+    setOpening(true);
+    setError(null);
+    void openProjectFolder(sdk, projectId, controller.signal).then((folder) => {
+      if (!controller.signal.aborted) setProjectRoot(folder);
+    }).catch((cause) => {
+      if (!controller.signal.aborted) setError(errorMessage(cause));
+    }).finally(() => {
+      if (!controller.signal.aborted) setOpening(false);
+    });
+    return () => controller.abort();
+  }, [sdk, projectId, projectRetry]);
 
   useEffect(() => {
     if (!supported) return;
@@ -111,13 +124,8 @@ export function LocalBrowser({
     setOpening(true);
     void (async () => {
       try {
-        const working = await restoreLocalDirectory(storageKey);
-        const legacy = legacyStorageKey === undefined ? undefined : await restoreLocalDirectory(legacyStorageKey);
-        const directory = working ?? legacy;
+        const directory = await restoreLocalDirectory();
         if (directory === undefined || !active) return;
-        const legacyPath = await legacyMapping(legacyStorageKey, directory, legacy);
-        if (!active) return;
-        setLegacyRoot(legacyPath);
         setSaved(directory);
         if (await localPermission(directory) === "granted" && active) setTrail([directory]);
       } catch {
@@ -127,7 +135,7 @@ export function LocalBrowser({
       }
     })();
     return () => { active = false; };
-  }, [supported, storageKey, legacyStorageKey]);
+  }, [supported]);
 
   useEffect(() => {
     if (relativePath === undefined || root === null) return;
@@ -151,9 +159,9 @@ export function LocalBrowser({
   }, [rows, onVisiblePaths]);
 
   useEffect(() => {
-    onRootChange?.(root, legacyRoot);
+    onRootChange?.(root);
     return () => onRootChange?.(null);
-  }, [root, legacyRoot, onRootChange]);
+  }, [root, onRootChange]);
 
   useEffect(() => {
     openDirectories.current.clear();
@@ -196,7 +204,7 @@ export function LocalBrowser({
     return () => { active = false; };
   }, [folder, manualRefresh, refreshVersion]);
 
-  const navigate = (next: FileSystemDirectoryHandle[]) => {
+  const navigate = (next: LocalFolderHandle[]) => {
     setTrail(next);
     setSelected([]);
     setError(null);
@@ -215,14 +223,9 @@ export function LocalBrowser({
       } else {
         const directory = await pickLocalDirectory();
         setSaved(directory);
-        setLegacyRoot(undefined);
         navigate([directory]);
         onNavigate?.("");
-        void rememberLocalDirectory(directory, storageKey).catch(() => {});
-        if (legacyStorageKey !== undefined) {
-          const legacy = await restoreLocalDirectory(legacyStorageKey).catch(() => undefined);
-          setLegacyRoot(await legacyMapping(legacyStorageKey, directory, legacy));
-        }
+        void rememberLocalDirectory(directory).catch(() => {});
       }
     } catch (cause) {
       if (!(cause instanceof DOMException && cause.name === "AbortError")) setError(errorMessage(cause));
@@ -231,7 +234,7 @@ export function LocalBrowser({
     }
   };
 
-  const expandDirectory = async (path: string, handle: FileSystemDirectoryHandle) => {
+  const expandDirectory = async (path: string, handle: LocalFolderHandle) => {
     if (expanded.has(path)) {
       openDirectories.current.delete(path);
       setExpanded((previous) => { const next = new Set(previous); next.delete(path); return next; });
@@ -265,7 +268,7 @@ export function LocalBrowser({
           <h2 className="mr-auto text-xs font-medium">Local files</h2>
           {supported ? (
             <Button variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={opening} onClick={() => void openFolder(false)}>
-              {relativePath === undefined ? "Choose folder" : "Choose working folder"}
+              Choose folder
             </Button>
           ) : null}
           {root !== null ? (
@@ -296,7 +299,11 @@ export function LocalBrowser({
       </div>
       <div className="min-h-0 flex-1 overflow-auto p-2">
         {error !== null ? <p role="alert" className="p-2 text-xs text-destructive">{error}</p> : null}
-        {!supported ? (
+        {projectFiles && root === null ? (
+          opening || error === null ? (
+            <p className="p-2 text-xs text-muted-foreground">Opening project folder…</p>
+          ) : <Button variant="outline" size="sm" onClick={() => setProjectRetry((value) => value + 1)}>Retry</Button>
+        ) : !projectFiles && !supported ? (
           <p className="p-2 text-xs text-muted-foreground">Open BB in a compatible desktop browser over HTTPS to browse a local folder.</p>
         ) : missing ? (
           <p className="p-2 text-xs text-muted-foreground">Local folder not found.</p>
@@ -328,22 +335,26 @@ export function LocalBrowser({
               const match = matchMapping(mappings, "local", path);
               const mapped = match !== undefined;
               const status = statuses?.get(path);
-              const git = gitInfo.get(path);
+              const git = gitInfo(path);
+              const gitTitle = git === undefined ? undefined : `Git: ${gitStatusLabels[git]}`;
               return (
-                <li key={path} data-local-path={path} data-mapped={mapped || undefined} title={status === "excluded" ? comparisonLabels.excluded : undefined} className={cn("flex items-center gap-2 py-1.5 pr-2 text-sm hover:bg-accent/40", relativePath !== undefined && !mapped && "bg-orange-500/5 hover:bg-orange-500/10",
-                    status === "excluded" && "bg-violet-500/10 hover:bg-violet-500/15")} style={{ paddingLeft: 8 + depth * 15 }}>
+                <li key={path} data-local-path={path} data-mapped={mapped || undefined} title={status === "excluded" ? comparisonLabels.excluded : undefined} className={cn(
+                  "flex items-center gap-2 py-1.5 pr-2 text-sm hover:bg-accent/40",
+                  remoteConnected && relativePath !== undefined && !mapped && "bg-orange-500/5 hover:bg-orange-500/10",
+                  remoteConnected && status === "excluded" && "bg-violet-500/10 hover:bg-violet-500/15",
+                )} style={{ paddingLeft: 8 + depth * 15 }}>
                   {entry.kind === "directory" ? (
                     <>
                       <button type="button" aria-label={`${expanded.has(path) ? "Collapse" : "Expand"} ${name}`} aria-expanded={expanded.has(path)} className="rounded p-0.5 hover:bg-accent" onClick={() => void expandDirectory(path, entry.handle)}>
                         <Icon name="ChevronRight" className={cn("size-4", expanded.has(path) && "rotate-90")} />
                       </button>
-                      <button type="button" className="flex min-w-0 items-center gap-2 text-left" onClick={() => {
+                      <button type="button" data-git-status={git} title={gitTitle} className="flex min-w-0 items-center gap-2 text-left" onClick={() => {
                         if (relativePath === undefined) {
                           navigate([...trail, entry.handle]);
                         } else onNavigate?.(path);
                       }}>
-                        <Icon name="FolderOpen" className="size-4 shrink-0 text-muted-foreground" />
-                        <span className="truncate">{name}</span>
+                        <FileTypeIcon kind="dir" name={name} />
+                        <span className={cn("truncate", git && gitStatusColors[git])}>{name}</span>
                       </button>
                     </>
                   ) : (
@@ -352,12 +363,11 @@ export function LocalBrowser({
                         const checked = event.currentTarget.checked;
                         setSelected((previous) => checked ? [...previous, { handle: entry.handle, path }] : previous.filter((file) => file.path !== path));
                       }} />
-                      <button type="button" data-git-status={git} title={git && `Git: ${git}`} className={cn("min-w-0 truncate rounded-sm text-left hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                        git === "modified" && "text-blue-600 dark:text-blue-400",
-                        git === "untracked" && "text-red-600 dark:text-red-400",
-                        git === "ignored" && "text-orange-600 dark:text-orange-400",
+                      <button type="button" data-git-status={git} title={gitTitle} className={cn("flex min-w-0 items-center gap-2 rounded-sm text-left hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                        git && gitStatusColors[git],
                       )} onClick={() => onOpenFile(entry.handle, path)}>
-                        {name}
+                        <LocalFileTypeIcon file={entry.handle} />
+                        <span className="truncate">{name}</span>
                       </button>
                     </>
                   )}

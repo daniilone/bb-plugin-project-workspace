@@ -64,15 +64,31 @@ export function localPermission(directory: LocalDirectory, request = false) {
   return request ? directory.requestPermission(permission) : directory.queryPermission(permission);
 }
 
-export type LocalEntry =
-  | { kind: "directory"; handle: FileSystemDirectoryHandle }
-  | { kind: "file"; handle: FileSystemFileHandle };
+export interface LocalFileHandle {
+  readonly kind: "file";
+  readonly name: string;
+  getFile(): Promise<File>;
+  createWritable(): Promise<WritableStream<Uint8Array<ArrayBuffer>>>;
+}
 
-export async function listLocalDirectory(directory: FileSystemDirectoryHandle): Promise<LocalEntry[]> {
+export interface LocalFolderHandle {
+  readonly kind: "directory";
+  readonly name: string;
+  keys(): AsyncIterableIterator<string>;
+  values(): AsyncIterable<{ readonly kind: "directory" | "file"; readonly name: string }>;
+  getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<LocalFolderHandle>;
+  getFileHandle(name: string, options?: { create?: boolean }): Promise<LocalFileHandle>;
+}
+
+export type LocalEntry =
+  | { kind: "directory"; handle: LocalFolderHandle }
+  | { kind: "file"; handle: LocalFileHandle };
+
+export async function listLocalDirectory(directory: LocalFolderHandle): Promise<LocalEntry[]> {
   const entries: LocalEntry[] = [];
   for await (const handle of directory.values()) {
-    if (handle.kind === "directory") entries.push({ kind: "directory", handle: handle as FileSystemDirectoryHandle });
-    else entries.push({ kind: "file", handle: handle as FileSystemFileHandle });
+    if (handle.kind === "directory") entries.push({ kind: "directory", handle: handle as LocalFolderHandle });
+    else entries.push({ kind: "file", handle: handle as LocalFileHandle });
   }
   return entries.sort((a, b) =>
     Number(b.kind === "directory") - Number(a.kind === "directory") || a.handle.name.localeCompare(b.handle.name),
@@ -85,7 +101,7 @@ export function downloadUrl(pluginId: string, mount: string, path: string, finge
   return `/api/v1/plugins/${encodeURIComponent(pluginId)}/http${DOWNLOAD_ROUTE}?${query}`;
 }
 
-async function unusedLocalName(directory: FileSystemDirectoryHandle, name: string): Promise<string> {
+async function unusedLocalName(directory: LocalFolderHandle, name: string): Promise<string> {
   const dot = name.lastIndexOf(".");
   const base = dot > 0 ? name.slice(0, dot) : name;
   const extension = dot > 0 ? name.slice(dot) : "";
@@ -105,7 +121,7 @@ async function unusedLocalName(directory: FileSystemDirectoryHandle, name: strin
 let localWriteQueue = Promise.resolve();
 
 export function copyRemoteToLocal(
-  directory: FileSystemDirectoryHandle,
+  directory: LocalFolderHandle,
   fileName: string,
   url: string,
   mode: "keep-both" | "create" | "replace" = "keep-both",
@@ -133,7 +149,7 @@ export function copyRemoteToLocal(
   return copy;
 }
 
-export async function lookupLocalDirectory(root: FileSystemDirectoryHandle, relative: string, create = false): Promise<FileSystemDirectoryHandle | null> {
+export async function lookupLocalDirectory(root: LocalFolderHandle, relative: string, create = false): Promise<LocalFolderHandle | null> {
   let directory = root;
   try {
     for (const name of relative.split("/").filter(Boolean)) {

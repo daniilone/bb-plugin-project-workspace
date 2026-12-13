@@ -338,6 +338,10 @@ export interface RemoteCodeEditorProps {
   ariaLabel: string;
   theme: PluginCodeThemeData | null;
   themeMode: "light" | "dark";
+  readOnly?: boolean;
+  extensions?: Extension;
+  onLineChange?: (line: number) => void;
+  reveal?: { line: number };
   onChange: (value: string) => void;
   onSave: () => void;
 }
@@ -348,6 +352,10 @@ export function RemoteCodeEditor({
   ariaLabel,
   theme,
   themeMode,
+  readOnly = false,
+  extensions,
+  onLineChange,
+  reveal,
   onChange,
   onSave,
 }: RemoteCodeEditorProps) {
@@ -357,8 +365,9 @@ export function RemoteCodeEditor({
   const [themeCompartment] = useState(() => new Compartment());
   const [attributesCompartment] = useState(() => new Compartment());
 
-  const callbacksRef = useRef({ onChange, onSave });
-  callbacksRef.current = { onChange, onSave };
+  const [extraCompartment] = useState(() => new Compartment());
+  const callbacksRef = useRef({ onChange, onSave, onLineChange });
+  callbacksRef.current = { onChange, onSave, onLineChange };
 
   const valueRef = useRef(value);
   valueRef.current = value;
@@ -382,6 +391,7 @@ export function RemoteCodeEditor({
       state: EditorState.create({
         doc: valueRef.current,
         extensions: [
+          extraCompartment.of([]),
           basicSetup,
           EditorView.lineWrapping,
           EditorState.tabSize.of(2),
@@ -402,8 +412,11 @@ export function RemoteCodeEditor({
             ]),
           ),
           EditorView.updateListener.of((update) => {
-            if (update.docChanged) {
+            if (update.docChanged && !update.state.readOnly) {
               callbacksRef.current.onChange(update.state.doc.toString());
+            }
+            if (update.selectionSet || update.docChanged) {
+              callbacksRef.current.onLineChange?.(update.state.doc.lineAt(update.state.selection.main.head).number);
             }
           }),
         ],
@@ -415,7 +428,13 @@ export function RemoteCodeEditor({
       viewRef.current = null;
       view.destroy();
     };
-  }, [attributesCompartment, languageCompartment, themeCompartment]);
+  }, [attributesCompartment, extraCompartment, languageCompartment, themeCompartment]);
+
+  useEffect(() => {
+    viewRef.current?.dispatch({
+      effects: extraCompartment.reconfigure([EditorState.readOnly.of(readOnly), extensions ?? []]),
+    });
+  }, [extraCompartment, extensions, readOnly]);
 
   useEffect(() => {
     viewRef.current?.dispatch({
@@ -457,12 +476,19 @@ export function RemoteCodeEditor({
     const view = viewRef.current;
     if (view === null) return;
     const current = view.state.doc.toString();
-    if (current !== value) {
+    if (current !== view.state.toText(value).toString()) {
       view.dispatch({
         changes: { from: 0, to: current.length, insert: value },
       });
     }
   }, [value]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (view === null || reveal === undefined) return;
+    const line = view.state.doc.line(Math.min(reveal.line, view.state.doc.lines));
+    view.dispatch({ selection: { anchor: line.from }, effects: EditorView.scrollIntoView(line.from, { y: "center" }) });
+  }, [reveal]);
 
   return (
     <div

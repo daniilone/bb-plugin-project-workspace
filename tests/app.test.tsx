@@ -13,6 +13,11 @@ import { rpcContract } from "../contract";
 import type { FsEntry, SshFsConfig } from "../contract";
 import { RemoteFileEditor } from "../components/file-editor";
 import { WorkspacePage, WorkspaceSidebar } from "../components/workspace-page";
+import { ProjectGit } from "../components/project-git";
+import { LocalBrowser } from "../components/local-browser";
+import { RemoteBrowser } from "../components/remote-browser";
+import { FileComparisonDialog } from "../components/file-comparison";
+import { workspaceGitContract } from "../lib/git-contract";
 import { getDirtyDraft, resetDraftStore, setDirtyDraft } from "../components/draft-store";
 import { resetSessionStore, markMountConnected } from "../components/session-store";
 import { resetUploadStore } from "../components/upload-store";
@@ -123,12 +128,113 @@ const PROD_VIEW = {
 };
 
 describe("SSH connections page", () => {
-  it("puts Threads before Files in the project sidebar", () => {
+  it("opens Agent profiles and AI statistics from the project sidebar", () => {
     const slot = renderSlot({ component: WorkspaceSidebar }, { subPath: "project/proj_main" });
 
-    const sidebar = within(screen.getByRole("navigation", { name: "Project navigation" }));
-    expect(sidebar.getAllByRole("button").map((button) => button.textContent)).toEqual(["Threads", "Files"]);
-    slot.lifecycle.unmount();
+    try {
+      const sidebar = within(screen.getByRole("navigation", { name: "Project navigation" }));
+      expect(sidebar.getAllByRole("button").map((button) => button.textContent)).toEqual(["Threads", "Agent profiles", "Files", "Git", "AI Usage"]);
+      fireEvent.click(sidebar.getByRole("button", { name: "Agent profiles" }));
+      expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "project/proj_main/agents" } });
+      fireEvent.click(sidebar.getByRole("button", { name: "AI Usage" }));
+      expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "project/proj_main/ai-usage" } });
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("shows a project checkout, stages a file and refreshes the Git index", async () => {
+    let staged = false;
+    const source = { id: "source_one", hostId: "host_one", path: "/checkout", isDefault: true };
+    const gitAction = vi.fn(() => {
+      staged = true;
+      return { exitCode: 0, output: "" };
+    });
+    const createTerminal = vi.fn(async () => ({ id: "term_one" }) as never);
+    const slot = renderSlot<{ projectId: string }, typeof workspaceGitContract>({ component: ProjectGit }, { projectId: "proj_main" }, {
+      experimental_rpcContract: workspaceGitContract,
+      rpc: {
+        git_snapshot: () => ({
+          initialized: true, branch: "main", head: "a".repeat(40), upstream: "origin/main", ahead: 1, behind: 0,
+          operation: null, remotes: ["origin"], fileCount: 1,
+          files: [{ path: "README.md", previousPath: null, index: staged ? "M" : ".", working: staged ? "." : "M", untracked: false, conflict: false }],
+        }),
+        git_tree: neverCalled,
+        git_file_revision: neverCalled,
+        git_detail: neverCalled,
+        git_diff: neverCalled,
+        git_action: gitAction,
+      },
+      sdk: {
+        projects: { get: async () => ({ sources: [source] }) as never },
+        environments: { list: async () => [] },
+        terminals: { create: createTerminal },
+      },
+    });
+
+    try {
+      expect(await screen.findByText("origin/main · ↑1 ↓0")).toBeTruthy();
+      fireEvent.click(within(screen.getByRole("region", { name: "Unstaged" })).getByRole("button", { name: "Stage" }));
+      expect(await screen.findByRole("region", { name: "Staged" })).toBeTruthy();
+      expect(gitAction).toHaveBeenCalledWith({
+        projectId: "proj_main", sourceId: "source_one",
+        action: { kind: "stage", path: "README.md", previousPath: null },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Git terminal" }));
+      await waitFor(() => expect(createTerminal).toHaveBeenCalledWith(expect.objectContaining({
+        scope: { kind: "host_path", hostId: "host_one", cwd: "/checkout" },
+      })));
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("colors a collapsed project folder and opens Git changes and blame in the file window", async () => {
+    const source = { id: "source_one", hostId: "host_one", path: "/checkout", isDefault: true };
+    const file = { projectId: "proj_main", sourceId: source.id, path: "src/file.txt" };
+    const slot = renderSlot<{ subPath: string }, typeof workspaceGitContract>({
+      component: () => <>
+        <LocalBrowser projectId={file.projectId} relativePath="" refreshVersion={0} remoteConnected={false}
+          onDirectoryChange={() => {}} onUpload={async () => {}} onOpenFile={() => {}} />
+        <FileComparisonDialog target={{
+          name: "file.txt", git: file, initialView: "local", localFile: {
+            name: "file.txt", kind: "file", getFile: async () => new NodeFile(["first\nnew second\nnew third\n"], "file.txt") as File,
+            createWritable: async () => new WritableStream(),
+          },
+        }} onClose={() => {}} onFilesChanged={() => {}} />
+      </>,
+    }, { subPath: "" }, {
+      experimental_rpcContract: workspaceGitContract,
+      rpc: {
+        git_snapshot: neverCalled, git_action: neverCalled, git_diff: neverCalled, git_detail: neverCalled,
+        git_tree: () => [{ path: "src/file.txt", status: "modified" }],
+        git_file_revision: () => ({
+          kind: "text", baselinePath: file.path, baseline: "first\nold second\nold third\n", blameAvailable: true,
+          annotations: [{ start: 1, count: 3, author: "Test Author", date: 1, sha: "a".repeat(40), subject: "Original lines" }],
+        }),
+      },
+      sdk: {
+        projects: { get: async () => ({ sources: [source] }) as never },
+        hosts: { directory: async () => ({
+          directory: "/checkout", parent: null, roots: [], entries: [{ path: "/checkout/src", name: "src", kind: "directory" }],
+        }) },
+      },
+    });
+
+    try {
+      expect(await screen.findByText(/Line 1 · Test Author/)).toBeTruthy();
+      await waitFor(() => expect(document.querySelector('[data-git-status="modified"]')?.textContent).toBe("src"));
+      const markers = screen.getAllByTitle("Modified lines 2–3");
+      expect(markers).toHaveLength(2);
+      fireEvent.click(markers[0]);
+      const hunk = within(screen.getByRole("region", { name: "Git change preview" }));
+      expect(hunk.getByLabelText("Removed lines").textContent).toContain("old third");
+      expect(hunk.getByLabelText("Added lines").textContent).toContain("new third");
+      fireEvent.click(screen.getByRole("button", { name: "Git diff" }));
+      expect((await screen.findByTestId("bb-diff")).textContent).toContain("+new third");
+    } finally {
+      slot.lifecycle.unmount();
+    }
   });
 
   it("opens project threads, edits local files, and transfers matching paths", async () => {
@@ -150,8 +256,50 @@ describe("SSH connections page", () => {
       async *values(): AsyncGenerator<typeof localFile | { name: string; kind: string }> { yield localFile; },
       getFileHandle,
     }));
+    const mappedFilePath = "/workspace/main/src/site/remote.txt";
+    const projectFiles = new Map([
+      ["/workspace/main/outside-mapping.txt", ""],
+      [mappedFilePath, "from local!"],
+      ["/workspace/main/src/site/draft.txt", ""],
+      ["C:\\workspace\\other\\other-project.txt", "other project"],
+    ]);
+    const projectDirectories = new Map<string, string[]>([
+      ["/workspace/main", ["src", "outside-mapping.txt"]],
+      ["/workspace/main/src", ["site"]],
+      ["/workspace/main/src/site", ["sub", "remote.txt", "draft.txt", "cache"]],
+      ["/workspace/main/src/site/sub", []],
+      ["/workspace/main/src/site/cache", []],
+      ["C:\\workspace\\other", ["other-project.txt"]],
+    ]);
+    const projectGet = vi.fn(async ({ projectId }: { projectId: string }) => ({
+      sources: projectId === "proj_main"
+        ? [{ path: "/worktree", hostId: "host_extra", isDefault: false }, { path: "/workspace/main", hostId: "host_main", isDefault: true }]
+        : [{ path: "C:\\workspace\\other", hostId: "host_other", isDefault: true }],
+    }) as Awaited<ReturnType<ReturnType<typeof SdkApp.useSdk>["projects"]["get"]>>);
+    const projectDirectory = vi.fn(async ({ path = "" }: { path?: string }) => {
+      const names = projectDirectories.get(path);
+      if (names === undefined) throw new Error("ENOENT: " + path);
+      return {
+        directory: path, parent: null, roots: [],
+        entries: names.map((name) => {
+          const child = path + (path.includes("\\") ? "\\" : "/") + name;
+          return { name, path: child, kind: projectDirectories.has(child) ? "directory" as const : "file" as const };
+        }),
+      };
+    });
+    const readProjectFile = vi.fn(async ({ path }: { path: string }) => {
+      const content = projectFiles.get(path);
+      if (content === undefined) throw new Error(projectDirectories.has(path) ? "Not a file" : "ENOENT: " + path);
+      return { path, content, contentEncoding: "utf8" as const, sizeBytes: Buffer.byteLength(content), sha256: createHash("sha256").update(content).digest("hex") };
+    });
+    const writeProjectFile = vi.fn(async ({ path, content }: { path: string; content: string }) => {
+      const bytes = Buffer.from(content, "base64");
+      projectFiles.set(path, bytes.toString());
+      return { outcome: "written" as const, sizeBytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+    });
     const projectSettings = new Map<string, unknown>();
     const fetchTransfer = vi.fn(async (url: string, options?: RequestInit) => {
+      if (url.includes("/project-sections?")) return makeResponse.json({});
       if (url.includes("/project-workspace?")) {
         const id = new URL(url, "https://bb.test").searchParams.get("project")!;
         if (options?.method === "POST") projectSettings.set(id, JSON.parse(String(options.body)));
@@ -165,15 +313,35 @@ describe("SSH connections page", () => {
     vi.stubGlobal("showDirectoryPicker", pickFolder);
     vi.stubGlobal("fetch", fetchTransfer);
     vi.stubGlobal("crypto", webcrypto);
-    let newThreadCreated = false;
+    const sidebarRow = (id: string, projectId: string, displayTitle: string, extra: Partial<SdkApp.PluginSidebarThread> = {}) => ({
+      id, projectId, displayTitle, title: displayTitle, titleFallback: null,
+      isArchived: false, isHidden: false, isPinned: false, sectionId: null, isUnread: false,
+      parentThreadId: null, status: "idle", runtimeStatus: "idle",
+      activity: { workflows: 0, backgroundAgents: 0, backgroundCommands: 0, planMode: 0 },
+      hasPendingInteraction: false, queuedWork: "none", indicator: "none", indicatorLabel: null, ...extra,
+    }) as SdkApp.PluginSidebarThread;
+    const sidebarRows = [
+      sidebarRow("thr_demo", "proj_main", "Project discussion"),
+      sidebarRow("thr_pinned", "proj_main", "Pinned discussion", { isPinned: true, isUnread: true }),
+      sidebarRow("thr_section", "proj_main", "Work discussion", { sectionId: "sec_work" }),
+      sidebarRow("thr_archived", "proj_main", "Archived discussion", { isArchived: true }),
+      sidebarRow("thr_other_archived", "proj_other", "Other archived discussion", { isArchived: true }),
+      sidebarRow("thr_other", "proj_other", "Other discussion"),
+    ];
+    const readyThread = (id: string, projectId: string): SdkApp.ExperimentalThreadState => ({
+      status: "ready",
+      thread: { id, projectId } as SdkApp.ExperimentalThread,
+    });
+    const threadStates = {
+      thr_demo: readyThread("thr_demo", "proj_main"),
+      thr_other: readyThread("thr_other", "proj_other"),
+      thr_workspace: readyThread("thr_workspace", "proj_main"),
+    };
+    const renameThread = vi.fn();
     const spawnThread = vi.fn(async () => {
-      newThreadCreated = true;
+      sidebarRows.unshift(sidebarRow("thr_workspace", "proj_main", "Workspace discussion"));
       return { id: "thr_workspace" } as never;
     });
-    const listThreads = vi.fn(async ({ projectId }: { projectId?: string }) => [
-      ...(newThreadCreated && projectId === "proj_main" ? [{ id: "thr_workspace", title: "Workspace discussion", titleFallback: null }] : []),
-      { id: projectId === "proj_main" ? "thr_demo" : "thr_other", title: projectId === "proj_main" ? "Project discussion" : "Other discussion", titleFallback: null },
-    ] as never);
     const connectCalls: string[] = [];
     let connected = false;
     const options: NonNullable<Parameters<typeof renderSlot<{ subPath: string }, typeof rpcContract>>[2]> = {
@@ -183,7 +351,14 @@ describe("SSH connections page", () => {
             { id: "proj_main", name: "Main site" },
             { id: "proj_other", name: "Other site" },
           ] as never,
-        }, threads: { list: listThreads, spawn: spawnThread } },
+          get: projectGet,
+        }, hosts: { directory: projectDirectory }, files: { read: readProjectFile, write: writeProjectFile }, threads: { spawn: spawnThread } },
+        sidebarThreads: { threads: sidebarRows, sections: [{ id: "sec_work", name: "Work", createdAt: 0, updatedAt: 0 }] },
+        threads: threadStates,
+        threadActions: (thread) => [{
+          key: "bb--core/rename", pluginId: "bb--core", group: "organize",
+          action: { label: "Rename", icon: "Pencil", run: async () => { renameThread(thread.id); } },
+        }],
         rpc: {
           configs_list: () => ({ configs: [
             { ...PROD_VIEW, connected },
@@ -199,7 +374,10 @@ describe("SSH connections page", () => {
             connected = true;
             return { connected: true, root: "/srv/app", user: "deploy", host: "example.com", port: 22 };
           },
-          mounts_disconnect: neverCalled,
+          mounts_disconnect: () => {
+            connected = false;
+            return { disconnected: true };
+          },
           mounts_test: neverCalled,
           fs_list: ({ path }) => ({
             path,
@@ -262,6 +440,7 @@ describe("SSH connections page", () => {
     expect(getFileHandle).toHaveBeenLastCalledWith("remote.txt", { create: true });
     expect(fetchTransfer).toHaveBeenCalledWith(expect.stringContaining("/download?mount=prod&path=docs%2Fremote.txt"));
     legacy.lifecycle.unmount();
+    vi.stubGlobal("File", NodeFile);
     projectSettings.set("proj_main", { mount: "prod", activeMapping: "", mappings: [] });
     let slot = renderSlot(app.navPanels[1]!, { subPath: "" }, options);
     fireEvent.click(await screen.findByRole("button", { name: "Main site" }));
@@ -269,7 +448,33 @@ describe("SSH connections page", () => {
     expect(screen.getByRole("button", { name: "Other site" })).toBeTruthy();
     expect(screen.queryByRole("region", { name: "Local files" })).toBeNull();
     slot.lifecycle.rerender(<WorkspacePage subPath="project/proj_main/threads" />);
-    expect(await screen.findByRole("button", { name: "Project discussion" })).toBeTruthy();
+    const defaultComposer = await screen.findByTestId("bb-new-thread-composer");
+    expect(defaultComposer.getAttribute("data-default-project-id")).toBe("proj_main");
+    expect(screen.queryByTestId("bb-thread-chat")).toBeNull();
+    expect((await screen.findByRole("button", { name: "Project discussion" })).getAttribute("aria-current")).toBeNull();
+    expect(screen.getByRole("heading", { name: "Pinned" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Work" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Other discussion" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Actions for Project discussion" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
+    expect(renameThread).toHaveBeenCalledWith("thr_demo");
+    fireEvent.change(screen.getByRole("searchbox", { name: "Filter threads by title" }), { target: { value: "Pinned" } });
+    expect(screen.getByRole("button", { name: "Pinned discussion" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Project discussion" })).toBeNull();
+    fireEvent.change(screen.getByRole("searchbox", { name: "Filter threads by title" }), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Archive" }));
+    expect(screen.getByRole("button", { name: "Archived discussion" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Other archived discussion" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Project discussion" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Archive" }));
+    fireEvent.click(screen.getByRole("button", { name: "Select" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select Project discussion" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select Work discussion" }));
+    fireEvent.click(screen.getByRole("button", { name: "Archive selected" }));
+    await waitFor(() => expect(slot.experimental_threadRequestCalls).toEqual([
+      { method: "requestArchive", threadIds: ["thr_section", "thr_demo"] },
+    ]));
+    await waitFor(() => expect(screen.queryByRole("checkbox", { name: "Select Project discussion" })).toBeNull());
     fireEvent.click(screen.getByRole("button", { name: "Files" }));
     slot.lifecycle.rerender(<WorkspacePage subPath="project/proj_main" />);
     expect(await screen.findByRole("heading", { name: "Main site" })).toBeTruthy();
@@ -277,6 +482,23 @@ describe("SSH connections page", () => {
     expect(screen.queryByText("other.example.com")).toBeNull();
     expect(screen.queryByRole("button", { name: "Export configs" })).toBeNull();
     expect(screen.queryByText("local.txt")).toBeNull();
+    expect(await screen.findByRole("button", { name: "outside-mapping.txt" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Choose .*folder/ })).toBeNull();
+    expect(pickFolder).toHaveBeenCalledTimes(1);
+    expect(projectDirectory).toHaveBeenCalledWith(expect.objectContaining({ hostId: "host_main", path: "/workspace/main" }));
+    const localRoot = within(screen.getByRole("region", { name: "Local files" }));
+    const unmappedRows = ["src", "outside-mapping.txt"].map((name) =>
+      localRoot.getByRole("button", { name }).closest("li")!,
+    );
+    const disconnectProject = await screen.findByRole("button", { name: "Disconnect" });
+    for (const row of unmappedRows) expect(row.classList.contains("bg-orange-500/5")).toBe(true);
+    fireEvent.click(disconnectProject);
+    await screen.findByRole("button", { name: "Connect project SSH" });
+    for (const row of unmappedRows) expect(row.classList.contains("bg-orange-500/5")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Connect project SSH" }));
+    await waitFor(() => {
+      for (const row of unmappedRows) expect(row.classList.contains("bg-orange-500/5")).toBe(true);
+    });
     const serverRoot = within(screen.getByRole("region", { name: "Server files" }));
     await serverRoot.findByTitle("Open docs");
     expect(serverRoot.getAllByRole("listitem").slice(1).map((item) => item.textContent)).toEqual([
@@ -302,63 +524,6 @@ describe("SSH connections page", () => {
       mappings: [{ name: "Website", remoteRoot: "docs", localRoot: "src/site", comparisonExcludes: ["draft.txt", "cache/build.log"] }],
     });
 
-    let localText = "from local!";
-    const mappedFile = {
-      name: "remote.txt",
-      kind: "file",
-      getFile: async () => new NodeFile([localText], "remote.txt") as unknown as File,
-      createWritable: async () => {
-        const chunks: Uint8Array[] = [];
-        const stream = new WritableStream<Uint8Array>({
-          write(chunk) { chunks.push(chunk); },
-          close() { localText = Buffer.concat(chunks).toString(); },
-        });
-        return Object.assign(stream, {
-          write: async (chunk: Uint8Array) => {
-            const writer = stream.getWriter();
-            try { await writer.write(chunk); } finally { writer.releaseLock(); }
-          },
-          close: async () => {
-            const writer = stream.getWriter();
-            try { await writer.close(); } finally { writer.releaseLock(); }
-          },
-        });
-      },
-    };
-    const sub = {
-      name: "sub",
-      kind: "directory",
-      async *values() {},
-    };
-    const site = {
-      name: "site",
-      kind: "directory",
-      getDirectoryHandle: vi.fn(async () => sub),
-      async *values() {
-        yield sub;
-        yield mappedFile;
-        yield { ...localFile, name: "draft.txt" };
-        yield { ...sub, name: "cache" };
-      },
-      getFileHandle: vi.fn(async () => mappedFile),
-    };
-    const source = {
-      name: "src",
-      kind: "directory",
-      getDirectoryHandle: vi.fn(async () => site),
-      async *values() { yield site; },
-    };
-    const getWorkspaceFolder = vi.fn(async (name: string) => {
-      if (name !== "src") throw new DOMException("Missing", "NotFoundError");
-      return source;
-    });
-    pickFolder.mockResolvedValueOnce({
-      name: "Mapped local project",
-      getDirectoryHandle: getWorkspaceFolder as never,
-      async *values() { yield source; yield { ...localFile, name: "outside-mapping.txt" }; },
-      getFileHandle: getFileHandle,
-    });
-    fireEvent.click(await screen.findByRole("button", { name: "Choose working folder" }));
     const local = within(screen.getByRole("region", { name: "Local files" }));
     const server = within(screen.getByRole("region", { name: "Server files" }));
     expect(await local.findByRole("button", { name: "outside-mapping.txt" })).toBeTruthy();
@@ -420,10 +585,10 @@ describe("SSH connections page", () => {
     await local.findByRole("button", { name: "remote.txt" });
     expect(fetchTransfer.mock.calls.filter(([url]) => url.includes("fingerprint=true"))).toHaveLength(1);
     expect(await within(serverFileRow).findByRole("img", { name: "Unverified" })).toBeTruthy();
-    expect(local.getByRole("button", { name: "Mapped local project" })).toBeTruthy();
+    expect(local.getByRole("button", { name: "main" })).toBeTruthy();
     expect(local.queryByText("outside-mapping.txt")).toBeNull();
-    expect(getWorkspaceFolder).toHaveBeenCalledWith("src", { create: false });
-    expect(source.getDirectoryHandle).toHaveBeenCalledWith("site", { create: false });
+    expect(projectDirectory).toHaveBeenCalledWith({ hostId: "host_main", path: "/workspace/main/src" });
+    expect(projectDirectory).toHaveBeenCalledWith({ hostId: "host_main", path: "/workspace/main/src/site" });
     fireEvent.click(local.getByRole("button", { name: "remote.txt" }));
     const diff = await screen.findByTestId("bb-diff");
     await waitFor(() => expect(fetchTransfer.mock.calls.filter(([url]) => url.includes("fingerprint=true"))).toHaveLength(2));
@@ -436,7 +601,7 @@ describe("SSH connections page", () => {
     const localEditor = EditorView.findFromDOM(document.querySelector(".cm-editor") as HTMLElement)!;
     act(() => localEditor.dispatch({ changes: { from: 0, to: localEditor.state.doc.length, insert: "edited locally" } }));
     fireEvent.click(screen.getByRole("button", { name: "Save local file" }));
-    await waitFor(() => expect(localText).toBe("edited locally"));
+    await waitFor(() => expect(projectFiles.get(mappedFilePath)).toBe("edited locally"));
 
     const toolbar = within(screen.getByRole("dialog", { name: "src/site/remote.txt" }));
     fireEvent.click(toolbar.getByRole("button", { name: "Upload to server" }));
@@ -448,8 +613,11 @@ describe("SSH connections page", () => {
     await waitFor(() => expect(toolbar.getByRole("button", { name: "Download to project" }).hasAttribute("disabled")).toBe(false));
     fireEvent.click(toolbar.getByRole("button", { name: "Download to project" }));
     fireEvent.click(await screen.findByRole("button", { name: "Replace file" }));
-    await waitFor(() => expect(localText).toBe("from server"));
-    expect(site.getFileHandle).toHaveBeenCalledWith("remote.txt", { create: false });
+    await waitFor(() => expect(projectFiles.get(mappedFilePath), toolbar.queryByRole("alert")?.textContent ?? undefined).toBe("from server"));
+    expect(writeProjectFile).toHaveBeenLastCalledWith(expect.objectContaining({
+      hostId: "host_main", rootPath: "/workspace/main", path: mappedFilePath,
+      expectedSha256: createHash("sha256").update("edited locally").digest("hex"),
+    }));
 
     fireEvent.click(screen.getByRole("button", { name: "Server" }));
     expect((await screen.findByTestId("bb-source-code")).textContent).toContain("from server");
@@ -475,7 +643,6 @@ describe("SSH connections page", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Project discussion" }));
     expect(screen.queryByRole("button", { name: "SSH connection" })).toBeNull();
     expect((await screen.findByTestId("bb-thread-chat")).getAttribute("data-thread-id")).toBe("thr_demo");
-    expect(listThreads).toHaveBeenCalledWith(expect.objectContaining({ projectId: "proj_main" }));
 
     // Opening the workspace from the navigation rail sends an empty subPath
     // after the previous workspace has unmounted.
@@ -493,11 +660,15 @@ describe("SSH connections page", () => {
     expect(slot.navigateCalls).toHaveLength(navigationBeforeCompose);
     fireEvent.click(threadPanel.getByRole("button", { name: "Cancel" }));
     expect(threadPanel.getByTestId("bb-thread-chat").getAttribute("data-thread-id")).toBe("thr_demo");
-    fireEvent.click(threadPanel.getByRole("button", { name: "New thread" }));
+    expect(threadPanel.getByRole("button", { name: "New thread in Threads" })).toBeTruthy();
+    expect(threadPanel.getByRole("button", { name: "Section actions for Threads" })).toBeTruthy();
+    fireEvent.click(await threadPanel.findByRole("button", { name: "New thread in Work" }));
+    expect(threadPanel.getByText("New thread in Work")).toBeTruthy();
     fireEvent.change(threadPanel.getByTestId("bb-new-thread-composer-input"), { target: { value: "Inspect the project" } });
     fireEvent.click(threadPanel.getByRole("button", { name: "Start thread" }));
     expect(spawnThread).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       projectId: "proj_main",
+      sectionId: "sec_work",
       input: [{ type: "text", text: "Inspect the project", mentions: [] }],
     }));
     const newThreadPath = "project/proj_main/thread/thr_workspace";
@@ -531,9 +702,15 @@ describe("SSH connections page", () => {
     });
     slot.lifecycle.rerender(<WorkspacePage subPath={otherThreadsPath} />);
     expect(await screen.findByRole("button", { name: "Other discussion" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Work" })).toBeNull();
+    expect(screen.getByTestId("bb-new-thread-composer").getAttribute("data-default-project-id")).toBe("proj_other");
     fireEvent.click(screen.getByRole("button", { name: "Files" }));
     slot.lifecycle.rerender(<WorkspacePage subPath="project/proj_other" />);
     expect(await screen.findByRole("heading", { name: "Other site" })).toBeTruthy();
+    const otherLocal = within(screen.getByRole("region", { name: "Local files" }));
+    expect(await otherLocal.findByRole("button", { name: "other-project.txt" })).toBeTruthy();
+    expect(otherLocal.queryByText("outside-mapping.txt")).toBeNull();
+    expect(projectDirectory).toHaveBeenCalledWith(expect.objectContaining({ hostId: "host_other", path: "C:\\workspace\\other" }));
     fireEvent.click(await screen.findByTitle("Open other"));
     expect(await screen.findByText("other-only.txt")).toBeTruthy();
     expect(screen.queryByRole("heading", { name: "Main site" })).toBeNull();
@@ -714,6 +891,59 @@ describe("SSH connections page", () => {
     fireEvent.click(screen.getByRole("tab", { name: /stage/ }));
     await waitFor(() => expect(listedMounts).toEqual(["prod", "stage"]));
     slot.lifecycle.unmount();
+  });
+
+  it("shows format and PHP declaration icons in the remote file list", async () => {
+    const php = "<?php interface Contract {}";
+    const fsRead = vi.fn(({ path }: { path: string }) => ({
+      path, content: php, size: php.length, mtimeMs: 1, isBinary: false,
+    }));
+    const slot = renderSlot<{ subPath: string }, typeof rpcContract>({
+      component: () => <RemoteBrowser config={{ ...PROD_VIEW, connected: true }}
+        localDirectory={null} onLocalCopy={() => {}} />,
+    }, { subPath: "" }, {
+      experimental_rpcContract: rpcContract,
+      rpc: {
+        fs_list: ({ path }) => ({
+          path,
+          entries: [
+            { name: "Contract.php", kind: "file", size: php.length, mtimeMs: 1, mode: 0o100644 },
+            { name: "report.pdf", kind: "file", size: 12, mtimeMs: 1, mode: 0o100644 },
+          ],
+          truncated: false,
+        }),
+        fs_read: fsRead,
+        configs_list: neverCalled,
+        configs_save: neverCalled,
+        configs_import: neverCalled,
+        configs_export: neverCalled,
+        secrets_set: neverCalled,
+        settings_get: neverCalled,
+        mounts_connect: neverCalled,
+        mounts_disconnect: neverCalled,
+        mounts_test: neverCalled,
+        fs_write: neverCalled,
+        fs_mkdir: neverCalled,
+        fs_delete: neverCalled,
+        fs_rename: neverCalled,
+        terminal_open: neverCalled,
+        tmux_list: neverCalled,
+        tmux_create: neverCalled,
+        tmux_reconnect: neverCalled,
+        tmux_delete: neverCalled,
+        terminal_write: neverCalled,
+        terminal_resize: neverCalled,
+        terminal_close: neverCalled,
+      },
+    });
+
+    try {
+      expect((await screen.findByTitle("PHP interface")).querySelector("[data-php-badge=I]")).toBeTruthy();
+      expect(screen.getByTitle("PDF").querySelector("img[data-file-icon=pdf]")).toBeTruthy();
+      expect(fsRead).toHaveBeenCalledExactlyOnceWith({ mount: "prod", path: "Contract.php", maxBytes: 64 * 1024 });
+    } finally {
+      slot.lifecycle.unmount();
+    }
   });
 
   it("restores the last directory when the page remounts", async () => {

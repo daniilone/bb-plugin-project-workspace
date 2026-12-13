@@ -4,10 +4,11 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import { EmptyState, LoadingState } from "./empty-state";
+import { ProjectAgents } from "./project-agents";
 import { SshFsPage } from "./sshfs-page";
 import { errorMessage } from "./utils";
-import { parseWorkspaceRoute, WORKSPACE_PATH } from "./workspace-route";
-import { PROJECT_PICKER_PATH, readWorkspaceTabs, rememberWorkspaceSubPath, rememberWorkspaceTabs, workspaceSubPath } from "./workspace-state";
+import { parseWorkspaceRoute, projectViewPath, workspaceViews, type WorkspaceView, WORKSPACE_PATH } from "./workspace-route";
+import { GLOBAL_AGENTS_PATH, PROJECT_PICKER_PATH, readWorkspaceTabs, rememberWorkspaceSubPath, rememberWorkspaceTabs, workspaceSubPath } from "./workspace-state";
 
 type WorkspaceProject = { id: string; name: string };
 
@@ -32,8 +33,8 @@ export function WorkspacePage({ subPath }: { subPath: string }) {
   }, [navigate, path, subPath]);
 
   useEffect(() => {
-    if (projectId === undefined) return;
-    const sectionPath = `project/${projectId}${projectSection === "threads" ? "/threads" : ""}`;
+    if (projectId === undefined || projectSection === undefined) return;
+    const sectionPath = projectViewPath(projectId, projectSection);
     setTabs((previous) => {
       const current = previous.find((tab) => tab.projectId === projectId);
       if (current?.path === sectionPath) return previous;
@@ -91,8 +92,8 @@ export function WorkspacePage({ subPath }: { subPath: string }) {
               );
             })}
             <li className="shrink-0">
-              <Button variant="ghost" size="sm" className="px-2" aria-current={project === null ? "page" : undefined} onClick={() => {
-                if (project === null) return;
+              <Button variant="ghost" size="sm" className="px-2" aria-current={path === PROJECT_PICKER_PATH ? "page" : undefined} onClick={() => {
+                if (path === PROJECT_PICKER_PATH) return;
                 setRevision((value) => value + 1);
                 navigate.toPluginPanel(WORKSPACE_PATH, { subPath: PROJECT_PICKER_PATH });
               }}>
@@ -104,7 +105,15 @@ export function WorkspacePage({ subPath }: { subPath: string }) {
         </nav>
       ) : null}
       <div className="min-h-0 min-w-0 flex-1">
-        {project === null ? (
+        {path === GLOBAL_AGENTS_PATH ? (
+          <main className="flex h-full min-h-0 flex-col">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-3">
+              <h1 className="text-xl font-semibold">Global agent profiles</h1>
+              <Button variant="ghost" size="sm" onClick={() => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: PROJECT_PICKER_PATH })}>Back to projects</Button>
+            </div>
+            <ProjectAgents />
+          </main>
+        ) : project === null ? (
           <ProjectPicker projects={projects} error={error} onOpen={openProject} onRetry={() => setRevision((value) => value + 1)} />
         ) : <SshFsPage key={project.id} subPath={path} projectName={projectNames.get(project.id)} />}
       </div>
@@ -124,7 +133,10 @@ function ProjectPicker({ projects, error, onOpen, onRetry }: {
       <div className="mx-auto max-w-3xl space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h1 className="text-xl font-semibold">Projects</h1>
-          <Button variant="ghost" size="sm" onClick={() => navigate.toPluginPanel("mounts")}>Manage SSH connections</Button>
+          <div className="flex flex-wrap gap-1">
+            <Button variant="ghost" size="sm" onClick={() => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: GLOBAL_AGENTS_PATH })}>Global agent profiles</Button>
+            <Button variant="ghost" size="sm" onClick={() => navigate.toPluginPanel("mounts")}>Manage SSH connections</Button>
+          </div>
         </div>
         {error !== null ? (
           <EmptyState icon="FolderOpen" title="Could not load projects" description={error} action={<Button variant="outline" onClick={onRetry}>Retry</Button>} />
@@ -156,16 +168,16 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
   if (project === null) return null;
   return (
     <nav aria-label="Project navigation" className="space-y-1 p-2">
-      {(["threads", "files"] as const).map((view) => (
+      {(Object.keys(workspaceViews) as WorkspaceView[]).map((view) => (
         <Button
           key={view}
           variant="ghost"
           size="sm"
           aria-current={project.view === view ? "page" : undefined}
           className={cn("w-full justify-start", project.view === view && "bg-accent")}
-          onClick={() => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: `project/${project.id}${view === "threads" ? "/threads" : ""}` })}
+          onClick={() => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: projectViewPath(project.id, view) })}
         >
-          {view === "files" ? "Files" : "Threads"}
+          {workspaceViews[view]}
         </Button>
       ))}
     </nav>

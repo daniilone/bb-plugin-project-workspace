@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { PromiseFsClient } from "isomorphic-git";
-import { lookupLocalDirectory } from "./local-files";
+import { lookupLocalDirectory, type LocalFolderHandle } from "./local-files";
 import { baseName, parentRel } from "./utils";
 
 export type LocalGitStatus = "modified" | "untracked" | "ignored";
@@ -10,8 +10,8 @@ function filesystemError(code: string, path: string) {
   return Object.assign(new Error(`${code}: ${path}`), { code });
 }
 
-function readOnlyFilesystem(root: FileSystemDirectoryHandle): PromiseFsClient {
-  const directories = new Map<string, Promise<FileSystemDirectoryHandle | null>>();
+function readOnlyFilesystem(root: LocalFolderHandle): PromiseFsClient {
+  const directories = new Map<string, Promise<LocalFolderHandle | null>>();
   const directory = (path: string) => {
     if (path === workdir || path === `${workdir}/`) return Promise.resolve(root);
     if (!path.startsWith(`${workdir}/`) || path.split("/").includes("..")) return Promise.reject(filesystemError("ENOENT", path));
@@ -86,7 +86,7 @@ function readOnlyFilesystem(root: FileSystemDirectoryHandle): PromiseFsClient {
   };
 }
 
-export async function readLocalGit(root: FileSystemDirectoryHandle, filepaths: readonly string[]): Promise<Map<string, LocalGitStatus>> {
+export async function readLocalGit(root: LocalFolderHandle, filepaths: readonly string[]): Promise<Map<string, LocalGitStatus>> {
   const result = new Map<string, LocalGitStatus>();
   if (filepaths.length === 0 || await lookupLocalDirectory(root, ".git") === null) return result;
   const git = await import("isomorphic-git");
@@ -105,7 +105,7 @@ export async function readLocalGit(root: FileSystemDirectoryHandle, filepaths: r
 }
 
 export function useLocalGit(
-  root: FileSystemDirectoryHandle | null,
+  root: LocalFolderHandle | null,
   rows: readonly { path: string; entry: { kind: "file" | "directory" } }[],
   refresh: number,
 ) {

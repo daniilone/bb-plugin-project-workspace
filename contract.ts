@@ -297,7 +297,11 @@ export const rpcContract = defineRpcContract({
     }),
   },
   fs_read: {
-    input: z.object({ mount: mountNameSchema, path: z.string().min(1).max(4096) }),
+    input: z.object({
+      mount: mountNameSchema,
+      path: z.string().min(1).max(4096),
+      maxBytes: z.number().int().min(1).max(MAX_FILE_BYTES).optional(),
+    }),
     output: z.object({
       path: z.string(),
       content: z.string(),

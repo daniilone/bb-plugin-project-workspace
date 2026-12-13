@@ -128,7 +128,7 @@ export function FolderMappingDialog({
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{mapping === null ? "Add folder mapping" : "Edit folder mapping"}</DialogTitle>
-          <DialogDescription>Choose the local working folder in the Local files panel. Each mapping can point to a different folder inside it.</DialogDescription>
+          <DialogDescription>Each mapping pairs a folder inside the project’s source folder with a server folder.</DialogDescription>
         </DialogHeader>
         <form className="space-y-3" onSubmit={(event) => void save(event)}>
           <div className="space-y-1">
@@ -151,8 +151,8 @@ export function FolderMappingDialog({
             <Input id="sshfs-mapping-local" value={local} onChange={(event) => setLocal(event.target.value)} placeholder="For example, src/assets" aria-describedby="sshfs-mapping-local-hint" />
             <p id="sshfs-mapping-local-hint" className="text-xs text-muted-foreground">
               {mapping !== null && mapping.localRoot === undefined
-                ? "Leave empty to keep this mapping’s existing local folder. Enter . to use the project’s working folder."
-                : "Path relative to the project’s local working folder. Use . for the working folder itself."}
+                ? "Set a local path to enable comparison for this mapping. Use . for the project’s source folder."
+                : "Path relative to the project’s source folder. Use . for the source folder itself."}
             </p>
           </div>
           <div className="space-y-1">

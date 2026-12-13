@@ -441,6 +441,58 @@ describe("project workspace settings", () => {
   });
 });
 
+describe("project thread sections", () => {
+  it("isolates sections and assignments by project, including changes to legacy sections", async () => {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "project-workspace",
+      sdk: {
+        projects: { get: async ({ projectId }) => ({ id: projectId }) as never },
+        threads: { get: async ({ threadId }) => ({
+          id: threadId, projectId: threadId === "thr_one" ? "proj_one" : "proj_two", sectionId: "sec_shared",
+        }) as never },
+        threadSections: { list: async () => [{ id: "sec_shared", name: "Shared" }] as never },
+      },
+    });
+    await plugin(bb);
+    const route = (project: string) => "/project-sections?project=" + project;
+    const change = (project: string, action: object) => harness.behavior.fetchHttp("POST", route(project), {
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(action),
+    });
+    const read = async (project: string) => (await harness.behavior.fetchHttp("GET", route(project))).json();
+    try {
+      const first = await change("proj_one", { action: "create", name: "Work" });
+      expect(first.status).toBe(200);
+      const { id } = (await first.json()).sections[0];
+      expect((await read("proj_two")).sections).toEqual([]);
+
+      const second = await change("proj_two", { action: "create", name: "Work" });
+      expect(second.status).toBe(200);
+      expect((await second.json()).sections[0].id).not.toBe(id);
+      expect((await change("proj_two", { action: "rename", id, name: "Other" })).status).toBe(404);
+      expect((await change("proj_one", { action: "assign", id, threadId: "thr_two" })).status).toBe(404);
+
+      const writes = await Promise.all([
+        change("proj_one", { action: "assign", id, threadId: "thr_one" }),
+        change("proj_one", { action: "rename", id: "sec_shared", name: "Local name" }),
+      ]);
+      expect(writes.map(({ status }) => status)).toEqual([200, 200]);
+      expect(await read("proj_one")).toMatchObject({
+        sections: [{ id, name: "Work" }],
+        assignments: { thr_one: id },
+        legacyNames: { sec_shared: "Local name" },
+      });
+      expect(await read("proj_two")).toMatchObject({ assignments: {}, legacyNames: {} });
+
+      expect((await change("proj_one", { action: "delete", id })).status).toBe(200);
+      expect(await read("proj_one")).toMatchObject({ sections: [], assignments: { thr_one: null } });
+      expect((await read("proj_two")).sections).toHaveLength(1);
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+});
+
 describe("upload route", () => {
   it("rejects a missing mount/path and an unknown mount", async () => {
     const { harness } = await setup();

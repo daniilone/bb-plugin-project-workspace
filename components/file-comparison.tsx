@@ -7,21 +7,24 @@ import type { rpcContract } from "../server";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { errorMessage, parentRel } from "./utils";
-import { copyRemoteToLocal, downloadUrl, lookupLocalDirectory } from "./local-files";
+import { copyRemoteToLocal, downloadUrl, lookupLocalDirectory, type LocalFolderHandle, type LocalFileHandle } from "./local-files";
 import { uploadFile } from "./upload";
 import { RemoteCodeEditor } from "./code-editor";
 import { ConfirmDialog } from "./confirm-dialog";
+import { useProjectGitFile, type ProjectGitFile } from "./git-file-data";
+import { GitFileDiff, GitFileEditor } from "./git-file-view";
 
 export interface FileComparisonTarget {
   name: string;
-  localFile?: FileSystemFileHandle;
-  localRoot?: FileSystemDirectoryHandle | null;
+  git?: ProjectGitFile;
+  localFile?: LocalFileHandle;
+  localRoot?: LocalFolderHandle | null;
   relative?: string;
   server?: { mount: string; path: string };
   initialView: "local" | "server" | "diff";
 }
 
-async function resolveLocalFile(target: FileComparisonTarget): Promise<FileSystemFileHandle | null> {
+async function resolveLocalFile(target: FileComparisonTarget): Promise<LocalFileHandle | null> {
   if (target.localFile !== undefined) return target.localFile;
   if (target.localRoot == null || target.relative === undefined) return null;
   const directory = await lookupLocalDirectory(target.localRoot, parentRel(target.relative));
@@ -76,10 +79,12 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
   const rpc = useRpc<typeof rpcContract>();
   const pluginId = experimental_usePluginId();
   const codeTheme = experimental_useCodeTheme();
-  const [view, setView] = useState(target.initialView);
+  const [view, setView] = useState<FileComparisonTarget["initialView"] | "git">(target.initialView);
   const [local, setLocal] = useState<FilePreview>({ kind: "loading" });
   const [remote, setRemote] = useState<FilePreview>({ kind: "loading" });
   const [refresh, setRefresh] = useState(0);
+  const gitResult = useProjectGitFile(target.git, refresh);
+  const revision = gitResult?.revision;
   const [draft, setDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState<"upload" | "download" | "reload" | null>(null);
@@ -106,7 +111,7 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
     return () => { active = false; };
   }, [target, rpc, refresh]);
 
-  const path = target.relative ?? target.name;
+  const path = target.git?.path ?? target.relative ?? target.name;
   const reload = () => {
     setDraft(null);
     setActionError(null);
@@ -122,13 +127,15 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
       if (handle === null) throw new Error("The local file was removed.");
       const latest = await readLocalFile(target);
       if (latest.kind !== "text" || latest.text !== local.text) throw new Error("The local file changed on disk. Reload it before saving.");
-      const writer = await handle.createWritable();
+      const writer = (await handle.createWritable()).getWriter();
       try {
         await writer.write(new TextEncoder().encode(draft));
         await writer.close();
       } catch (cause) {
         await writer.abort().catch(() => {});
         throw cause;
+      } finally {
+        writer.releaseLock();
       }
       setLocal({ kind: "text", text: draft });
       onFilesChanged();
@@ -182,6 +189,12 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
     return { serverText, localText, text: parsed ? formatPatch(parsed) : null, identical: false };
   }, [local, remote, path]);
 
+  const editor = local.kind === "text" ? {
+    value: draft ?? local.text, path, ariaLabel: `${draft === null ? "View" : "Edit"} local ${path}`,
+    theme: codeTheme.theme, themeMode: codeTheme.mode, readOnly: draft === null, onChange: setDraft, onSave: () => void saveLocal(),
+  } : null;
+  const showGit = target.git !== undefined && revision?.kind !== "outside";
+
   return (
     <>
       <div className="flex flex-wrap items-center gap-1 border-b border-border px-3 py-2" aria-label="File view">
@@ -192,6 +205,7 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
             {title}
           </Button>
         ))}
+        {showGit ? <Button variant={view === "git" ? "secondary" : "ghost"} size="sm" aria-pressed={view === "git"} onClick={() => setView("git")}>Git diff</Button> : null}
         {local.kind === "text" && view === "local" ? (
           draft === null ? <Button variant="outline" size="sm" onClick={() => setDraft(local.text)}>Edit local file</Button> : (
             <Button size="sm" disabled={!dirty || busy} onClick={() => void saveLocal()}>Save local file</Button>
@@ -207,11 +221,22 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
       </div>
       {actionError === null ? null : <p role="alert" className="border-b border-border px-3 py-2 text-sm text-destructive">{actionError}</p>}
       <div className="min-h-0 flex-1 overflow-auto">
-        {view === "local" ? draft !== null && local.kind === "text" ? (
-          <div className="relative h-full min-h-0">
-            <RemoteCodeEditor value={draft} path={path} ariaLabel={`Edit local ${path}`} theme={codeTheme.theme} themeMode={codeTheme.mode} onChange={setDraft} onSave={() => void saveLocal()} />
-          </div>
-        ) : <Preview file={local} path={path} /> : view === "server" ? <Preview file={remote} path={path} /> : patch?.text ? (
+        {view === "local" ? editor !== null && revision?.kind === "text" ? (
+          <GitFileEditor revision={revision} {...editor} />
+        ) : editor !== null && draft !== null ? (
+          <RemoteCodeEditor {...editor} />
+        ) : <Preview file={local} path={path} /> : view === "git" ? revision?.kind === "text" && editor !== null ? (
+          <GitFileDiff path={path} value={editor.value} revision={revision} dirty={dirty} />
+        ) : (
+          <p className="p-4 text-sm text-muted-foreground" role="status">
+            {gitResult === undefined ? "Loading Git information…" : gitResult.error ?? (
+              revision?.kind === "ignored" ? "Git ignores this file." :
+              revision?.kind === "outside" ? "This folder is outside Git." :
+              local.kind === "loading" ? "Loading file…" :
+              local.kind === "error" ? local.message : "The Git text diff is unavailable for this file."
+            )}
+          </p>
+        ) : view === "server" ? <Preview file={remote} path={path} /> : patch?.text ? (
           <>
             <div className="grid grid-cols-2 border-b border-border bg-muted px-4 py-2 text-xs font-medium">
               <span>Server</span><span>Local</span>
@@ -261,10 +286,10 @@ export function FileComparisonDialog({ target, onClose, onFilesChanged }: {
     <Dialog open={target !== null} onOpenChange={(open) => { if (!open) { if (dirty) setDiscard(true); else onClose(); } }}>
       <DialogContent className="flex h-[85vh] w-[calc(100%-1.5rem)] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-[min(95vw,90rem)]">
         <DialogHeader className="border-b border-border p-4 pr-10">
-          <DialogTitle className="break-all font-mono">{target?.relative ?? target?.name}</DialogTitle>
+          <DialogTitle className="break-all font-mono">{target?.git?.path ?? target?.relative ?? target?.name}</DialogTitle>
           {target?.server ? <DialogDescription className="break-all">{target.server.mount}:/{target.server.path}</DialogDescription> : null}
         </DialogHeader>
-        {target === null ? null : <ComparableFile key={target.relative ?? target.name} target={target} onDirty={setDirty} onFilesChanged={onFilesChanged} />}
+        {target === null ? null : <ComparableFile key={target.git?.path ?? target.relative ?? target.name} target={target} onDirty={setDirty} onFilesChanged={onFilesChanged} />}
       </DialogContent>
     </Dialog>
     <ConfirmDialog open={discard} title="Discard unsaved local changes?" confirmLabel="Discard changes" onConfirm={onClose} onClose={() => setDiscard(false)} />
