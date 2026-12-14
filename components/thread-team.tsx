@@ -81,7 +81,7 @@ export function NewThreadProfilePicker({ teams, orchestrators, value, onChange }
 
   return (
     <fieldset className="min-w-0 space-y-3 rounded-lg border border-border px-3 pb-3 pt-1">
-      <legend className="px-1 text-sm font-medium">Agent profile</legend>
+      <legend className="px-1 text-sm font-medium">Orchestrator</legend>
       <div className="flex flex-wrap gap-2">{option("", "No profile")}</div>
       {groups.filter(({ options }) => options.length > 0).map(({ label, options }) => (
         <div key={label} className="space-y-1.5">
@@ -165,17 +165,18 @@ export function ThreadTeamSelect({ teams, orchestrators, value, onChange, disabl
     <Dialog open={open} onOpenChange={changeOpen}>
       <DialogTrigger asChild>
         <Button type="button" size="sm" variant="outline" className="min-w-0 max-w-full" disabled={disabled}>
-          <span className="shrink-0 text-muted-foreground">Agent profile</span>
+          <Icon name="orchestrator/network" fallback="Share" className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <span className="shrink-0 text-muted-foreground">Orchestrator</span>
           <span className="truncate">{appliedName}</span>
           <Icon name="ChevronDown" className="size-4 shrink-0" />
         </Button>
       </DialogTrigger>
       <DialogContent hideCloseButton className="flex max-h-[85dvh] w-[calc(100%-2rem)] max-w-3xl flex-col gap-3 p-4 sm:p-6">
         <DialogHeader className="shrink-0">
-          <DialogTitle>Choose an agent profile</DialogTitle>
+          <DialogTitle>Choose an Orchestrator profile</DialogTitle>
           <DialogDescription>Review the roles, models and instructions before applying your selection.</DialogDescription>
         </DialogHeader>
-        <div role="tablist" aria-label="Agent profiles" className="flex shrink-0 flex-wrap gap-1 border-b border-border">
+        <div role="tablist" aria-label="Orchestrator profiles" className="flex shrink-0 flex-wrap gap-1 border-b border-border">
           {tabs.map((item) => (
             <button type="button" key={item} role="tab" id={id + item} aria-controls={tab === item ? id + "-panel-" + item : undefined}
               aria-selected={tab === item} tabIndex={tab === item ? 0 : -1} disabled={saving}

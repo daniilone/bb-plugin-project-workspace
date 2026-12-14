@@ -48,7 +48,7 @@ import { ShellChannel, SftpManager, type MountInfo, type SftpSession } from "./l
 
 import { registerWorkspaceGit } from "./lib/git-server";
 import { registerProjectSections } from "./lib/project-sections-server";
-import { registerAgentTeams } from "./lib/agent-teams";
+import { orchestratorUsage, registerOrchestratorClient } from "./lib/orchestrator-client";
 import { registerProjectAiUsage } from "./lib/project-ai-usage";
 
 export { rpcContract } from "./contract";
@@ -237,7 +237,8 @@ async function capturePaneTail(session: string): Promise<string> {
 export default async function plugin(bb: BbPluginApi): Promise<void> {
   registerWorkspaceGit(bb);
   registerProjectSections(bb);
-  registerProjectAiUsage(bb, await registerAgentTeams(bb));
+  registerOrchestratorClient(bb);
+  registerProjectAiUsage(bb, orchestratorUsage(bb));
   const settings = bb.settings.define({
     configs: {
       type: "string",

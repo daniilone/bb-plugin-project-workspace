@@ -197,12 +197,14 @@ pinned threads, and sections for the selected project. Use **Archive** to browse
 and restore archived threads, or **Select** to act on several threads together.
 The title filter applies to the threads loaded in the current view.
 
-Open **Agent profiles → Teams** to configure teams with a lead and workers, each with
-its own provider, model, and instructions. Use **Agent profiles → Coordinators**
+Install and enable [Orchestrator](https://github.com/daniilone/bb-plugin-orchestrator) to select a team or coordinator in Project Workspace.
+The workspace and standard BB threads share Orchestrator's profiles and team discussions.
+
+Open **Orchestrator → Teams** to configure teams with a lead and workers, each with
+its own provider, model, and instructions. Use **Orchestrator → Coordinators**
 to set up a coordinator with its own model, instructions, and available teams.
 Use **This project** for profiles within one project and **Global library** for profiles
-available across projects. The Projects page also links directly to **Global agent
-profiles**. A global coordinator can use global teams. A project coordinator can
+available across projects. On the Projects page, **Orchestrator** opens the global library. A global coordinator can use global teams. A project coordinator can
 use both global teams and teams in its own project.
 
 **New team** and **New coordinator** open editable templates. Use **Start blank**
@@ -216,10 +218,9 @@ including short questions. A team lead assigns work to at least one worker.
 A team coordinator assigns work to at least one available team and uses its
 report in the final answer. Team and worker threads appear under their respective
 parents. Choose **No profile** to remove this instruction from the thread.
-New Codex threads started in Project Workspace look up the active profile before
+New Codex threads started with Orchestrator look up the active profile before
 each new request. Older Codex sessions can retain their original instructions and
-tool list when resumed. Start a new Project Workspace thread to use profile
-switching in that case.
+tool list when resumed.
 
 Open **Team chat** in a team lead or worker thread in Project Workspace to see
 the team's assignments, updates, and results in order, with links to the working
@@ -234,7 +235,7 @@ starting turns for other participants. Worker outcomes are added when BB reports
 that their thread has settled. The lead records the final team report for the
 coordinator when the workers' assignments have finished.
 
-For an existing thread, use **Agent profile** above the conversation once the thread
+For an existing thread, use **Orchestrator** above the conversation once the thread
 and its assignments have finished their work. Changing the selection keeps the
 thread's provider, model, and history. **Thread info**
 shows BB's related threads, changed files, and environment details for the

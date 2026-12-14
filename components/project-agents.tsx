@@ -1,8 +1,8 @@
 import { useState, type FormEvent, useEffect } from "react";
-import { experimental_ProviderModelPicker as ProviderModelPicker, useRpc, useSdk, type ExperimentalProviderModelPickerValue } from "@get-bb/plugin-sdk/app";
+import { experimental_ProviderModelPicker as ProviderModelPicker, useBbNavigate, useRpc, useSdk, type ExperimentalProviderModelPickerValue } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { defaultThreadBadgeColors, type AgentScope, type AgentRole, type AgentTeam, type MainOrchestrator, type agentTeamRpc } from "@/lib/agent-team-contract";
+import { defaultThreadBadgeColors, ORCHESTRATOR_ID, ORCHESTRATOR_UNAVAILABLE, type AgentScope, type AgentRole, type AgentTeam, type MainOrchestrator, type agentTeamRpc } from "@/lib/agent-team-contract";
 import { errorMessage } from "./utils";
 import { useAgentTeams, useMainOrchestrators } from "./thread-team";
 
@@ -78,8 +78,22 @@ function TargetScope({ projectId, scope, editable, disabled, onChange }: {
 
 export function ProjectAgents({ projectId }: { projectId?: string }) {
   const { teams, error, reload } = useAgentTeams(projectId);
+  const navigate = useBbNavigate();
   const [tab, setTab] = useState<"teams" | "orchestrators">("teams");
   const [scope, setScope] = useState<AgentScope>(projectId ? "project" : "global");
+
+  if (error?.includes(ORCHESTRATOR_UNAVAILABLE)) {
+    return (
+      <div className="space-y-2 p-4 text-sm">
+        <p>{ORCHESTRATOR_UNAVAILABLE}</p>
+        <Button asChild size="sm" variant="outline">
+          <a href="https://github.com/daniilone/bb-plugin-orchestrator" target="_blank" rel="noreferrer">Install Orchestrator</a>
+        </Button>
+        <Button size="sm" variant="ghost" onClick={() => navigate.experimental_toSettings({ section: "plugins" })}>Open plugin settings</Button>
+        <Button size="sm" variant="ghost" onClick={reload}>Refresh</Button>
+      </div>
+    );
+  }
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -88,6 +102,9 @@ export function ProjectAgents({ projectId }: { projectId?: string }) {
           <Button size="sm" variant={tab === "teams" ? "secondary" : "ghost"} aria-pressed={tab === "teams"} onClick={() => setTab("teams")}>Teams</Button>
           <Button size="sm" variant={tab === "orchestrators" ? "secondary" : "ghost"} aria-pressed={tab === "orchestrators"} onClick={() => setTab("orchestrators")}>Coordinators</Button>
         </nav>
+        <Button size="sm" variant="ghost" onClick={() => navigate.experimental_toPluginManagement(ORCHESTRATOR_ID)}>
+          Manage Orchestrator plugin
+        </Button>
         {projectId ? <nav aria-label="Profile scope" className="flex flex-wrap gap-1">
           <Button size="sm" variant={scope === "project" ? "secondary" : "ghost"} aria-pressed={scope === "project"} onClick={() => setScope("project")}>This project</Button>
           <Button size="sm" variant={scope === "global" ? "secondary" : "ghost"} aria-pressed={scope === "global"} onClick={() => setScope("global")}>Global library</Button>

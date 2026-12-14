@@ -12,7 +12,7 @@ it("reports project usage across event pages without double counting totals or i
   const end = Date.parse("2026-12-11");
   const root = makeThreadResponse({ id: "thr_root", projectId, providerId: "codex", sectionId: "section_review", createdAt: start });
   const child = makeThreadResponse({
-    id: "thr_child", projectId, providerId: "claude-code", parentThreadId: root.id, originPluginId: "project-workspace",
+    id: "thr_child", projectId, providerId: "claude-code", parentThreadId: root.id, originPluginId: "orchestrator",
     archivedAt: end, createdAt: start,
   });
   const fork = makeThreadResponse({ id: "thr_fork", projectId, providerId: "codex", createdAt: end, originKind: "fork" });
@@ -58,9 +58,6 @@ it("reports project usage across event pages without double counting totals or i
       threadSections: { list: async () => [{ id: "section_review", name: "Review" }] },
       threads: {
         list: async ({ archived }) => archived ? [child] : [root, fork, outsideProject],
-        experimental_listPluginMetadata: async () => ({ threads: [
-          { threadId: root.id, metadata: { coordinator } }, { threadId: child.id, metadata: { isAssignment: true } },
-        ] }),
         events: { list: readEvents as unknown as BbPluginApi["sdk"]["threads"]["events"]["list"] },
       },
     },
@@ -68,11 +65,11 @@ it("reports project usage across event pages without double counting totals or i
   let childAssignment = assignment as typeof assignment & { coordinator?: { id: string; name: string } };
   try {
     registerProjectAiUsage(bb, {
-      listTeams: async () => [],
-      teamFromMetadata: async () => null,
-      listOrchestrators: async () => [{ ...coordinator, name: "Current name" }],
-      orchestratorFromMetadata: (_metadata, threadId) => threadId === root.id ? coordinator : null,
-      readAssignment: (metadata) => metadata ? childAssignment : null,
+      catalog: async () => ({ teams: [], coordinators: [{ ...coordinator, name: "Current name" }] }),
+      threads: async () => [
+        { threadId: root.id, team: null, coordinator, assignment: null },
+        { threadId: child.id, team: null, coordinator: null, assignment: childAssignment },
+      ],
     });
     const report = await harness.behavior.callRpc("project_ai_usage", { projectId, from: "2026-12-11", through: "2026-12-11" });
     expect(report).toMatchObject({

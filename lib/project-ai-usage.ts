@@ -1,6 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { registerAgentTeams, UsageAssignment } from "./agent-teams";
-import type { AgentTeam } from "./agent-team-contract";
+import { ORCHESTRATOR_ID } from "./agent-team-contract";
+import type { orchestratorUsage } from "./orchestrator-client";
 import { estimateApiUsage } from "./ai-api-pricing";
 import { addAiUsage, emptyAiUsage, projectAiUsageRpc, type AiUsage, type AiUsageRow } from "./project-ai-usage-contract";
 import { readProjectSections } from "./project-sections-server";
@@ -10,7 +10,9 @@ type Threads = BbPluginApi["sdk"]["threads"];
 type ThreadResponse = Awaited<ReturnType<Threads["list"]>>[number];
 type ThreadEventRow = Awaited<ReturnType<Threads["events"]["list"]>>[number];
 type Counter = Extract<ThreadEventRow, { type: "thread/tokenUsage/updated" }>["data"]["tokenUsage"]["total"];
-type Teams = Awaited<ReturnType<typeof registerAgentTeams>>;
+type OrchestratorUsage = ReturnType<typeof orchestratorUsage>;
+type UsageBinding = Awaited<ReturnType<OrchestratorUsage["threads"]>>[number];
+type UsageAssignment = NonNullable<UsageBinding["assignment"]>;
 const usageEvents = [
   "thread/tokenUsage/updated", "client/turn/requested", "client/thread/start",
   "client/turn/start", "turn/started", "turn/input/accepted", "provider/modelFallback",
@@ -118,16 +120,15 @@ async function threadUsage(
   }
 }
 
-export function registerProjectAiUsage(bb: BbPluginApi, teams: Teams) {
+export function registerProjectAiUsage(bb: BbPluginApi, orchestrator: OrchestratorUsage) {
   const { projects, threads, threadSections } = bb.sdk;
   bb.rpc.register(projectAiUsageRpc, {
     async project_ai_usage({ projectId, from, through }, { experimental_signal: signal }) {
       await projects.get({ projectId, signal });
       const start = from === null ? -Infinity : Date.parse(from);
       const end = through === null ? Infinity : Date.parse(through) + dayMs;
-      const [sections, legacySections, configuredTeams, configuredCoordinators] = await Promise.all([
-        readProjectSections(bb, projectId), threadSections.list({ signal }), teams.listTeams(projectId),
-        teams.listOrchestrators(projectId),
+      const [sections, legacySections, catalog] = await Promise.all([
+        readProjectSections(bb, projectId), threadSections.list({ signal }), orchestrator.catalog(projectId, signal),
       ]);
       const groups = new Map(legacySections.flatMap(({ id, name }) => {
         const override = sections.legacyNames[id];
@@ -147,26 +148,12 @@ export function registerProjectAiUsage(bb: BbPluginApi, teams: Teams) {
         }
       }
 
-      const metadata = new Map<string, unknown>();
-      const ids = [...projectThreads.keys()];
-      for (let offset = 0; offset < ids.length; offset += 200) {
-        signal.throwIfAborted();
-        const batch = await threads.experimental_listPluginMetadata({ threadIds: ids.slice(offset, offset + 200), signal });
-        for (const row of batch.threads) metadata.set(row.threadId, row.metadata);
-      }
-      const bindings = new Map<string, AgentTeam>();
-      const coordinatorBindings = new Map<string, { id: string; name: string }>();
-      const delegated = new Map<string, UsageAssignment>();
-      for (const thread of projectThreads.values()) {
-        if (!metadata.has(thread.id)) continue;
-        const allowLaunch = thread.originKind !== "fork" && thread.originPluginId === bb.pluginId;
-        const team = await teams.teamFromMetadata(metadata.get(thread.id), thread.id, projectId, allowLaunch);
-        if (team !== null) bindings.set(thread.id, team);
-        const coordinator = teams.orchestratorFromMetadata(metadata.get(thread.id), thread.id, projectId, allowLaunch);
-        if (coordinator !== null) coordinatorBindings.set(thread.id, coordinator);
-        if (allowLaunch && thread.parentThreadId !== null) {
-          const assignment = teams.readAssignment(metadata.get(thread.id), projectId, thread.parentThreadId);
-          if (assignment !== null) delegated.set(thread.id, assignment);
+      const bindings = new Map<string, UsageBinding>();
+      if (catalog !== null) {
+        const ids = [...projectThreads.keys()];
+        for (let offset = 0; offset < ids.length; offset += pageSize) {
+          const batch = await orchestrator.threads(projectId, ids.slice(offset, offset + pageSize), signal);
+          for (const binding of batch) bindings.set(binding.threadId, binding);
         }
       }
 
@@ -174,8 +161,9 @@ export function registerProjectAiUsage(bb: BbPluginApi, teams: Teams) {
         const seen = new Set<string>();
         let current: ThreadResponse | undefined = thread;
         while (current && !seen.has(current.id)) {
-          const assignment = delegated.get(current.id);
-          const coordinator = assignment?.coordinator ?? coordinatorBindings.get(current.id);
+          const binding = bindings.get(current.id);
+          const assignment = binding?.assignment;
+          const coordinator = assignment?.coordinator ?? binding?.coordinator;
           if (coordinator) return coordinator;
           if (!assignment || current.parentThreadId === null) break;
           seen.add(current.id);
@@ -198,10 +186,10 @@ export function registerProjectAiUsage(bb: BbPluginApi, teams: Teams) {
       };
 
       const reportTeams = new Map<string, { id: string; name: string; members: Map<string, string> }>();
-      for (const { id, name, orchestrator, workers } of configuredTeams) {
+      for (const { id, name, orchestrator, workers } of catalog?.teams ?? []) {
         reportTeams.set(id, { id, name, members: new Map([orchestrator, ...workers].map((role) => [role.id, role.name])) });
       }
-      const reportCoordinators = new Map(configuredCoordinators.map(({ id, name }) => [id, name]));
+      const reportCoordinators = new Map((catalog?.coordinators ?? []).map(({ id, name }) => [id, name]));
       const rows = new Map<string, AiUsageRow>();
       const usedGroups = new Set(sections.sections.map(({ id }) => id));
       let threadsWithoutUsage = 0;
@@ -213,11 +201,12 @@ export function registerProjectAiUsage(bb: BbPluginApi, teams: Teams) {
           if (group !== null) usedGroups.add(group);
           const { rows: usage, recorded, legacyRole } = await threadUsage(threads, thread, start, end, signal);
           if (!recorded) threadsWithoutUsage++;
-          const bound = bindings.get(thread.id);
+          const binding = bindings.get(thread.id);
+          const bound = binding?.team;
           let assignment: UsageAssignment | null = bound ? { team: bound, member: bound.orchestrator } : null;
-          if (!assignment && thread.originPluginId === bb.pluginId && thread.originKind !== "fork" && thread.parentThreadId !== null) {
-            assignment = delegated.get(thread.id) ?? null;
-            const parent = bindings.get(thread.parentThreadId);
+          if (!assignment && thread.originPluginId === ORCHESTRATOR_ID && thread.originKind !== "fork" && thread.parentThreadId !== null) {
+            assignment = binding?.assignment ?? null;
+            const parent = bindings.get(thread.parentThreadId)?.team;
             if (!assignment && parent && legacyRole !== undefined) {
               assignment = { team: parent, member: parent.workers.find(({ name }) => name === legacyRole) ?? null };
             }

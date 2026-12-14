@@ -8,7 +8,7 @@ import {
   useBbNavigate,
   type ExperimentalThread,
 } from "@get-bb/plugin-sdk/app";
-import { agentTeamRpc, type AgentTeam, type MainOrchestrator } from "../lib/agent-team-contract";
+import { agentTeamRpc, ORCHESTRATOR_ID, type AgentTeam, type MainOrchestrator } from "../lib/agent-team-contract";
 import { cn } from "@/lib/utils";
 import { Button } from "./ui/button";
 import { Icon } from "./ui/icon";
@@ -16,11 +16,12 @@ import { ThreadTeamControls } from "./thread-team";
 import { TeamChat } from "./team-chat";
 import { uncommittedFilesLabel, WorkspaceThreadChanges } from "./workspace-thread-changes";
 
-export function WorkspaceThreadPane({ projectId, threadId, topic, thread, teams, orchestrators }: {
+export function WorkspaceThreadPane({ projectId, threadId, topic, thread, teams, orchestrators, orchestratorUnavailable }: {
   projectId: string;
   threadId: string;
   topic?: string;
   thread: ExperimentalThread | null;
+  orchestratorUnavailable: boolean;
   teams: readonly AgentTeam[];
   orchestrators: readonly MainOrchestrator[];
 }) {
@@ -34,7 +35,8 @@ export function WorkspaceThreadPane({ projectId, threadId, topic, thread, teams,
   const environment = thread?.environmentId ? { id: thread.environmentId } : null;
   const [teamChatThread, setTeamChatThread] = useState<string>();
   const { data: teamChat } = useRpcQuery({
-    contract: agentTeamRpc, method: "agent_team_chat", input: { projectId, threadId }, enabled: thread !== null,
+    contract: agentTeamRpc, pluginId: ORCHESTRATOR_ID, method: "agent_team_chat",
+    input: { projectId, threadId }, enabled: thread !== null && !orchestratorUnavailable,
   });
   const showTeamChat = teamChatThread === threadId && teamChat != null;
 
@@ -87,7 +89,7 @@ export function WorkspaceThreadPane({ projectId, threadId, topic, thread, teams,
       </header>
       <div className="flex min-h-0 flex-1">
         <div className={cn("min-w-0 flex-1 flex-col", showInfo && !wide ? "hidden" : "flex")}>
-          {thread ? <ThreadTeamControls key={`team:${threadId}`} projectId={projectId} threadId={threadId} teams={teams} orchestrators={orchestrators} /> : null}
+          {thread && !orchestratorUnavailable ? <ThreadTeamControls key={`team:${threadId}`} projectId={projectId} threadId={threadId} teams={teams} orchestrators={orchestrators} /> : null}
           {teamChat ? (
             <div className="flex gap-1 border-b border-border px-3 py-1" role="group" aria-label="Conversation view">
               <Button type="button" size="sm" variant={showTeamChat ? "ghost" : "secondary"}

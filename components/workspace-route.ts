@@ -2,7 +2,7 @@ export const WORKSPACE_PATH = "workspace";
 
 export const workspaceViews = {
   threads: "Threads",
-  agents: "Agent profiles",
+  agents: "Orchestrator",
   files: "Files",
   git: "Git",
   "ai-usage": "AI Usage",

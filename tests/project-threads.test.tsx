@@ -6,7 +6,8 @@ import type { PluginSidebarThread } from "@get-bb/plugin-sdk/app";
 import { expect, it, vi } from "vitest";
 import { ProjectAgents } from "../components/project-agents";
 import { ProjectThreads } from "../components/project-threads";
-import { agentTeamRpc, type AgentTeam, type MainOrchestrator, type ThreadBadges } from "../lib/agent-team-contract";
+import { agentThreadLaunchRpc } from "../lib/agent-thread-launch";
+import { agentTeamRpc, ORCHESTRATOR_UNAVAILABLE, type AgentTeam, type MainOrchestrator, type ThreadBadges } from "../lib/agent-team-contract";
 import { PROJECT_SECTIONS_ROUTE, type ProjectSections, type SectionAction } from "../lib/project-sections";
 
 function thread(id: string, projectId: string, displayTitle: string, sectionId: string | null = null) {
@@ -45,8 +46,8 @@ it("keeps a single team panel when switching between ready and loading threads",
   });
 
   try {
-    await screen.findByRole("button", { name: /Agent profile Build and review/ });
-    expect(screen.getAllByRole("button", { name: /^Agent profile / })).toHaveLength(1);
+    await screen.findByRole("button", { name: /Orchestrator Build and review/ });
+    expect(screen.getAllByRole("button", { name: /^Orchestrator / })).toHaveLength(1);
     expect(screen.queryByText("Assignments")).toBeNull();
     const list = within(screen.getByLabelText("Active threads"));
     const worker = list.getByRole("button", { name: "Worker thread" });
@@ -67,21 +68,21 @@ it("keeps a single team panel when switching between ready and loading threads",
     fireEvent.click(info);
     expect(screen.queryByRole("region", { name: "Thread info" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Loading thread" }));
-    expect(screen.queryByRole("button", { name: /^Agent profile / })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Orchestrator / })).toBeNull();
     expect(screen.getByTestId("bb-thread-chat").getAttribute("data-thread-id")).toBe(second);
 
     fireEvent.click(screen.getByRole("button", { name: "First thread" }));
-    await screen.findByRole("button", { name: /Agent profile Build and review/ });
-    expect(screen.getAllByRole("button", { name: /^Agent profile / })).toHaveLength(1);
+    await screen.findByRole("button", { name: /Orchestrator Build and review/ });
+    expect(screen.getAllByRole("button", { name: /^Orchestrator / })).toHaveLength(1);
     expect(screen.getAllByTestId("bb-thread-chat")).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: /Agent profile Build and review/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Orchestrator Build and review/ }));
     const dialog = within(screen.getByRole("dialog"));
     fireEvent.click(dialog.getByRole("button", { name: "No profile" }));
     const apply = dialog.getByRole("button", { name: "Apply selection" });
     fireEvent.click(apply);
     expect((await dialog.findByRole("alert")).textContent).toContain("Could not save profile");
     fireEvent.click(apply);
-    await screen.findByRole("button", { name: "Agent profile No profile" });
+    await screen.findByRole("button", { name: "Orchestrator No profile" });
     expect(save.mock.calls).toEqual([
       [{ projectId, threadId: first, teamId: null }],
       [{ projectId, threadId: first, teamId: null }],
@@ -262,6 +263,41 @@ it("shows profile and agent badges and connects children at each visible level",
   }
 });
 
+it("links to the Orchestrator repository when the plugin is unavailable", async () => {
+  const slot = renderSlot({ component: ProjectAgents }, { projectId: "proj_one" }, {
+    experimental_rpcContract: agentTeamRpc,
+    rpc: { agent_teams_list: () => { throw new Error(ORCHESTRATOR_UNAVAILABLE); } },
+  });
+  try {
+    const link = await screen.findByRole("link", { name: "Install Orchestrator" });
+    expect(link.getAttribute("href")).toBe("https://github.com/daniilone/bb-plugin-orchestrator");
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+it("starts an ordinary thread when Orchestrator is unavailable", async () => {
+  const projectId = "proj_one";
+  const spawn = vi.fn(async () => ({ id: "thr_local" } as never));
+  const unavailable = () => { throw new Error(`HTTP 404: ${ORCHESTRATOR_UNAVAILABLE}`); };
+  vi.stubGlobal("fetch", async () => Response.json({ sections: [], legacyNames: {}, assignments: {} }));
+  const slot = renderSlot({ component: ProjectThreads }, { projectId }, {
+    experimental_rpcContract: agentTeamRpc,
+    rpc: { agent_teams_list: unavailable, agent_orchestrators_list: unavailable },
+    sdk: { threads: { spawn } },
+  });
+  try {
+    await waitFor(() => expect(screen.queryByRole("group", { name: "Orchestrator" })).toBeNull());
+    fireEvent.change(screen.getByTestId("bb-new-thread-composer-input"), { target: { value: "Start work" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
+    await waitFor(() => expect(spawn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ projectId })));
+  } finally {
+    slot.lifecycle.unmount();
+    vi.unstubAllGlobals();
+    window.localStorage.clear();
+  }
+});
+
 it("passes the selected team through the regular thread composer", async () => {
   const projectId = "proj_one";
   const role = {
@@ -275,18 +311,17 @@ it("passes the selected team through the regular thread composer", async () => {
     orchestrator: { ...role, id: "1760a865-9fab-4d9d-9f35-0fa95347c78d" },
     workers: [{ ...role, name: "Reviewer", id: "33992717-0d8c-4368-8cf0-8010ec58b2b2" }],
   };
-  const binding = { projectId, team, signature: "a".repeat(64) };
-  const prepare = vi.fn((_input: unknown) => binding);
-  const spawn = vi.fn(async () => ({ id: "thr_created" } as never));
+  const spawn = vi.fn(() => ({ id: "thr_created" }));
+  const localSpawn = vi.fn(async () => ({ id: "thr_local" } as never));
   vi.stubGlobal("fetch", async () => Response.json({ sections: [], legacyNames: {}, assignments: {} }));
   const slot = renderSlot({ component: ProjectThreads }, { projectId }, {
-    experimental_rpcContract: agentTeamRpc,
-    rpc: { agent_teams_list: () => [team], agent_orchestrators_list: () => [], agent_thread_prepare: prepare },
-    sdk: { threads: { spawn } },
+    experimental_rpcContract: { ...agentTeamRpc, ...agentThreadLaunchRpc },
+    rpc: { agent_teams_list: () => [team], agent_orchestrators_list: () => [], agent_thread_spawn: spawn },
+    sdk: { threads: { spawn: localSpawn } },
   });
 
   try {
-    const picker = within(screen.getByRole("group", { name: "Agent profile" }));
+    const picker = within(screen.getByRole("group", { name: "Orchestrator" }));
     const teamOption = await picker.findByRole<HTMLInputElement>("radio", { name: team.name });
     const noProfile = picker.getByRole<HTMLInputElement>("radio", { name: "No profile" });
     expect(noProfile.checked).toBe(true);
@@ -308,12 +343,10 @@ it("passes the selected team through the regular thread composer", async () => {
     expect(prompt.value).toBe("Start work");
     fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
     await waitFor(() => expect(spawn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      projectId,
-      providerId: "codex",
-      model: "orchestrator-model",
-      pluginMetadata: { agentTeam: binding },
+      request: expect.objectContaining({ projectId, providerId: "codex", model: "orchestrator-model" }),
+      profile: { kind: "team", id: team.id },
     })));
-    expect(prepare).toHaveBeenCalledExactlyOnceWith({ projectId, teamId: team.id });
+    expect(localSpawn).not.toHaveBeenCalled();
   } finally {
     slot.lifecycle.unmount();
     vi.unstubAllGlobals();
@@ -528,17 +561,14 @@ it("creates a coordinator from Agent settings and selects it for a new thread", 
     settings.lifecycle.unmount();
   }
 
-  const binding = { projectId, orchestrator: { ...role, id: profiles[0].id, name: "Delivery" }, signature: "a".repeat(64) };
-  const prepare = vi.fn(() => binding);
-  const spawn = vi.fn(async () => ({ id: "thr_created" } as never));
+  const spawn = vi.fn(() => ({ id: "thr_created" }));
   vi.stubGlobal("fetch", async () => Response.json({ sections: [], legacyNames: {}, assignments: {} }));
   const composer = renderSlot({ component: ProjectThreads }, { projectId }, {
-    experimental_rpcContract: agentTeamRpc,
-    rpc: { ...rpc, agent_orchestrator_prepare: prepare },
-    sdk: { threads: { spawn } },
+    experimental_rpcContract: { ...agentTeamRpc, ...agentThreadLaunchRpc },
+    rpc: { ...rpc, agent_thread_spawn: spawn },
   });
   try {
-    const picker = within(screen.getByRole("group", { name: "Agent profile" }));
+    const picker = within(screen.getByRole("group", { name: "Orchestrator" }));
     const coordinator = await picker.findByRole<HTMLInputElement>("radio", { name: "Delivery" });
     for (const { name } of teams) expect(picker.getByRole("radio", { name })).toBeTruthy();
 
@@ -556,9 +586,9 @@ it("creates a coordinator from Agent settings and selects it for a new thread", 
     fireEvent.change(screen.getByTestId("bb-new-thread-composer-input"), { target: { value: "Ship export" } });
     fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
     await waitFor(() => expect(spawn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      projectId, providerId: "codex", model: "main-model", pluginMetadata: { agentOrchestrator: binding },
+      request: expect.objectContaining({ projectId, providerId: "codex", model: "main-model" }),
+      profile: { kind: "orchestrator", id: profiles[0].id },
     })));
-    expect(prepare).toHaveBeenCalledExactlyOnceWith({ projectId, orchestratorId: profiles[0].id });
   } finally {
     composer.lifecycle.unmount();
     vi.unstubAllGlobals();

@@ -178,15 +178,15 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
 
   const patch = useMemo(() => {
     if ((local.kind !== "text" && local.kind !== "missing") || (remote.kind !== "text" && remote.kind !== "missing")) return null;
-    const serverText = remote.kind === "text" ? remote.text : "";
     const localText = local.kind === "text" ? local.text : "";
-    if (serverText === localText) return { serverText, localText, text: "", identical: local.kind === remote.kind };
+    const serverText = remote.kind === "text" ? remote.text : "";
+    if (localText === serverText) return { localText, serverText, text: "", identical: local.kind === remote.kind };
     const parsed = structuredPatch(
-      remote.kind === "missing" ? "/dev/null" : path,
       local.kind === "missing" ? "/dev/null" : path,
-      serverText, localText, undefined, undefined, { context: 3, timeout: 350 },
+      remote.kind === "missing" ? "/dev/null" : path,
+      localText, serverText, undefined, undefined, { context: 3, timeout: 350 },
     );
-    return { serverText, localText, text: parsed ? formatPatch(parsed) : null, identical: false };
+    return { localText, serverText, text: parsed ? formatPatch(parsed) : null, identical: false };
   }, [local, remote, path]);
 
   const editor = local.kind === "text" ? {
@@ -239,13 +239,13 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
         ) : view === "server" ? <Preview file={remote} path={path} /> : patch?.text ? (
           <>
             <div className="grid grid-cols-2 border-b border-border bg-muted px-4 py-2 text-xs font-medium">
-              <span>Server</span><span>Local</span>
+              <span>Local</span><span>Server</span>
             </div>
             <Diff
               path={path}
               patch={patch.text}
               view="split"
-              experimental_fullFileContents={{ old: { path, content: patch.serverText }, new: { path, content: patch.localText } }}
+              experimental_fullFileContents={{ old: { path, content: patch.localText }, new: { path, content: patch.serverText } }}
             />
           </>
         ) : patch !== null ? (
@@ -254,8 +254,8 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
           </p>
         ) : (
           <div className="grid grid-cols-2 divide-x divide-border">
-            <section aria-label="Server version"><h3 className="px-4 pt-3 text-xs font-medium">Server</h3><Preview file={remote} path={path} /></section>
             <section aria-label="Local version"><h3 className="px-4 pt-3 text-xs font-medium">Local</h3><Preview file={local} path={path} /></section>
+            <section aria-label="Server version"><h3 className="px-4 pt-3 text-xs font-medium">Server</h3><Preview file={remote} path={path} /></section>
           </div>
         )}
       </div>

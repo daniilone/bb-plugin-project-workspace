@@ -108,7 +108,7 @@ export function WorkspacePage({ subPath }: { subPath: string }) {
         {path === GLOBAL_AGENTS_PATH ? (
           <main className="flex h-full min-h-0 flex-col">
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-3">
-              <h1 className="text-xl font-semibold">Global agent profiles</h1>
+              <h1 className="text-xl font-semibold">Orchestrator</h1>
               <Button variant="ghost" size="sm" onClick={() => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: PROJECT_PICKER_PATH })}>Back to projects</Button>
             </div>
             <ProjectAgents />
@@ -134,7 +134,7 @@ function ProjectPicker({ projects, error, onOpen, onRetry }: {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h1 className="text-xl font-semibold">Projects</h1>
           <div className="flex flex-wrap gap-1">
-            <Button variant="ghost" size="sm" onClick={() => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: GLOBAL_AGENTS_PATH })}>Global agent profiles</Button>
+            <Button variant="ghost" size="sm" onClick={() => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: GLOBAL_AGENTS_PATH })}>Orchestrator</Button>
             <Button variant="ghost" size="sm" onClick={() => navigate.toPluginPanel("mounts")}>Manage SSH connections</Button>
           </div>
         </div>

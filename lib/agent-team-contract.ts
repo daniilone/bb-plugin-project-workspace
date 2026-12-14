@@ -1,13 +1,17 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
+// Wire contract for the standalone Orchestrator plugin.
+export const ORCHESTRATOR_ID = "orchestrator";
+export const ORCHESTRATOR_UNAVAILABLE = "Install and enable Orchestrator to select a team or coordinator.";
+
 const bbId = z.string().regex(/^[a-zA-Z0-9_-]+$/).max(128);
 export const defaultThreadBadgeColors = {
   orchestrator: "#233c73",
   team: "#245a46",
   agent: "#694983",
 };
-export const threadBadgeColorSchema = z.string().regex(/^#[0-9a-f]{6}$/i);
+const threadBadgeColorSchema = z.string().regex(/^#[0-9a-f]{6}$/i);
 const badgeColor = threadBadgeColorSchema.optional();
 const globalScope = z.literal("global").optional();
 export type AgentScope = "project" | "global";
@@ -42,24 +46,14 @@ export const agentTeamSchema = z.object({
     && new Set(roles.map(({ name }) => name.toLowerCase())).size === roles.length;
 }, { message: "Each role must have a unique name and ID." });
 
-export const agentPromptSchema = z.string().trim().min(1).max(24000);
 export type AgentRole = z.infer<typeof agentRoleSchema>;
 export type AgentTeam = z.infer<typeof agentTeamSchema>;
-export const coordinatorRoleSchema = agentRoleSchema.extend({ scope: globalScope });
+const coordinatorRoleSchema = agentRoleSchema.extend({ scope: globalScope });
 export const mainOrchestratorSchema = coordinatorRoleSchema.extend({
   teamIds: z.array(z.uuid()).min(1).refine((ids) => new Set(ids).size === ids.length, "Choose each team once."),
 });
 export type MainOrchestrator = z.infer<typeof mainOrchestratorSchema>;
 
-export const teamBindingSchema = z.object({
-  projectId: bbId,
-  threadId: bbId.optional(),
-  team: agentTeamSchema,
-  signature: z.string().regex(/^[a-f0-9]{64}$/),
-});
-export type TeamBinding = z.infer<typeof teamBindingSchema>;
-export const orchestratorBindingSchema = teamBindingSchema.omit({ team: true }).extend({ orchestrator: coordinatorRoleSchema });
-export type OrchestratorBinding = z.infer<typeof orchestratorBindingSchema>;
 const threadContext = z.object({ projectId: bbId, threadId: bbId });
 export const teamChatPageSchema = z.object({
   before: z.number().int().positive().optional(),
@@ -130,14 +124,6 @@ export const agentTeamRpc = defineRpcContract({
   agent_orchestrators_delete: {
     input: mutationContext.extend({ orchestratorId: z.uuid() }),
     output: z.null(),
-  },
-  agent_orchestrator_prepare: {
-    input: z.object({ projectId: bbId, orchestratorId: z.uuid() }),
-    output: orchestratorBindingSchema,
-  },
-  agent_thread_prepare: {
-    input: z.object({ projectId: bbId, teamId: z.uuid() }),
-    output: teamBindingSchema,
   },
   agent_thread_get: {
     input: threadContext,

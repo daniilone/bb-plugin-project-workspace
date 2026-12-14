@@ -128,13 +128,13 @@ const PROD_VIEW = {
 };
 
 describe("SSH connections page", () => {
-  it("opens Agent profiles and AI statistics from the project sidebar", () => {
+  it("opens Orchestrator and AI statistics from the project sidebar", () => {
     const slot = renderSlot({ component: WorkspaceSidebar }, { subPath: "project/proj_main" });
 
     try {
       const sidebar = within(screen.getByRole("navigation", { name: "Project navigation" }));
-      expect(sidebar.getAllByRole("button").map((button) => button.textContent)).toEqual(["Threads", "Agent profiles", "Files", "Git", "AI Usage"]);
-      fireEvent.click(sidebar.getByRole("button", { name: "Agent profiles" }));
+      expect(sidebar.getAllByRole("button").map((button) => button.textContent)).toEqual(["Threads", "Orchestrator", "Files", "Git", "AI Usage"]);
+      fireEvent.click(sidebar.getByRole("button", { name: "Orchestrator" }));
       expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "project/proj_main/agents" } });
       fireEvent.click(sidebar.getByRole("button", { name: "AI Usage" }));
       expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "project/proj_main/ai-usage" } });
@@ -593,8 +593,8 @@ describe("SSH connections page", () => {
     const diff = await screen.findByTestId("bb-diff");
     await waitFor(() => expect(fetchTransfer.mock.calls.filter(([url]) => url.includes("fingerprint=true"))).toHaveLength(2));
     expect(diff.getAttribute("data-view")).toBe("split");
-    expect(diff.textContent).toContain("-from server");
-    expect(diff.textContent).toContain("+from local!");
+    expect(diff.textContent).toContain("-from local!");
+    expect(diff.textContent).toContain("+from server");
     fireEvent.click(screen.getByRole("button", { name: "Local" }));
     expect((await screen.findByTestId("bb-source-code")).textContent).toContain("from local!");
     fireEvent.click(screen.getByRole("button", { name: "Edit local file" }));
