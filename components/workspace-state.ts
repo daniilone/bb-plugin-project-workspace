@@ -1,14 +1,9 @@
-import { parseWorkspaceRoute } from "./workspace-route";
+import { parseWorkspaceRoute, projectViewPath, type WorkspaceView } from "./workspace-route";
 
 export const PROJECT_PICKER_PATH = "projects";
 export const GLOBAL_AGENTS_PATH = "agent-profiles";
 const locationKey = "project-workspace:workspace-location";
-const tabsKey = "project-workspace:workspace-tabs";
-
-export interface WorkspaceTab {
-  projectId: string;
-  path: string;
-}
+const projectPathsKey = "project-workspace:workspace-tabs";
 
 function read(key: string): string | null {
   try { return window.localStorage.getItem(key); } catch { return null; }
@@ -28,24 +23,45 @@ export function rememberWorkspaceSubPath(subPath: string): void {
   if (subPath === PROJECT_PICKER_PATH || subPath === GLOBAL_AGENTS_PATH || parseWorkspaceRoute(subPath) !== null) write(locationKey, subPath);
 }
 
-export function readWorkspaceTabs(): WorkspaceTab[] {
+const pinnedProjectsKey = "project-workspace:pinned-projects";
+
+export function readPinnedWorkspaceProjects(): Set<string> {
   try {
-    const saved: unknown = JSON.parse(read(tabsKey) ?? "[]");
-    if (!Array.isArray(saved)) return [];
-    const tabs = new Map<string, WorkspaceTab>();
-    for (const path of saved) {
-      if (typeof path !== "string") continue;
-      const project = parseWorkspaceRoute(path);
-      if (project !== null) tabs.set(project.id, { projectId: project.id, path });
-    }
-    return [...tabs.values()];
-  } catch {
-    return [];
-  }
+    const saved: unknown = JSON.parse(read(pinnedProjectsKey) ?? "[]");
+    if (Array.isArray(saved)) return new Set(saved.filter((id): id is string => typeof id === "string"));
+  } catch {}
+  return new Set();
 }
 
-export function rememberWorkspaceTabs(tabs: readonly WorkspaceTab[]): void {
-  write(tabsKey, JSON.stringify(tabs.map((tab) => tab.path)));
+export function rememberPinnedWorkspaceProjects(projects: ReadonlySet<string>): void {
+  write(pinnedProjectsKey, JSON.stringify([...projects]));
+}
+
+function readWorkspaceProjectPaths(): Map<string, string> {
+  const paths = new Map<string, string>();
+  try {
+    const saved: unknown = JSON.parse(read(projectPathsKey) ?? "[]");
+    if (Array.isArray(saved)) {
+      for (const path of saved) {
+        if (typeof path !== "string") continue;
+        const project = parseWorkspaceRoute(path);
+        if (project !== null) paths.set(project.id, path);
+      }
+    }
+  } catch {}
+  return paths;
+}
+
+export function workspaceProjectPath(projectId: string): string {
+  return readWorkspaceProjectPaths().get(projectId) ?? projectViewPath(projectId, "threads");
+}
+
+export function rememberWorkspaceProjectPath(projectId: string, view: WorkspaceView): void {
+  const paths = readWorkspaceProjectPaths();
+  const path = projectViewPath(projectId, view);
+  if (paths.get(projectId) === path) return;
+  paths.set(projectId, path);
+  write(projectPathsKey, JSON.stringify([...paths.values()]));
 }
 
 export function readWorkspaceThread(projectId: string): string | undefined {

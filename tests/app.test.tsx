@@ -12,7 +12,8 @@ import type * as SdkApp from "@get-bb/plugin-sdk/app";
 import { rpcContract } from "../contract";
 import type { FsEntry, SshFsConfig } from "../contract";
 import { RemoteFileEditor } from "../components/file-editor";
-import { WorkspacePage, WorkspaceSidebar } from "../components/workspace-page";
+import { WorkspacePage } from "../components/workspace-page";
+import { WorkspaceSidebar } from "../components/workspace-sidebar";
 import { ProjectGit } from "../components/project-git";
 import { LocalBrowser } from "../components/local-browser";
 import { RemoteBrowser } from "../components/remote-browser";
@@ -128,16 +129,215 @@ const PROD_VIEW = {
 };
 
 describe("SSH connections page", () => {
-  it("opens Orchestrator and AI statistics from the project sidebar", () => {
-    const slot = renderSlot({ component: WorkspaceSidebar }, { subPath: "project/proj_main" });
+  it("lists all BB projects in the sidebar and opens the selected project", async () => {
+    const list = vi.fn(async () => [
+      { id: "proj_main", name: "Main site" },
+      { id: "proj_other", name: "Other site" },
+      { id: "proj_personal", name: "Personal", kind: "personal" },
+    ] as never);
+    window.localStorage.setItem("project-workspace:workspace-tabs", JSON.stringify(["project/proj_personal/git"]));
+    const slot = renderSlot({ component: app.navPanels[1]!.experimental_sidebar! }, { subPath: "project/proj_main" }, {
+      sdk: { projects: { list } },
+    });
 
     try {
-      const sidebar = within(screen.getByRole("navigation", { name: "Project navigation" }));
-      expect(sidebar.getAllByRole("button").map((button) => button.textContent)).toEqual(["Threads", "Orchestrator", "Files", "Git", "AI Usage"]);
-      fireEvent.click(sidebar.getByRole("button", { name: "Orchestrator" }));
-      expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "project/proj_main/agents" } });
-      fireEvent.click(sidebar.getByRole("button", { name: "AI Usage" }));
-      expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "project/proj_main/ai-usage" } });
+      const sidebar = within(screen.getByRole("navigation", { name: "Projects" }));
+      await sidebar.findByRole("button", { name: "Personal" });
+      expect(sidebar.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+        "Personal", "Main site", "Other site",
+      ]);
+      expect(list).toHaveBeenCalledWith(expect.objectContaining({ includePersonal: true }));
+      expect(sidebar.getByRole("button", { name: "Main site" }).getAttribute("aria-current")).toBe("page");
+      fireEvent.click(sidebar.getByRole("button", { name: "Other site" }));
+      expect(slot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "project/proj_other/threads" } });
+      fireEvent.click(sidebar.getByRole("button", { name: "Personal" }));
+      expect(slot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "project/proj_personal/git" } });
+      slot.lifecycle.rerender(<WorkspaceSidebar subPath="project/proj_other/threads" />);
+      expect(sidebar.getByRole("button", { name: "Other site" }).getAttribute("aria-current")).toBe("page");
+      fireEvent.click(sidebar.getByRole("button", { name: "Projects overview" }));
+      expect(slot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "projects" } });
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("shows the full default project path in a custom tooltip", async () => {
+    const sourcePath = String.raw`C:\workspace\projects\Main site`;
+    const slot = renderSlot({ component: WorkspaceSidebar }, { subPath: "project/proj_main" }, {
+      sdk: { projects: { list: async () => [
+        { id: "proj_main", name: "Main site", sources: [
+          { path: "/workspace/secondary", isDefault: false },
+          { path: sourcePath, isDefault: true },
+        ] },
+      ] as never } },
+    });
+
+    try {
+      const project = await screen.findByRole("button", { name: "Main site" });
+      expect(project.hasAttribute("title")).toBe(false);
+      fireEvent.pointerMove(project, { pointerType: "mouse" });
+      expect((await screen.findByRole("tooltip")).textContent).toBe(sourcePath);
+      fireEvent.pointerLeave(project);
+      await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("shows active and unread threads independently for each project", async () => {
+    const thread = (projectId: string, fields: Partial<SdkApp.PluginSidebarThread>) => ({
+      projectId,
+      parentThreadId: null,
+      status: "idle",
+      runtimeStatus: "idle",
+      hasPendingInteraction: false,
+      isArchived: false,
+      isHidden: false,
+      isUnread: false,
+      activity: { workflows: 0, backgroundAgents: 0, backgroundCommands: 0, planMode: 0 },
+      ...fields,
+    }) as SdkApp.PluginSidebarThread;
+    const slot = renderSlot({ component: WorkspaceSidebar }, { subPath: "project/proj_main" }, {
+      sdk: { projects: { list: async () => [
+        { id: "proj_main", name: "Main site" },
+        { id: "proj_background", name: "Background" },
+        { id: "proj_unread", name: "Unread only" },
+        { id: "proj_idle", name: "Idle" },
+      ] as never } },
+      sidebarThreads: { threads: [
+        thread("proj_main", { id: "thr_main", status: "active", runtimeStatus: "active", isUnread: true }),
+        thread("proj_background", { id: "thr_background", activity: { workflows: 0, backgroundAgents: 0, backgroundCommands: 1, planMode: 0 } }),
+        thread("proj_unread", { id: "thr_unread", isUnread: true }),
+        thread("proj_idle", { id: "thr_waiting", status: "active", runtimeStatus: "waiting-for-host" }),
+        thread("proj_idle", { id: "thr_hidden", runtimeStatus: "active", isUnread: true, isHidden: true }),
+        thread("proj_idle", { id: "thr_archived", isUnread: true, isArchived: true }),
+      ] },
+    });
+
+    try {
+      const both = await screen.findByRole("button", { name: "Main site" });
+      expect(both.getAttribute("aria-description")).toBe("Active threads. Unread threads");
+      expect(screen.getByRole("button", { name: "Background" }).getAttribute("aria-description")).toBe("Active threads");
+      expect(screen.getByRole("button", { name: "Unread only" }).getAttribute("aria-description")).toBe("Unread threads");
+      expect(screen.getByRole("button", { name: "Idle" }).getAttribute("aria-description")).toBeNull();
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("searches projects, persists pins, and reorders projects in BB", async () => {
+    const main = { id: "proj_main", name: "Main site", kind: "standard" };
+    const other = { id: "proj_other", name: "Other site", kind: "standard" };
+    const personal = { id: "proj_personal", name: "Personal", kind: "personal" };
+    let projects = [main, other, personal];
+    const reorder = vi.fn(async ({ previousProjectId }: { previousProjectId: string | null }) => {
+      projects = previousProjectId === null ? [other, main, personal] : [main, other, personal];
+      return projects as never;
+    });
+    const options = { sdk: { projects: { list: async () => projects as never, reorder } } };
+    let slot = renderSlot({ component: WorkspaceSidebar }, { subPath: "project/proj_main" }, options);
+    const openMenu = async (name: string) => {
+      fireEvent.keyDown(await screen.findByRole("button", { name: `Actions for ${name}` }), { key: "Enter" });
+      return within(await screen.findByRole("menu"));
+    };
+
+    try {
+      const search = screen.getByRole("searchbox", { name: "Search projects" });
+      await screen.findByRole("button", { name: "Main site" });
+      fireEvent.change(search, { target: { value: " OTHER " } });
+      expect(screen.queryByRole("button", { name: "Main site" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Other site" })).toBeTruthy();
+      fireEvent.change(search, { target: { value: "" } });
+
+      const otherMenu = await openMenu("Other site");
+      fireEvent.click(otherMenu.getByRole("menuitem", { name: "Move up" }));
+      expect(reorder).toHaveBeenCalledWith({ projectId: other.id, previousProjectId: null, nextProjectId: main.id });
+      await waitFor(() => {
+        expect(screen.getAllByRole("listitem").map((item) => item.textContent)).toEqual(["Personal", "Other site", "Main site"]);
+      });
+
+      const otherRow = screen.getByRole("button", { name: "Other site" }).closest("li")!;
+      const mainRow = screen.getByRole("button", { name: "Main site" }).closest("li")!;
+      const dataTransfer = { setData: vi.fn(), effectAllowed: "", dropEffect: "" };
+      fireEvent.dragStart(otherRow, { dataTransfer });
+      fireEvent.dragOver(mainRow, { dataTransfer });
+      fireEvent.drop(mainRow, { dataTransfer });
+      expect(reorder).toHaveBeenLastCalledWith({ projectId: other.id, previousProjectId: main.id, nextProjectId: null });
+      await waitFor(() => {
+        expect(screen.getAllByRole("listitem").map((item) => item.textContent)).toEqual(["Personal", "Main site", "Other site"]);
+      });
+
+      const mainMenu = await openMenu("Main site");
+      fireEvent.click(mainMenu.getByRole("menuitem", { name: "Pin" }));
+      expect(within(screen.getByRole("list", { name: "Pinned projects" })).getByRole("button", { name: "Main site" })).toBeTruthy();
+
+      slot.lifecycle.unmount();
+      slot = renderSlot({ component: WorkspaceSidebar }, { subPath: "project/proj_main" }, options);
+      const pinned = await screen.findByRole("list", { name: "Pinned projects" });
+      expect(within(pinned).getAllByRole("listitem").map((item) => item.textContent)).toEqual(["Personal", "Main site"]);
+      const pinnedMenu = await openMenu("Main site");
+      fireEvent.click(pinnedMenu.getByRole("menuitem", { name: "Unpin" }));
+      expect(within(pinned).getAllByRole("listitem").map((item) => item.textContent)).toEqual(["Personal"]);
+      expect(within(pinned).queryByRole("button", { name: "Actions for Personal" })).toBeNull();
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("creates, renames, and deletes BB projects from the sidebar", async () => {
+    const original = { id: "proj_main", name: "Main site", kind: "standard" };
+    const created = { id: "proj_new", name: "New site", kind: "standard" };
+    let projects = [original];
+    const create = vi.fn(async () => {
+      projects = [...projects, created];
+      return created as never;
+    });
+    const update = vi.fn(async ({ name }: { name?: string }) => {
+      const renamed = { ...original, name: name! };
+      projects = projects.map((project) => project.id === original.id ? renamed : project);
+      return renamed as never;
+    });
+    const deleteProject = vi.fn().mockRejectedValueOnce(new Error("BB is busy")).mockImplementation(async () => {
+      projects = projects.filter(({ id }) => id !== original.id);
+      return { status: "in_progress" };
+    });
+    const slot = renderSlot({ component: WorkspaceSidebar }, { subPath: "project/proj_main" }, {
+      sdk: {
+        projects: { list: async () => projects as never, create, update, delete: deleteProject },
+        hosts: { list: async () => [{ id: "host_main", name: "Workstation", status: "connected" }] as never },
+      },
+    });
+
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "New project" }));
+      let dialog = within(await screen.findByRole("dialog", { name: "New BB project" }));
+      await dialog.findByRole("option", { name: "Workstation" });
+      fireEvent.change(dialog.getByRole("textbox", { name: "Project name" }), { target: { value: " New site " } });
+      fireEvent.change(dialog.getByRole("textbox", { name: "Folder path" }), { target: { value: "/workspace/new" } });
+      fireEvent.click(dialog.getByRole("button", { name: "Create project" }));
+      await screen.findByRole("button", { name: "New site" });
+      expect(create).toHaveBeenCalledWith({ name: "New site", source: { type: "local_path", hostId: "host_main", path: "/workspace/new" } });
+      expect(slot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "project/proj_new/threads" } });
+
+      fireEvent.keyDown(screen.getByRole("button", { name: "Actions for Main site" }), { key: "Enter" });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
+      dialog = within(await screen.findByRole("dialog", { name: "Rename BB project" }));
+      fireEvent.change(dialog.getByRole("textbox", { name: "Project name" }), { target: { value: "Renamed site" } });
+      fireEvent.click(dialog.getByRole("button", { name: "Save name" }));
+      await screen.findByRole("button", { name: "Renamed site" });
+      expect(update).toHaveBeenCalledWith({ projectId: original.id, name: "Renamed site" });
+
+      fireEvent.keyDown(screen.getByRole("button", { name: "Actions for Renamed site" }), { key: "Enter" });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Delete from BB" }));
+      dialog = within(await screen.findByRole("dialog", { name: "Delete BB project" }));
+      expect(dialog.getByText(/Renamed site.*all its threads/)).toBeTruthy();
+      expect(deleteProject).not.toHaveBeenCalled();
+      fireEvent.click(dialog.getByRole("button", { name: "Delete project" }));
+      expect((await dialog.findByRole("alert")).textContent).toBe("BB is busy");
+      fireEvent.click(dialog.getByRole("button", { name: "Delete project" }));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Renamed site" })).toBeNull());
+      expect(deleteProject).toHaveBeenLastCalledWith({ projectId: original.id });
+      expect(slot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "projects", replace: true } });
     } finally {
       slot.lifecycle.unmount();
     }
@@ -684,16 +884,12 @@ describe("SSH connections page", () => {
     const sshConnection = screen.getByRole("button", { name: "SSH connection" });
     expect(sshConnection.parentElement?.contains(screen.getByRole("button", { name: "Add mapping" }))).toBe(true);
 
-    expect(screen.queryByRole("button", { name: "Back to projects" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Open project" }));
-    expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "projects" } });
-    slot.lifecycle.rerender(<WorkspacePage subPath="projects" />);
-    const picker = within(screen.getByRole("list", { name: "Projects" }));
-    expect(screen.getByRole("navigation", { name: "Open projects" })).toBeTruthy();
-    fireEvent.click(picker.getByRole("button", { name: "Other site" }));
+    expect(screen.queryByRole("navigation", { name: "Open projects" })).toBeNull();
+    const sidebarSlot = renderSlot({ component: WorkspaceSidebar }, { subPath: "project/proj_main" }, options);
+    const sidebar = within(screen.getByRole("navigation", { name: "Projects" }));
+    fireEvent.click(await sidebar.findByRole("button", { name: "Other site" }));
     const otherThreadsPath = "project/proj_other/threads";
-    expect(slot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: otherThreadsPath } });
-    expect(screen.queryByTestId("bb-thread-chat")).toBeNull();
+    expect(sidebarSlot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: otherThreadsPath } });
 
     projectSettings.set("proj_other", {
       mount: "prod",
@@ -721,39 +917,22 @@ describe("SSH connections page", () => {
     expect(await screen.findByRole("button", { name: "Other discussion" })).toBeTruthy();
     expect(screen.queryByText("Project discussion")).toBeNull();
     slot.lifecycle.rerender(<WorkspacePage subPath={otherThreadsPath} />);
-    let openProjects = within(screen.getByRole("navigation", { name: "Open projects" }));
-    expect(within(openProjects.getByRole("list")).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
-      "Main site", "Other site", "Open project",
-    ]);
-    expect(openProjects.getByRole("button", { name: "Other site" }).getAttribute("aria-current")).toBe("page");
-    fireEvent.click(openProjects.getByRole("button", { name: "Main site" }));
-    expect(slot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "project/proj_main" } });
+    sidebarSlot.lifecycle.rerender(<WorkspaceSidebar subPath={otherThreadsPath} />);
+    expect(sidebar.getByRole("button", { name: "Other site" }).getAttribute("aria-current")).toBe("page");
+    fireEvent.click(sidebar.getByRole("button", { name: "Main site" }));
+    expect(sidebarSlot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "project/proj_main" } });
     slot.lifecycle.rerender(<WorkspacePage subPath="project/proj_main" />);
     expect(await screen.findByRole("option", { name: "Website" })).toBeTruthy();
-    fireEvent.click(openProjects.getByRole("button", { name: "Other site" }));
-    expect(slot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: otherThreadsPath } });
+    sidebarSlot.lifecycle.rerender(<WorkspaceSidebar subPath="project/proj_main" />);
+    fireEvent.click(sidebar.getByRole("button", { name: "Other site" }));
+    expect(sidebarSlot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: otherThreadsPath } });
     slot.lifecycle.rerender(<WorkspacePage subPath={otherThreadsPath} />);
+    sidebarSlot.lifecycle.unmount();
     slot.lifecycle.unmount();
 
     slot = renderSlot(app.navPanels[1]!, { subPath: "" }, options);
     expect(await screen.findByRole("button", { name: "Other discussion" })).toBeTruthy();
-    openProjects = within(screen.getByRole("navigation", { name: "Open projects" }));
-    expect(await openProjects.findByRole("button", { name: "Main site" })).toBeTruthy();
-    expect(openProjects.getByRole("button", { name: "Other site" }).getAttribute("aria-current")).toBe("page");
-    const navigationBeforeClose = slot.navigateCalls.length;
-    fireEvent.click(openProjects.getByRole("button", { name: "Close Main site" }));
-    expect(openProjects.queryByRole("button", { name: "Main site" })).toBeNull();
-    expect(slot.navigateCalls).toHaveLength(navigationBeforeClose);
-
-    slot.lifecycle.rerender(<WorkspacePage subPath="project/proj_main" />);
-    fireEvent.click(openProjects.getByRole("button", { name: "Close Main site" }));
-    expect(slot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: otherThreadsPath, replace: true } });
-    slot.lifecycle.rerender(<WorkspacePage subPath={otherThreadsPath} />);
-    fireEvent.click(openProjects.getByRole("button", { name: "Close Other site" }));
-    expect(slot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "projects", replace: true } });
-    slot.lifecycle.rerender(<WorkspacePage subPath="projects" />);
     expect(screen.queryByRole("navigation", { name: "Open projects" })).toBeNull();
-    expect(screen.getByRole("heading", { name: "Projects" })).toBeTruthy();
     slot.lifecycle.unmount();
   });
 

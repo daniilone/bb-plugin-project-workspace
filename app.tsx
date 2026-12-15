@@ -4,7 +4,8 @@
 // @get-bb/plugin-sdk/app are provided by the BB app at load time (never bundled).
 import type { ComponentType } from "react";
 import { definePluginApp } from "@get-bb/plugin-sdk/app";
-import { LegacySshPage, WorkspacePage, WorkspaceSidebar } from "./components/workspace-page";
+import { LegacySshPage, WorkspacePage } from "./components/workspace-page";
+import { WorkspaceSidebar } from "./components/workspace-sidebar";
 import { WORKSPACE_PATH } from "./components/workspace-route";
 import { RemoteFileEditor } from "./components/file-editor";
 import { SshTerminal } from "./components/ssh-terminal";

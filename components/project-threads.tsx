@@ -18,7 +18,6 @@ import {
   experimental_useThreadRequests as useThreadRequests,
   ThreadTitle,
   useBbNavigate,
-  useRpc,
   useSdk,
   useSidebarThreadDraft,
   useSidebarThreadRowStatus,
@@ -32,11 +31,10 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { cn } from "@/lib/utils";
 import { usePortalScopeProps } from "@/lib/portal-scope";
 import { workspaceSectionId } from "../lib/project-sections";
-import { agentThreadLaunchRpc } from "../lib/agent-thread-launch";
 import { agentTeamRpc, defaultThreadBadgeColors, ORCHESTRATOR_ID, ORCHESTRATOR_UNAVAILABLE, type ThreadBadges } from "../lib/agent-team-contract";
 import { ConfirmDialog } from "./confirm-dialog";
 import { useProjectSections } from "./project-sections";
-import { NewThreadProfilePicker, selectedOrchestratorId, useAgentTeams, useMainOrchestrators } from "./thread-team";
+import { useAgentTeams } from "./thread-team";
 import { WorkspaceThreadPane } from "./workspace-thread-pane";
 import { errorMessage } from "./utils";
 import { WORKSPACE_PATH } from "./workspace-route";
@@ -221,15 +219,8 @@ function ThreadRow({ thread, depth, hasChildren, hiddenChildren, badges, provide
 export function ProjectThreads({ projectId, initialThread }: { projectId: string; initialThread?: string }) {
   const sdk = useSdk();
   const { providers } = useProviders();
-  const rpc = useRpc<typeof agentThreadLaunchRpc>();
-  const { teams, error: teamsError, reload: reloadTeams } = useAgentTeams(projectId);
-  const { orchestrators, error: orchestratorsError, reload: reloadOrchestrators } = useMainOrchestrators(projectId);
+  const { error: teamsError } = useAgentTeams(projectId);
   const orchestratorUnavailable = teamsError?.includes(ORCHESTRATOR_UNAVAILABLE) === true;
-  const [agentSelection, setAgentSelection] = useState("");
-  const orchestratorId = selectedOrchestratorId(agentSelection);
-  const agentExecution = orchestratorId === null
-    ? teams?.find(({ id }) => id === agentSelection)?.orchestrator.execution
-    : orchestrators?.find(({ id }) => id === orchestratorId)?.execution;
   const portalScope = usePortalScopeProps();
   const navigate = useBbNavigate();
   const requests = useThreadRequests();
@@ -379,17 +370,8 @@ export function ProjectThreads({ projectId, initialThread }: { projectId: string
     if (request.projectId === projectId && composeSection !== null && section === undefined) {
       throw new Error("This section is no longer available. Choose another section.");
     }
-    const selectedProfile = orchestratorId !== null
-      ? orchestrators?.find(({ id }) => id === orchestratorId)
-      : teams?.find(({ id }) => id === agentSelection);
-    if (agentSelection && request.projectId !== projectId && selectedProfile?.scope !== "global") {
-      throw new Error("Choose a global profile or No profile to start this thread in a different project.");
-    }
     const placedRequest = { ...request, ...(section?.legacy ? { sectionId: section.id } : {}) };
-    const thread = agentSelection ? await rpc.call("agent_thread_spawn", {
-      request: placedRequest,
-      profile: orchestratorId === null ? { kind: "team", id: agentSelection } : { kind: "orchestrator", id: orchestratorId },
-    }) : await sdk.threads.spawn(placedRequest);
+    const thread = await sdk.threads.spawn(placedRequest);
     if (section !== undefined && !section.legacy) {
       try {
         await changeSection({ action: "assign", threadId: thread.id, id: section.id });
@@ -554,22 +536,8 @@ export function ProjectThreads({ projectId, initialThread }: { projectId: string
               </div>
             )}
             {selectedSection === undefined ? null : <p className="px-1 text-xs text-muted-foreground">New thread in {selectedSection.name}</p>}
-            {!orchestratorUnavailable ? <div className="shrink-0 px-1 pb-2">
-              <NewThreadProfilePicker teams={teams ?? []} orchestrators={orchestrators ?? []} value={agentSelection}
-                onChange={setAgentSelection} />
-              {teamsError ? <div className="flex items-center gap-2 text-xs text-destructive" role="alert">
-                {teamsError} <Button size="sm" variant="ghost" onClick={reloadTeams}>Retry teams</Button>
-              </div> : null}
-              {orchestratorsError ? <div className="flex items-center gap-2 text-xs text-destructive" role="alert">
-                {orchestratorsError} <Button size="sm" variant="ghost" onClick={reloadOrchestrators}>Retry orchestrators</Button>
-              </div> : null}
-            </div> : null}
             <NewThreadComposer
               defaultProjectId={projectId}
-              defaultProviderId={agentExecution?.providerId}
-              defaultModel={agentExecution?.model}
-              defaultReasoningLevel={agentExecution?.reasoningLevel || undefined}
-              defaultServiceTier={agentExecution?.serviceTier}
               draftKey={"project-workspace:new-thread:" + projectId}
               focusRequest={composing ? 1 : undefined}
               className="min-h-56 flex-1"
@@ -583,8 +551,6 @@ export function ProjectThreads({ projectId, initialThread }: { projectId: string
             topic={threadBadges?.[selected]?.topic}
             thread={selectedThread.status === "ready" ? selectedThread.thread : null}
             orchestratorUnavailable={orchestratorUnavailable}
-            teams={teams ?? []}
-            orchestrators={orchestrators ?? []}
           />
         )}
       </div>

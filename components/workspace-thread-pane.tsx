@@ -8,22 +8,19 @@ import {
   useBbNavigate,
   type ExperimentalThread,
 } from "@get-bb/plugin-sdk/app";
-import { agentTeamRpc, ORCHESTRATOR_ID, type AgentTeam, type MainOrchestrator } from "../lib/agent-team-contract";
+import { agentTeamRpc, ORCHESTRATOR_ID } from "../lib/agent-team-contract";
 import { cn } from "@/lib/utils";
 import { Button } from "./ui/button";
 import { Icon } from "./ui/icon";
-import { ThreadTeamControls } from "./thread-team";
 import { TeamChat } from "./team-chat";
 import { uncommittedFilesLabel, WorkspaceThreadChanges } from "./workspace-thread-changes";
 
-export function WorkspaceThreadPane({ projectId, threadId, topic, thread, teams, orchestrators, orchestratorUnavailable }: {
+export function WorkspaceThreadPane({ projectId, threadId, topic, thread, orchestratorUnavailable }: {
   projectId: string;
   threadId: string;
   topic?: string;
   thread: ExperimentalThread | null;
   orchestratorUnavailable: boolean;
-  teams: readonly AgentTeam[];
-  orchestrators: readonly MainOrchestrator[];
 }) {
   const navigate = useBbNavigate();
   const panelId = useId();
@@ -89,7 +86,6 @@ export function WorkspaceThreadPane({ projectId, threadId, topic, thread, teams,
       </header>
       <div className="flex min-h-0 flex-1">
         <div className={cn("min-w-0 flex-1 flex-col", showInfo && !wide ? "hidden" : "flex")}>
-          {thread && !orchestratorUnavailable ? <ThreadTeamControls key={`team:${threadId}`} projectId={projectId} threadId={threadId} teams={teams} orchestrators={orchestrators} /> : null}
           {teamChat ? (
             <div className="flex gap-1 border-b border-border px-3 py-1" role="group" aria-label="Conversation view">
               <Button type="button" size="sm" variant={showTeamChat ? "ghost" : "secondary"}

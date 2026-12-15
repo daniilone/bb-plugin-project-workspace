@@ -182,10 +182,13 @@ bb project-workspace disconnect prod
 ## Project workspace
 
 Open **Project workspace** from the BB sidebar, or choose **Open project
-workspace** in a thread's action menu. Use **Open project** to open another
-project in a tab. New tabs start in **Threads**. Select a tab to switch
-projects or click its **×** to close it. Project Workspace remembers open
-tabs, the last section of each tab, folders, and selected threads on this device.
+workspace** in a thread's action menu. Select any BB project from the list in
+the left sidebar. Projects open in **Threads** on the first visit. Project
+Workspace remembers each project's last section, folders, and selected threads
+on this device. Search the sidebar by project name. Use the project menu to
+pin, rename, delete, or move a project up or down. You can also drag projects
+to reorder them within their group. Ordering is saved in BB and pins are saved
+on this device. Use **New project** to add a machine folder to BB as a project.
 The Threads view opens the existing BB conversation in the workspace.
 **New thread** opens the native composer in the Threads view, with the current
 project selected. After sending the first message, the new conversation opens
@@ -212,7 +215,8 @@ to fill in the profile yourself. Use **Duplicate** to create a copy, then choose
 where to save it. A coordinator copied to the global library can use existing
 global teams or copies of its linked project teams.
 
-In **Threads**, choose a team or team coordinator before starting a new thread.
+In a new thread, open **Orchestrator** in the message composer, choose a team or
+coordinator, and select **Start with profile**.
 Selecting a profile instructs the agent to delegate every new request,
 including short questions. A team lead assigns work to at least one worker.
 A team coordinator assigns work to at least one available team and uses its
@@ -235,8 +239,8 @@ starting turns for other participants. Worker outcomes are added when BB reports
 that their thread has settled. The lead records the final team report for the
 coordinator when the workers' assignments have finished.
 
-For an existing thread, use **Orchestrator** above the conversation once the thread
-and its assignments have finished their work. Changing the selection keeps the
+For an existing thread, use **Orchestrator** in the message composer once the
+thread and its assignments have finished their work. Changing the selection keeps the
 thread's provider, model, and history. **Thread info**
 shows BB's related threads, changed files, and environment details for the
 selected conversation. **Open in BB** opens the conversation as a standard BB
