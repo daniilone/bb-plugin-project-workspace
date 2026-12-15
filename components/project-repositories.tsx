@@ -131,7 +131,8 @@ export function useProjectRepositories(projectId: string | undefined) {
 
   const checkouts = list?.options ?? [];
   const selectedCheckout = checkouts.find(({ key }) => key === selection?.checkoutKey);
-  const checkout = selectedCheckout ?? (selection === undefined || list?.error === undefined ? checkouts[0] : undefined);
+  const fallbackCheckout = list?.error === undefined ? checkouts[0] : list.defaultCheckout;
+  const checkout = selectedCheckout ?? (selection === undefined || list?.error === undefined ? fallbackCheckout : undefined);
   const selectedPath = selectedCheckout ? selection?.repository : undefined;
   const checkoutKey = checkout?.key;
   const environmentId = checkout?.environmentId;

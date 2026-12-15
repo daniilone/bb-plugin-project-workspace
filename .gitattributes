@@ -1,0 +1,5 @@
+* text=auto eol=lf
+
+# Preserve the original bytes of the bundled icon data.
+assets/material-icons/associations.json -text
+assets/material-icons/icons.json -text

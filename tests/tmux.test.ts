@@ -17,7 +17,7 @@ import {
   removeConnectProbe,
 } from "../lib/tmux-server";
 import { execFileSync } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, statSync, writeFileSync } from "node:fs";
 
 const exec = (result: Partial<TmuxExecResult>): TmuxExecResult => ({
   stdout: "",
@@ -146,7 +146,7 @@ describe("isTmuxSessionGone", () => {  it("returns true for no-server-running an
 });
 
 describe("createConnectProbe", () => {
-  it("creates a 0700 directory and an askpass that prints the secret", () => {
+  it.skipIf(process.platform === "win32")("creates a 0700 directory and an askpass that prints the secret", () => {
     const probe = createConnectProbe("p@ss'word");
     try {
       expect(statSync(probe.dir).mode & 0o777).toBe(0o700);
@@ -173,7 +173,7 @@ describe("createConnectProbe", () => {
     const probe = createConnectProbe("x");
     try {
       expect(connectProbeReady(probe)).toBe(false);
-      execFileSync("touch", [probe.marker]);
+      writeFileSync(probe.marker, "");
       expect(connectProbeReady(probe)).toBe(true);
     } finally {
       removeConnectProbe(probe);

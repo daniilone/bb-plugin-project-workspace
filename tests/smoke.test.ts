@@ -379,6 +379,7 @@ describe("end-to-end over a real SSH transport", () => {
     current = server;
     const destination = join(server.home, "project.txt");
     writeFileSync(destination, "previous version", { mode: 0o600 });
+    const originalPermissions = (await stat(destination)).mode & 0o777;
     const config = { name: "smoke", host: "127.0.0.1", user: USER, port: server.port, root: server.home };
     const { bb, harness } = createFakePluginHost({
       pluginId: "project-workspace",
@@ -400,7 +401,7 @@ describe("end-to-end over a real SSH transport", () => {
       const final = await send("&offset=4&final=true", "version");
       expect(await final.json()).toMatchObject({ size: 11 });
       expect(await readFile(destination, "utf8")).toBe("new version");
-      expect((await stat(destination)).mode & 0o777).toBe(0o600);
+      expect((await stat(destination)).mode & 0o777).toBe(originalPermissions);
       expect(await readdir(server.home)).toEqual(["project.txt"]);
 
       const conflict = await send("&offset=0&final=true&keepExisting=true", "must not replace");
