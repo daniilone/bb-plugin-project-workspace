@@ -15,13 +15,15 @@ import { RemoteFileEditor } from "../components/file-editor";
 import { WorkspacePage } from "../components/workspace-page";
 import { WorkspaceSidebar } from "../components/workspace-sidebar";
 import { ProjectGit } from "../components/project-git";
+import { useProjectRepositories } from "../components/project-repositories";
 import { LocalBrowser } from "../components/local-browser";
 import { RemoteBrowser } from "../components/remote-browser";
 import { FileComparisonDialog } from "../components/file-comparison";
-import { workspaceGitContract } from "../lib/git-contract";
+import { workspaceGitContract, type GitDestination, type GitDiff, type GitFile } from "../lib/git-contract";
 import { getDirtyDraft, resetDraftStore, setDirtyDraft } from "../components/draft-store";
 import { resetSessionStore, markMountConnected } from "../components/session-store";
 import { resetUploadStore } from "../components/upload-store";
+import { rememberWorkspaceFolder } from "../components/workspace-state";
 
 // The host download path (export) is mocked: the page reports success and
 // tests read the blob to verify the exported JSON.
@@ -127,6 +129,785 @@ const PROD_VIEW = {
   connected: false,
   hasPassword: false,
 };
+
+describe("Project Workspace Git working files", () => {
+  const modified = "site/docs/modified.txt";
+  const staged = "site/docs/staged.txt";
+  const untracked = "site/assets/new.txt";
+  const deleted = "site/docs/deleted.txt";
+  const workingText = "Working tree from the selected checkout";
+  const indexText = "Index version before the last edit";
+  const untrackedBytes = Buffer.from([0, 255, 10, 13, 128]);
+
+  const unmapped = "other/nested/extra.txt";
+  const fallbackParent = "incoming/other/nested";
+  const fallbackPath = fallbackParent + "/extra.txt";
+
+  function renderGitWorkspace({ readError = false, transportError = false, probe }: {
+    readError?: boolean;
+    transportError?: boolean;
+    probe?: "large" | "missing";
+  } = {}) {
+    const primary = { id: "source_main", hostId: "host_main", path: "/checkout/main", isDefault: true };
+    const alternate = { id: "source_feature", hostId: "host_feature", path: "/checkout/feature", isDefault: false };
+    const changedFile = (path: string, index: string, working: string): GitFile => ({
+      path, index, working, previousPath: null, untracked: working === "?", conflict: false,
+    });
+    const files = [
+      changedFile(modified, ".", "M"),
+      changedFile(staged, "M", "M"),
+      changedFile(untracked, "?", "?"),
+      changedFile(deleted, ".", "D"),
+    ];
+    if (probe !== undefined) {
+      files.push(changedFile(unmapped, "?", "?"));
+      rememberWorkspaceFolder("proj_main", "server", "incoming");
+    }
+    const readCheckout = vi.fn(async ({ hostId, rootPath, path }: { hostId: string; rootPath: string; path: string }) => {
+      if (readError && path === alternate.path + "/" + untracked) throw new Error("Checkout read denied");
+      if (path === alternate.path + "/" + deleted) throw new Error("ENOENT: deleted file");
+      const bytes = path === alternate.path + "/" + untracked ? untrackedBytes
+        : Buffer.from(hostId === alternate.hostId && rootPath === alternate.path ? workingText : "Default checkout");
+      return {
+        path, content: bytes.toString("base64"), contentEncoding: "base64" as const,
+        sizeBytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"),
+      };
+    });
+    const listServer = vi.fn(({ path }: { mount: string; path: string }) => ({
+      path,
+      entries: path === "deploy/live/docs"
+        ? ["modified.txt", "staged.txt"].map((name) => ({ name, kind: "file" as const, size: 12, mtimeMs: null, mode: null }))
+        : [],
+      truncated: path === fallbackParent,
+    }));
+    const readServer = vi.fn(({ path, maxBytes }: { mount: string; path: string; maxBytes?: number }) => {
+      if (path === fallbackPath && maxBytes === 1) {
+        throw new Error(probe === "large" ? "file is 14 bytes (max 1)" : `${path}: not found`);
+      }
+      return { path, content: "Server version", size: 14, mtimeMs: null, isBinary: false };
+    });
+    const gitDiff = vi.fn(({ diff }: GitDestination & { diff: GitDiff }) => {
+      if (diff.kind !== "file") throw new Error("Expected a file diff");
+      const header = `diff --git a/${diff.path} b/${diff.path}\n`;
+      return {
+        patch: header + (diff.path === deleted
+          ? `--- a/${deleted}\n+++ /dev/null\n@@ -1 +0,0 @@\n-Deleted line\n`
+          : `--- a/${diff.path}\n+++ b/${diff.path}\n@@ -1 +1 @@\n-Previous version\n+${indexText}\n`),
+        truncated: false, fingerprint: null,
+      };
+    });
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const request = new URL(url, "https://bb.test");
+      if (request.pathname.endsWith("/project-workspace")) {
+        return Response.json({ workspace: {
+          mount: "prod", activeMapping: "website",
+          mappings: [{ id: "website", name: "Website", localRoot: "site", remoteRoot: "deploy/live" }],
+        } });
+      }
+      if (request.pathname.endsWith("/upload") && init?.method === "POST") {
+        if (transportError && request.searchParams.get("discard") !== "true") {
+          return Response.json({ error: "Server write denied" }, { status: 403 });
+        }
+        return Response.json({});
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    const uploadRequests = () => fetchMock.mock.calls.flatMap(([url, init]) => {
+      const request = new URL(url, "https://bb.test");
+      const params = request.searchParams;
+      if (!request.pathname.endsWith("/upload") || params.has("discard")) return [];
+      return [{
+        method: init?.method, mount: params.get("mount"), path: params.get("path"),
+        offset: params.get("offset"), createOnly: params.get("createOnly"), keepExisting: params.get("keepExisting"),
+        staging: params.get("staging"), final: params.get("final"),
+        bytes: Buffer.from(JSON.parse(String(init?.body)).data, "base64"),
+      }];
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("File", NodeFile);
+    vi.stubGlobal("crypto", webcrypto);
+    const contract = { ...rpcContract, ...workspaceGitContract };
+    const slot = renderSlot<{ subPath: string }, typeof contract>(app.navPanels[1]!, { subPath: "project/proj_main/git" }, {
+      experimental_rpcContract: contract,
+      sdk: {
+        projects: {
+          list: async () => [{ id: "proj_main", name: "Main site" }] as never,
+          get: async () => ({ sources: [primary, alternate] }) as never,
+        },
+        environments: { list: async () => [] },
+        files: { read: readCheckout },
+      },
+      rpc: {
+        configs_list: () => ({ configs: [{ ...PROD_VIEW, connected: true }] }),
+        configs_save: neverCalled, configs_import: neverCalled, configs_export: neverCalled, secrets_set: neverCalled,
+        settings_get: () => ({ sessionRememberSeconds: 600, enableTmux: false, confirmDelete: true }),
+        mounts_connect: neverCalled, mounts_disconnect: neverCalled, mounts_test: neverCalled,
+        fs_list: listServer, fs_read: readServer, fs_write: neverCalled, fs_mkdir: neverCalled, fs_delete: neverCalled, fs_rename: neverCalled,
+        terminal_open: neverCalled, terminal_write: neverCalled, terminal_resize: neverCalled, terminal_close: neverCalled,
+        tmux_list: neverCalled, tmux_create: neverCalled, tmux_reconnect: neverCalled, tmux_delete: neverCalled,
+        git_snapshot: ({ sourceId }) => ({
+          initialized: true, branch: sourceId === alternate.id ? "feature" : "main", head: "a".repeat(40),
+          upstream: null, ahead: 0, behind: 0, operation: null, remotes: [],
+          files: sourceId === alternate.id ? files : [], fileCount: sourceId === alternate.id ? files.length : 0,
+        }),
+        git_diff: gitDiff, git_file_revision: () => ({ kind: "unsupported" }),
+        git_tree: neverCalled, git_detail: neverCalled, git_action: neverCalled,
+      },
+    });
+    const chooseCheckout = async () => {
+      const checkout = await screen.findByRole<HTMLSelectElement>("combobox", { name: "Checkout" });
+      const option = within(checkout).getByRole<HTMLOptionElement>("option", { name: /\/checkout\/feature/ });
+      fireEvent.change(checkout, { target: { value: option.value } });
+      await screen.findByRole("region", { name: "Untracked" });
+      await screen.findByRole("button", { name: "SSH Git terminal" });
+    };
+    return { slot, chooseCheckout, readCheckout, listServer, readServer, gitDiff, uploadRequests };
+  }
+
+  const rowButton = (region: string, path: string) =>
+    within(screen.getByRole("region", { name: region })).getByTitle(path);
+  const openMenu = async (region: string, path: string) => {
+    fireEvent.contextMenu(rowButton(region, path));
+    return within(await screen.findByRole("menu"));
+  };
+  const checkbox = (region: string, path: string) =>
+    within(screen.getByRole("region", { name: region })).getByRole<HTMLInputElement>("checkbox", { name: `Select ${path} for upload` });
+  const uploadStatus = async () => within((await screen.findByText("Upload Status")).closest("details")!);
+
+  it("opens the selected checkout's working file with its mapped server path and keeps the BB diff link", async () => {
+    const { slot, chooseCheckout, readCheckout, readServer } = renderGitWorkspace();
+    try {
+      await chooseCheckout();
+      fireEvent.click(rowButton("Unstaged", modified));
+      expect((await screen.findByTestId("bb-diff")).textContent).toContain(indexText);
+      expect(screen.getByRole("link", { name: "Open working file in BB" }).getAttribute("href")).toBe(`./${encodeURIComponent("/checkout/feature/" + modified)}`);
+
+      const menu = await openMenu("Unstaged", modified);
+      fireEvent.click(menu.getByRole("menuitem", { name: "Open working file" }));
+      const dialog = within(await screen.findByRole("dialog", { name: modified }));
+      expect(dialog.getByText("prod:/deploy/live/docs/modified.txt")).toBeTruthy();
+      expect(dialog.getByRole("button", { name: "Differences" }).getAttribute("aria-pressed")).toBe("true");
+      fireEvent.click(dialog.getByRole("button", { name: "Local" }));
+      expect(await dialog.findByText(workingText)).toBeTruthy();
+      fireEvent.click(dialog.getByRole("button", { name: "Server" }));
+      expect(await dialog.findByText("Server version")).toBeTruthy();
+      expect(readCheckout).toHaveBeenCalledWith(expect.objectContaining({
+        hostId: "host_feature", rootPath: "/checkout/feature", path: "/checkout/feature/" + modified,
+      }));
+      expect(readServer).toHaveBeenCalledWith({ mount: "prod", path: "deploy/live/docs/modified.txt" });
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("keeps the deletion diff while disabling working file access and upload", async () => {
+    const { slot, chooseCheckout, readCheckout, gitDiff, uploadRequests } = renderGitWorkspace();
+    try {
+      await chooseCheckout();
+      expect(checkbox("Unstaged", deleted).disabled).toBe(true);
+      fireEvent.click(rowButton("Unstaged", deleted));
+      expect((await screen.findByTestId("bb-diff")).textContent).toContain("-Deleted line");
+      expect(gitDiff).toHaveBeenCalledWith(expect.objectContaining({
+        sourceId: "source_feature", diff: expect.objectContaining({ path: deleted, side: "working" }),
+      }));
+      const menu = await openMenu("Unstaged", deleted);
+      expect(menu.getByRole("menuitem", { name: "Open working file" }).getAttribute("aria-disabled")).toBe("true");
+      expect(menu.getByRole("menuitem", { name: "Upload to server" }).getAttribute("aria-disabled")).toBe("true");
+      expect(readCheckout).not.toHaveBeenCalled();
+      expect(uploadRequests()).toEqual([]);
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("uses the unselected row alone and replaces a server file only after confirmation", async () => {
+    const { slot, chooseCheckout, listServer, uploadRequests } = renderGitWorkspace();
+    try {
+      await chooseCheckout();
+      fireEvent.click(checkbox("Staged", staged));
+      fireEvent.click(checkbox("Untracked", untracked));
+
+      const requestReplacement = async () => {
+        const menu = await openMenu("Unstaged", modified);
+        fireEvent.click(menu.getByRole("menuitem", { name: "Upload to server" }));
+        return within(await screen.findByRole("dialog", { name: "Replace server file?" }));
+      };
+      const first = await requestReplacement();
+      expect(listServer).toHaveBeenCalledWith({ mount: "prod", path: "deploy/live/docs" });
+      expect(uploadRequests()).toEqual([]);
+      fireEvent.click(first.getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Replace server file?" })).toBeNull());
+      expect(uploadRequests()).toEqual([]);
+
+      const second = await requestReplacement();
+      fireEvent.click(second.getByRole("button", { name: "Replace file" }));
+      expect(await (await uploadStatus()).findByText("Done")).toBeTruthy();
+      expect(uploadRequests()).toEqual([{
+        method: "POST", mount: "prod", path: "deploy/live/docs/modified.txt", offset: "0",
+        createOnly: null, keepExisting: null, final: "true", staging: expect.any(String),
+        bytes: Buffer.from(workingText),
+      }]);
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("uploads a selected group with staged-row working bytes and create-only protection for a new file", async () => {
+    const { slot, chooseCheckout, listServer, gitDiff, uploadRequests } = renderGitWorkspace();
+    try {
+      await chooseCheckout();
+      fireEvent.click(rowButton("Staged", staged));
+      expect((await screen.findByTestId("bb-diff")).textContent).toContain(indexText);
+      expect(gitDiff).toHaveBeenCalledWith(expect.objectContaining({ diff: expect.objectContaining({ path: staged, side: "staged" }) }));
+      fireEvent.click(checkbox("Staged", staged));
+      fireEvent.click(checkbox("Untracked", untracked));
+      fireEvent.click(checkbox("Unstaged", modified));
+      const menu = await openMenu("Staged", staged);
+      fireEvent.click(menu.getByRole("menuitem", { name: "Upload 3 selected files to server" }));
+      const dialog = within(await screen.findByRole("dialog", { name: "Replace server files?" }));
+      expect(dialog.getByText("prod:/deploy/live/docs/modified.txt")).toBeTruthy();
+      expect(dialog.getByText("prod:/deploy/live/docs/staged.txt")).toBeTruthy();
+      expect(listServer.mock.calls.filter(([{ path }]) => path === "deploy/live/docs")).toEqual([
+        [{ mount: "prod", path: "deploy/live/docs" }],
+      ]);
+      expect(listServer).toHaveBeenCalledWith({ mount: "prod", path: "deploy/live/assets" });
+      expect(uploadRequests()).toEqual([]);
+
+      fireEvent.click(dialog.getByRole("button", { name: "Replace files" }));
+      const status = await uploadStatus();
+      await waitFor(() => expect(status.getAllByText("Done")).toHaveLength(3));
+      expect(uploadRequests()).toEqual(expect.arrayContaining([
+        {
+          method: "POST", mount: "prod", path: "deploy/live/docs/modified.txt", offset: "0",
+          createOnly: null, keepExisting: null, final: "true", staging: expect.any(String), bytes: Buffer.from(workingText),
+        },
+        {
+          method: "POST", mount: "prod", path: "deploy/live/docs/staged.txt", offset: "0",
+          createOnly: null, keepExisting: null, final: "true", staging: expect.any(String), bytes: Buffer.from(workingText),
+        },
+        {
+          method: "POST", mount: "prod", path: "deploy/live/assets/new.txt", offset: "0",
+          createOnly: "true", keepExisting: "true", final: "true", staging: expect.any(String), bytes: untrackedBytes,
+        },
+      ]));
+      expect(uploadRequests()).toHaveLength(3);
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it.each(["large", "missing"] as const)(
+    "probes an unmapped nested path when its parent listing is truncated (%s)",
+    async (probe) => {
+      const { slot, chooseCheckout, listServer, readServer, uploadRequests } = renderGitWorkspace({ probe });
+      try {
+        await chooseCheckout();
+        const menu = await openMenu("Untracked", unmapped);
+        fireEvent.click(menu.getByRole("menuitem", { name: "Upload to server" }));
+        if (probe === "large") {
+          const dialog = within(await screen.findByRole("dialog", { name: "Replace server file?" }));
+          expect(dialog.getByText("prod:/" + fallbackPath)).toBeTruthy();
+          expect(uploadRequests()).toEqual([]);
+          fireEvent.click(dialog.getByRole("button", { name: "Replace file" }));
+        }
+        expect(await (await uploadStatus()).findByText("Done")).toBeTruthy();
+        expect(listServer).toHaveBeenCalledWith({ mount: "prod", path: fallbackParent });
+        expect(readServer).toHaveBeenCalledWith({ mount: "prod", path: fallbackPath, maxBytes: 1 });
+        expect(uploadRequests()).toEqual([expect.objectContaining({
+          path: fallbackPath, createOnly: probe === "missing" ? "true" : null, bytes: Buffer.from(workingText),
+        })]);
+      } finally {
+        slot.lifecycle.unmount();
+      }
+    },
+  );
+
+  it("reports checkout read failures inline without submitting an upload", async () => {
+    const { slot, chooseCheckout, uploadRequests } = renderGitWorkspace({ readError: true });
+    try {
+      await chooseCheckout();
+      const menu = await openMenu("Untracked", untracked);
+      fireEvent.click(menu.getByRole("menuitem", { name: "Upload to server" }));
+      const git = within(screen.getByRole("region", { name: "Git workspace" }));
+      expect((await git.findByRole("alert")).textContent).toContain("Checkout read denied");
+      expect(uploadRequests()).toEqual([]);
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("shows a new-file transport failure in Upload Status while Git stays open", async () => {
+    const { slot, chooseCheckout, uploadRequests } = renderGitWorkspace({ transportError: true });
+    try {
+      await chooseCheckout();
+      const menu = await openMenu("Untracked", untracked);
+      fireEvent.click(menu.getByRole("menuitem", { name: "Upload to server" }));
+      const status = await uploadStatus();
+      expect(await status.findByText("Server write denied")).toBeTruthy();
+      expect(status.getByText("Failed")).toBeTruthy();
+      expect(screen.getByRole("region", { name: "Untracked" })).toBeTruthy();
+      expect(uploadRequests()).toEqual([expect.objectContaining({
+        path: "deploy/live/assets/new.txt", createOnly: "true", bytes: untrackedBytes,
+      })]);
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+});
+
+describe("Project Workspace checkout and repository selection", () => {
+  type Sdk = ReturnType<typeof SdkApp.useSdk>;
+  type Environment = Awaited<ReturnType<Sdk["environments"]["list"]>>[number];
+  type Repos = Awaited<ReturnType<Sdk["environments"]["experimental_repos"]>>;
+  const projectId = "proj_main";
+  const otherProjectId = "proj_other";
+  const source = { id: "source_main", hostId: "host_main", path: "/checkout/main", isDefault: true };
+  const otherSource = { id: "source_other", hostId: "host_other", path: "/checkout/other", isDefault: true };
+  const worktree = {
+    id: "env_feature", hostId: "host_feature", path: "/worktrees/feature",
+    name: "Feature worktree", isWorktree: true, lifecycle: { phase: "active" },
+  } as Environment & { path: string };
+  const nestedPrefix = "packages/plugin";
+  const nestedPath = worktree.path + "/" + nestedPrefix;
+  const file = "src/app.ts";
+  const originalText = "export const mode = 'feature';\n";
+  const baselineText = "export const mode = 'baseline';\n";
+  const serverText = "export const mode = 'server';\n";
+  const nestedRepos: Repos = {
+    repos: [
+      { label: "Feature worktree", path: worktree.path, rootPath: worktree.path, source: "main" },
+      { label: "Plugin repository", path: nestedPath, rootPath: nestedPath, source: "discovered" },
+    ],
+    truncated: false,
+  };
+  const sourceDestination = { projectId, sourceId: source.id };
+  const otherDestination = { projectId: otherProjectId, sourceId: otherSource.id };
+  const worktreeDestination = { projectId, environmentId: worktree.id };
+  const nestedDestination = { ...worktreeDestination, repository: nestedPath };
+
+  const header = () => within(screen.getByLabelText("Current project", { selector: "header" }));
+  const git = () => within(screen.getByRole("region", { name: "Git workspace" }));
+  const local = () => within(screen.getByRole("region", { name: "Local files" }));
+  const server = () => within(screen.getByRole("region", { name: "Server files" }));
+  const choose = async (scope: ReturnType<typeof within>, label: string, option: string | RegExp) => {
+    const select = await scope.findByRole("combobox", { name: label });
+    const choice = await within(select).findByRole("option", { name: option }) as HTMLOptionElement;
+    fireEvent.change(select, { target: { value: choice.value } });
+  };
+  const selected = (scope: ReturnType<typeof within>, label: string) =>
+    (scope.getByRole("combobox", { name: label }) as HTMLSelectElement).selectedOptions[0]?.textContent;
+
+  function renderWorkspace({ localRoot = "", remoteRoot = "deploy", delayRoot = false } = {}) {
+    const listEnvironments = vi.fn<Sdk["environments"]["list"]>(async ({ projectId: id }) => id === projectId ? [worktree] : []);
+    const repos = vi.fn<Sdk["environments"]["experimental_repos"]>(async () => nestedRepos);
+    const directoryEntries = new Map([
+      [source.path, ["main-only.txt"]],
+      [otherSource.path, ["other-only.txt"]],
+      [worktree.path, ["worktree-only.txt", "src", "packages"]],
+      [worktree.path + "/packages", ["plugin"]],
+      [worktree.path + "/src", ["app.ts"]],
+      [nestedPath, ["nested-only.txt", "src"]],
+      [nestedPath + "/src", ["app.ts"]],
+    ]);
+    let releaseRoot!: () => void;
+    const rootReady = new Promise<void>((resolve) => { releaseRoot = resolve; });
+    const directory = vi.fn(async ({ hostId, path = "" }: { hostId: string; path?: string }) => {
+      const names = directoryEntries.get(path);
+      const expectedHost = [source, otherSource, worktree].find((checkout) =>
+        path === checkout.path || path.startsWith(checkout.path + "/"))?.hostId;
+      if (names === undefined || hostId !== expectedHost) throw new Error("Unknown host directory: " + path);
+      if (delayRoot && path === nestedPath) await rootReady;
+      return {
+        directory: path, parent: null, roots: [],
+        entries: names.map((name) => {
+          const child = path + "/" + name;
+          return { name, path: child, kind: directoryEntries.has(child) ? "directory" as const : "file" as const };
+        }),
+      };
+    });
+    const contents = new Map([
+      [worktree.path + "/" + file, originalText],
+      [nestedPath + "/" + file, originalText],
+    ]);
+    const sha256 = (content: string) => createHash("sha256").update(content).digest("hex");
+    const read = vi.fn(async ({ path }: { path: string }) => {
+      const content = contents.get(path);
+      if (content === undefined) throw new Error("ENOENT: " + path);
+      return { path, content, contentEncoding: "utf8" as const, sizeBytes: Buffer.byteLength(content), sha256: sha256(content) };
+    });
+    const write = vi.fn(async ({ path, content }: { path: string; content: string }) => {
+      const bytes = Buffer.from(content, "base64");
+      contents.set(path, bytes.toString());
+      return { outcome: "written" as const, sizeBytes: bytes.length, sha256: sha256(bytes.toString()) };
+    });
+    const branches = {
+      [source.id]: "main-branch",
+      [otherSource.id]: "other-branch",
+      [worktree.id]: "feature-branch",
+      [nestedPath]: "plugin-branch",
+    };
+    const snapshot = vi.fn((destination: GitDestination) => ({
+      initialized: true, branch: branches[destination.repository ?? destination.environmentId ?? destination.sourceId ?? ""],
+      head: "a".repeat(40), upstream: null, ahead: 0, behind: 0, operation: null, remotes: [],
+      fileCount: 1, files: [{ path: file, index: ".", working: "M", previousPath: null, untracked: false, conflict: false }],
+    }));
+    const tree = vi.fn((_destination: GitDestination) => [{ path: file, status: "modified" as const }]);
+    const listServer = vi.fn(({ path }: { mount: string; path: string }) => ({
+      path, truncated: false,
+      entries: path === "" || path === "."
+        ? [{ name: "incoming", kind: "dir" as const, size: 0, mtimeMs: null, mode: null }]
+        : path === "incoming" ? [{ name: "server-only.txt", kind: "file" as const, size: 1, mtimeMs: null, mode: null }] : [],
+    }));
+    const revision = vi.fn(({ path }: GitDestination & { path: string }) => ({
+      kind: "text" as const, baselinePath: path, baseline: baselineText, annotations: [], blameAvailable: false,
+    }));
+    const readServer = vi.fn(({ path }: { mount: string; path: string }) =>
+      ({ path, content: serverText, size: Buffer.byteLength(serverText), mtimeMs: null, isBinary: false }));
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const request = new URL(url, "https://bb.test");
+      if (request.pathname.endsWith("/project-workspace")) {
+        return Response.json({ workspace: {
+          mount: "prod", activeMapping: "deployment",
+          mappings: [{ id: "deployment", name: "Deployment", localRoot, remoteRoot }],
+        } });
+      }
+      if (request.pathname.endsWith("/upload") && init?.method === "POST") return Response.json({});
+      if (request.pathname.endsWith("/download")) {
+        return request.searchParams.has("fingerprint")
+          ? Response.json({ size: Buffer.byteLength(serverText), digest: sha256(serverText) })
+          : new Response(serverText);
+      }
+      throw new Error("Unexpected fetch: " + url);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("crypto", webcrypto);
+    vi.stubGlobal("File", NodeFile);
+    const contract = { ...rpcContract, ...workspaceGitContract };
+    const slot = renderSlot<{ subPath: string }, typeof contract>({ component: WorkspacePage }, { subPath: "project/proj_main/git" }, {
+      experimental_rpcContract: contract,
+      sdk: {
+        projects: {
+          list: async () => [{ id: projectId, name: "Main site" }, { id: otherProjectId, name: "Other site" }] as never,
+          get: async ({ projectId: id }) => ({ sources: [id === projectId ? source : otherSource] }) as never,
+        },
+        environments: { list: listEnvironments, experimental_repos: repos },
+        hosts: { directory },
+        files: { read, write },
+      },
+      rpc: {
+        configs_list: () => ({ configs: [{ ...PROD_VIEW, connected: true }] }),
+        configs_save: neverCalled, configs_import: neverCalled, configs_export: neverCalled, secrets_set: neverCalled,
+        settings_get: () => ({ sessionRememberSeconds: 600, enableTmux: false, confirmDelete: true }),
+        mounts_connect: neverCalled, mounts_disconnect: neverCalled, mounts_test: neverCalled,
+        fs_list: listServer, fs_read: readServer, fs_write: neverCalled, fs_mkdir: neverCalled, fs_delete: neverCalled, fs_rename: neverCalled,
+        terminal_open: neverCalled, terminal_write: neverCalled, terminal_resize: neverCalled, terminal_close: neverCalled,
+        tmux_list: neverCalled, tmux_create: neverCalled, tmux_reconnect: neverCalled, tmux_delete: neverCalled,
+        git_snapshot: snapshot, git_tree: tree, git_detail: neverCalled, git_action: neverCalled, git_diff: neverCalled,
+        git_file_revision: revision,
+      },
+    });
+    const switchTab = (name: "Files" | "Git") => {
+      const subPath = name === "Files" ? "project/proj_main" : "project/proj_main/git";
+      fireEvent.click(header().getByRole("button", { name }));
+      expect(slot.navigateCalls.at(-1)).toMatchObject({ method: "toPluginPanel", options: { subPath } });
+      slot.lifecycle.rerender(<WorkspacePage subPath={subPath} />);
+    };
+    const uploads = () => fetchMock.mock.calls.flatMap(([url, init]) => {
+      const request = new URL(url, "https://bb.test");
+      if (!request.pathname.endsWith("/upload") || request.searchParams.has("discard")) return [];
+      return [{ mount: request.searchParams.get("mount"), path: request.searchParams.get("path"),
+        content: Buffer.from(JSON.parse(String(init?.body)).data, "base64").toString() }];
+    });
+    const downloads = () => fetchMock.mock.calls.flatMap(([url]) => {
+      const request = new URL(url, "https://bb.test");
+      if (!request.pathname.endsWith("/download") || request.searchParams.has("fingerprint")) return [];
+      return [{ mount: request.searchParams.get("mount"), path: request.searchParams.get("path") }];
+    });
+    return { slot, switchTab, directory, listEnvironments, repos, snapshot, tree, listServer, read, write, readServer,
+      contents, sha256, uploads, downloads, revision, releaseRoot };
+  }
+
+  it("synchronizes both selectors in both directions and keeps the project server folder across Git and Files", async () => {
+    const { slot, switchTab, directory, repos, snapshot, tree, listServer, uploads } = renderWorkspace({ localRoot: "other" });
+    try {
+      await git().findByText("main-branch");
+      expect(snapshot).toHaveBeenCalledWith(sourceDestination);
+      expect(selected(header(), "Project checkout")).toMatch(/\/checkout\/main/);
+      await choose(header(), "Project checkout", /Feature worktree/);
+      await git().findByText("feature-branch");
+      expect(selected(git(), "Checkout")).toBe(selected(header(), "Project checkout"));
+      expect(snapshot).toHaveBeenLastCalledWith(worktreeDestination);
+      expect(repos).toHaveBeenCalledWith(expect.objectContaining({ environmentId: worktree.id }));
+
+      await choose(git(), "Repository", "Plugin repository");
+      await git().findByText("plugin-branch");
+      expect(selected(header(), "Project repository")).toBe("Plugin repository");
+      expect(snapshot).toHaveBeenLastCalledWith(nestedDestination);
+      switchTab("Files");
+      expect(await local().findByRole("button", { name: "nested-only.txt" })).toBeTruthy();
+      expect(local().queryByRole("button", { name: "worktree-only.txt" })).toBeNull();
+      expect(local().queryByRole("button", { name: "main-only.txt" })).toBeNull();
+      expect(directory).toHaveBeenCalledWith(expect.objectContaining({ hostId: worktree.hostId, path: nestedPath }));
+      await waitFor(() => expect(tree).toHaveBeenCalledWith(nestedDestination));
+      fireEvent.click(await server().findByTitle("Open incoming"));
+      await server().findByRole("button", { name: "server-only.txt" });
+      expect(listServer).toHaveBeenLastCalledWith({ mount: "prod", path: "incoming" });
+
+      switchTab("Git");
+      await git().findByText("plugin-branch");
+      expect(selected(git(), "Repository")).toBe("Plugin repository");
+      fireEvent.contextMenu(within(git().getByRole("region", { name: "Unstaged" })).getByTitle(file));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Upload to server" }));
+      await waitFor(() => expect(uploads()).toEqual([{
+        mount: "prod", path: "incoming/" + nestedPrefix + "/" + file, content: originalText,
+      }]));
+      await choose(header(), "Project repository", "Main repository");
+      await git().findByText("feature-branch");
+      expect(selected(git(), "Repository")).toBe("Main repository");
+      switchTab("Files");
+      await local().findByRole("button", { name: "worktree-only.txt" });
+      expect(await server().findByRole("button", { name: "server-only.txt" })).toBeTruthy();
+      expect(directory).toHaveBeenCalledWith(expect.objectContaining({ hostId: worktree.hostId, path: worktree.path }));
+      await waitFor(() => expect(tree).toHaveBeenCalledWith(worktreeDestination));
+
+      switchTab("Git");
+      await choose(git(), "Checkout", /\/checkout\/main/);
+      await git().findByText("main-branch");
+      expect(selected(header(), "Project checkout")).toMatch(/\/checkout\/main/);
+      expect(header().queryByRole("combobox", { name: "Project repository" })).toBeNull();
+      expect(git().queryByRole("combobox", { name: "Repository" })).toBeNull();
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it.each([
+    { name: "worktree", nested: false, localRoot: "", remoteRoot: "deploy", serverPath: "deploy/src/app.ts" },
+    { name: "nested repository with a checkout-wide mapping", nested: true, localRoot: "", remoteRoot: "deploy", serverPath: "deploy/packages/plugin/src/app.ts" },
+    { name: "nested repository with a specific mapping and pending directory root", nested: true, localRoot: nestedPrefix, remoteRoot: "plugin-deploy", serverPath: "plugin-deploy/src/app.ts", delayRoot: true },
+    { name: "nested repository outside the mapping", nested: true, localRoot: "other", remoteRoot: "deploy", serverPath: undefined },
+  ])("opens equivalent Git and Files dialogs for a $name", async ({ nested, localRoot, remoteRoot, serverPath, delayRoot }) => {
+    const { slot, switchTab, directory, tree, read, write, readServer, contents, sha256, uploads, downloads, revision, releaseRoot } =
+      renderWorkspace({ localRoot, remoteRoot, delayRoot });
+    try {
+      await choose(header(), "Project checkout", /Feature worktree/);
+      if (nested) await choose(header(), "Project repository", "Plugin repository");
+      await git().findByText(nested ? "plugin-branch" : "feature-branch");
+      const rootPath = nested ? nestedPath : worktree.path;
+      const destination = nested ? nestedDestination : worktreeDestination;
+      const location = { hostId: worktree.hostId, rootPath, path: rootPath + "/" + file };
+      const row = () => within(git().getByRole("region", { name: "Unstaged" })).getByTitle(file);
+      const edited = "export const mode = 'edited';\n";
+      const reloaded = "export const mode = 'reloaded';\n";
+      if (delayRoot) {
+        await waitFor(() => expect(directory).toHaveBeenCalledWith(expect.objectContaining({
+          hostId: worktree.hostId, path: rootPath,
+        })));
+      }
+
+      for (const tab of ["Git", "Files"] as const) {
+        contents.set(location.path, originalText);
+        read.mockClear();
+        readServer.mockClear();
+        revision.mockClear();
+        const previousUploads = uploads().length;
+        const previousDownloads = downloads().length;
+        if (tab === "Git") {
+          fireEvent.contextMenu(row());
+          fireEvent.click(await screen.findByRole("menuitem", { name: "Open working file" }));
+        } else {
+          releaseRoot();
+          switchTab("Files");
+          fireEvent.click(await local().findByRole("button", { name: "src" }));
+          const localFile = await local().findByRole("button", { name: "app.ts" });
+          await waitFor(() => expect(localFile.closest("[data-git-status]")?.getAttribute("data-git-status")).toBe("modified"));
+          expect(tree).toHaveBeenCalledWith(destination);
+          expect(localFile.closest("li")?.hasAttribute("data-mapped")).toBe(serverPath !== undefined);
+          fireEvent.click(localFile);
+        }
+
+        const dialogElement = await screen.findByRole("dialog", { name: file });
+        const dialog = within(dialogElement);
+        const button = (name: string) => dialog.getByRole<HTMLButtonElement>("button", { name });
+        expect(button(serverPath === undefined ? "Local" : "Differences").getAttribute("aria-pressed")).toBe("true");
+        if (serverPath !== undefined) {
+          expect(dialog.getByText("prod:/" + serverPath)).toBeTruthy();
+          const differences = await dialog.findByTestId("bb-diff");
+          expect(differences.getAttribute("data-view")).toBe("split");
+          expect(differences.textContent).toContain("-" + originalText.trim());
+          expect(differences.textContent).toContain("+" + serverText.trim());
+          fireEvent.click(button("Server"));
+          expect((await dialog.findByTestId("bb-source-code")).textContent).toContain(serverText.trim());
+          expect(readServer).toHaveBeenCalledWith({ mount: "prod", path: serverPath });
+        } else {
+          for (const name of ["Differences", "Server", "Upload to server", "Download to project"]) {
+            expect(dialog.queryByRole("button", { name })).toBeNull();
+          }
+        }
+
+        fireEvent.click(button("Git diff"));
+        const gitDiff = await dialog.findByTestId("bb-diff");
+        expect(gitDiff.textContent).toContain("-" + baselineText.trim());
+        expect(gitDiff.textContent).toContain("+" + originalText.trim());
+        expect(revision).toHaveBeenCalledWith({ ...destination, path: file });
+        expect(read).toHaveBeenCalledWith(expect.objectContaining(location));
+
+        fireEvent.click(button("Local"));
+        const localEditor = () => EditorView.findFromDOM(dialogElement.querySelector<HTMLElement>(".cm-editor")!)!;
+        await waitFor(() => expect(localEditor().state.doc.toString()).toBe(originalText));
+        await dialog.findByLabelText(`View local ${file}`);
+        fireEvent.click(button("Edit local file"));
+        await dialog.findByLabelText(`Edit local ${file}`);
+        const editor = localEditor();
+        act(() => editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: edited } }));
+        await waitFor(() => expect(button("Save local file").disabled).toBe(false));
+        fireEvent.click(button("Save local file"));
+        await waitFor(() => expect(contents.get(location.path), dialog.queryByRole("alert")?.textContent ?? undefined).toBe(edited));
+        expect(write).toHaveBeenLastCalledWith(expect.objectContaining({
+          ...location, expectedSha256: sha256(originalText), content: Buffer.from(edited).toString("base64"),
+        }));
+
+        if (serverPath !== undefined) {
+          await waitFor(() => expect(button("Upload to server").disabled).toBe(false));
+          fireEvent.click(button("Upload to server"));
+          const uploadConfirm = within(await screen.findByRole("dialog", { name: "Replace server file?" }));
+          expect(uploads()).toHaveLength(previousUploads);
+          fireEvent.click(uploadConfirm.getByRole("button", { name: "Replace file" }));
+          await waitFor(() => expect(uploads().slice(previousUploads)).toEqual([{ mount: "prod", path: serverPath, content: edited }]));
+
+          await waitFor(() => expect(button("Download to project").disabled).toBe(false));
+          const writesBeforeDownload = write.mock.calls.length;
+          fireEvent.click(button("Download to project"));
+          const downloadConfirm = within(await screen.findByRole("dialog", { name: "Replace local file?" }));
+          expect(downloads()).toHaveLength(previousDownloads);
+          expect(write).toHaveBeenCalledTimes(writesBeforeDownload);
+          fireEvent.click(downloadConfirm.getByRole("button", { name: "Replace file" }));
+          await waitFor(() => expect(contents.get(location.path), dialog.queryByRole("alert")?.textContent ?? undefined).toBe(serverText));
+          expect(downloads().slice(previousDownloads)).toEqual([{ mount: "prod", path: serverPath }]);
+          expect(write).toHaveBeenLastCalledWith(expect.objectContaining({
+            ...location, expectedSha256: sha256(edited), content: Buffer.from(serverText).toString("base64"),
+          }));
+          if (delayRoot && tab === "Git") {
+            expect(directory).toHaveBeenCalledWith(expect.objectContaining({
+              hostId: worktree.hostId, path: rootPath + "/src",
+            }));
+          }
+          await waitFor(() => expect(localEditor().state.doc.toString()).toBe(serverText));
+        } else {
+          expect(readServer).not.toHaveBeenCalled();
+        }
+
+        contents.set(location.path, reloaded);
+        await waitFor(() => expect(button("Reload file").disabled).toBe(false));
+        fireEvent.click(button("Reload file"));
+        await waitFor(() => expect(localEditor().state.doc.toString()).toBe(reloaded));
+        if (delayRoot && tab === "Git") {
+          fireEvent.click(button("Edit local file"));
+          await dialog.findByLabelText(`Edit local ${file}`);
+          const view = localEditor();
+          act(() => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: edited } }));
+          await waitFor(() => expect(button("Save local file").disabled).toBe(false));
+          const revisionCalls = revision.mock.calls.length;
+          releaseRoot();
+          await waitFor(() => expect(tree).toHaveBeenCalledWith(destination));
+          expect(localEditor().state.doc.toString()).toBe(edited);
+          expect(revision).toHaveBeenCalledTimes(revisionCalls);
+          act(() => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: reloaded } }));
+        }
+        fireEvent.click(button("Close"));
+
+        if (tab === "Git" && serverPath !== undefined) {
+          contents.set(location.path, originalText);
+          fireEvent.contextMenu(row());
+          fireEvent.click(await screen.findByRole("menuitem", { name: "Upload to server" }));
+          await waitFor(() => expect(uploads().slice(previousUploads + 1)).toEqual([
+            { mount: "prod", path: serverPath, content: originalText },
+          ]));
+        }
+      }
+    } finally {
+      slot.lifecycle.unmount();
+      releaseRoot();
+    }
+  });
+
+  it.each(["restored", "removed"] as const)("handles a saved repository that is %s after a list error", async (outcome) => {
+    const { slot, repos, snapshot, tree, directory } = renderWorkspace();
+    try {
+      await choose(header(), "Project checkout", /Feature worktree/);
+      await choose(git(), "Repository", "Plugin repository");
+      await git().findByText("plugin-branch");
+
+      let failRepos!: (cause: Error) => void;
+      repos.mockImplementationOnce(() => new Promise<Repos>((_resolve, reject) => { failRepos = reject; }));
+      slot.lifecycle.rerender(<></>);
+      snapshot.mockClear();
+      tree.mockClear();
+      directory.mockClear();
+      slot.lifecycle.rerender(<WorkspacePage subPath="project/proj_main/git" />);
+      expect(await header().findByText("Loading repositories…")).toBeTruthy();
+      expect(await git().findByText("Loading repositories…")).toBeTruthy();
+      expect(selected(header(), "Project repository")).toBe(nestedPath);
+      expect(snapshot).not.toHaveBeenCalled();
+
+      act(() => failRepos(new Error("Repository list unavailable")));
+      expect((await header().findByRole("alert")).textContent).toBe("Repository list unavailable");
+      expect((await git().findByRole("alert")).textContent).toBe("Repository list unavailable");
+      expect(snapshot).not.toHaveBeenCalled();
+      expect(tree).not.toHaveBeenCalled();
+      expect(directory).not.toHaveBeenCalled();
+
+      if (outcome === "removed") repos.mockResolvedValueOnce({ repos: nestedRepos.repos.slice(0, 1), truncated: false });
+      fireEvent.click(header().getByRole("button", { name: "Retry" }));
+      await git().findByText(outcome === "restored" ? "plugin-branch" : "feature-branch");
+      expect(header().queryByRole("alert")).toBeNull();
+      expect(git().queryByRole("alert")).toBeNull();
+      expect(snapshot.mock.calls.map(([destination]) => destination)).toEqual([
+        outcome === "restored" ? nestedDestination : worktreeDestination,
+      ]);
+      if (outcome === "restored") {
+        expect(selected(header(), "Project repository")).toBe("Plugin repository");
+        expect(selected(git(), "Repository")).toBe("Plugin repository");
+      } else {
+        expect(header().queryByRole("combobox", { name: "Project repository" })).toBeNull();
+        expect(git().queryByRole("combobox", { name: "Repository" })).toBeNull();
+      }
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("isolates the checkout selection by project and falls back when the selected worktree disappears", async () => {
+    const { slot, listEnvironments, snapshot } = renderWorkspace();
+    try {
+      await choose(header(), "Project checkout", /Feature worktree/);
+      await git().findByText("feature-branch");
+      expect(snapshot).toHaveBeenLastCalledWith(worktreeDestination);
+
+      slot.lifecycle.rerender(<WorkspacePage subPath="project/proj_other/git" />);
+      await git().findByText("other-branch");
+      expect(snapshot).toHaveBeenLastCalledWith(otherDestination);
+      expect(selected(header(), "Project checkout")).toMatch(/\/checkout\/other/);
+      const otherCheckouts = within(header().getByRole("combobox", { name: "Project checkout" }));
+      expect(otherCheckouts.queryByRole("option", { name: /Feature worktree/ })).toBeNull();
+
+      slot.lifecycle.rerender(<WorkspacePage subPath="project/proj_main/git" />);
+      await git().findByText("feature-branch");
+      expect(selected(header(), "Project checkout")).toMatch(/Feature worktree/);
+      expect(selected(git(), "Checkout")).toMatch(/Feature worktree/);
+
+      listEnvironments.mockResolvedValueOnce([]);
+      fireEvent.click(git().getByRole("button", { name: "Reload checkouts" }));
+      await git().findByText("main-branch");
+      expect(snapshot).toHaveBeenLastCalledWith(sourceDestination);
+      expect(selected(header(), "Project checkout")).toMatch(/\/checkout\/main/);
+      expect(selected(git(), "Checkout")).toMatch(/\/checkout\/main/);
+      expect(within(git().getByRole("combobox", { name: "Checkout" })).queryByRole("option", { name: /Feature worktree/ })).toBeNull();
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+});
 
 describe("SSH connections page", () => {
   it("lists all BB projects in the sidebar and opens the selected project", async () => {
@@ -351,7 +1132,11 @@ describe("SSH connections page", () => {
       return { exitCode: 0, output: "" };
     });
     const createTerminal = vi.fn(async () => ({ id: "term_one" }) as never);
-    const slot = renderSlot<{ projectId: string }, typeof workspaceGitContract>({ component: ProjectGit }, { projectId: "proj_main" }, {
+    function StandaloneProjectGit({ projectId }: { projectId: string }) {
+      const repositories = useProjectRepositories(projectId);
+      return <ProjectGit repositories={repositories} />;
+    }
+    const slot = renderSlot<{ projectId: string }, typeof workspaceGitContract>({ component: StandaloneProjectGit }, { projectId: "proj_main" }, {
       experimental_rpcContract: workspaceGitContract,
       rpc: {
         git_snapshot: () => ({
@@ -394,7 +1179,8 @@ describe("SSH connections page", () => {
     const file = { projectId: "proj_main", sourceId: source.id, path: "src/file.txt" };
     const slot = renderSlot<{ subPath: string }, typeof workspaceGitContract>({
       component: () => <>
-        <LocalBrowser projectId={file.projectId} relativePath="" refreshVersion={0} remoteConnected={false}
+        <LocalBrowser projectId={file.projectId} repository={{ hostId: source.hostId, rootPath: source.path }}
+          gitDestination={{ projectId: file.projectId, sourceId: source.id }} relativePath="" refreshVersion={0} remoteConnected={false}
           onDirectoryChange={() => {}} onUpload={async () => {}} onOpenFile={() => {}} />
         <FileComparisonDialog target={{
           name: "file.txt", git: file, initialView: "local", localFile: {
@@ -473,8 +1259,9 @@ describe("SSH connections page", () => {
     ]);
     const projectGet = vi.fn(async ({ projectId }: { projectId: string }) => ({
       sources: projectId === "proj_main"
-        ? [{ path: "/worktree", hostId: "host_extra", isDefault: false }, { path: "/workspace/main", hostId: "host_main", isDefault: true }]
-        : [{ path: "C:\\workspace\\other", hostId: "host_other", isDefault: true }],
+        ? [{ id: "source_extra", path: "/worktree", hostId: "host_extra", isDefault: false },
+          { id: "source_main", path: "/workspace/main", hostId: "host_main", isDefault: true }]
+        : [{ id: "source_other", path: "C:\\workspace\\other", hostId: "host_other", isDefault: true }],
     }) as Awaited<ReturnType<ReturnType<typeof SdkApp.useSdk>["projects"]["get"]>>);
     const projectDirectory = vi.fn(async ({ path = "" }: { path?: string }) => {
       const names = projectDirectories.get(path);
@@ -552,7 +1339,7 @@ describe("SSH connections page", () => {
             { id: "proj_other", name: "Other site" },
           ] as never,
           get: projectGet,
-        }, hosts: { directory: projectDirectory }, files: { read: readProjectFile, write: writeProjectFile }, threads: { spawn: spawnThread } },
+        }, environments: { list: async () => [] }, hosts: { directory: projectDirectory }, files: { read: readProjectFile, write: writeProjectFile }, threads: { spawn: spawnThread } },
         sidebarThreads: { threads: sidebarRows, sections: [{ id: "sec_work", name: "Work", createdAt: 0, updatedAt: 0 }] },
         threads: threadStates,
         threadActions: (thread) => [{
@@ -1540,7 +2327,7 @@ describe("SSH connections page", () => {
       terminal_close: neverCalled,
     };
     const names = () =>
-      screen.getAllByRole("button", { name: /\.txt$/ }).map((button) => button.textContent);
+      screen.getAllByRole("button", { name: /^[abc]\.txt$/ }).map((button) => button.textContent);
 
     const slot = renderSlot<{ subPath: string }, typeof rpcContract>(app.navPanels[0]!, { subPath: "" }, {
       experimental_rpcContract: rpcContract,
@@ -1673,7 +2460,7 @@ describe("SSH connections page", () => {
       experimental_rpcContract: rpcContract,
       rpc: stubs,
     });
-    await second.findByText(/Pick a mount on the left/);
+    await second.findByText(/Pick a mount to browse its files/);
     const { promise: settle, resolve: done } = Promise.withResolvers<void>();
     setTimeout(done, 50);
     await settle;
@@ -1748,7 +2535,7 @@ describe("SSH connections page", () => {
       experimental_rpcContract: rpcContract,
       rpc: stubs,
     });
-    await second.findByText(/Pick a mount on the left/);
+    await second.findByText(/Pick a mount to browse its files/);
     await expandAllGroups();
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
     await second.findByText("apps");
@@ -2174,6 +2961,12 @@ describe("SSH FS browser", () => {
       fileName: "docs.zip",
       url: expect.stringContaining("mount=prod&path=docs"),
     });
+
+    fireEvent.click(screen.getByRole("button", { name: "Actions for a.txt" }));
+    const actions = await screen.findByRole("dialog", { name: "a.txt" });
+    fireEvent.click(within(actions).getByRole("button", { name: "Download file" }));
+    expect(await screen.findByText("Download a.txt?")).toBeTruthy();
+    expect(saveFileMock).toHaveBeenCalledTimes(2);
     slot.lifecycle.unmount();
   });
 

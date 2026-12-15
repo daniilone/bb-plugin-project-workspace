@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { experimental_useRpcMutation, experimental_useRpcQuery, useBbNavigate, useSdk } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -8,138 +8,34 @@ import { EmptyState, LoadingState } from "./empty-state";
 import { GitActionDialog, GitChanges, GitHistory, GitResources } from "./project-git-views";
 import { GitReview } from "./project-git-review";
 import { errorMessage } from "./utils";
-
-type Sdk = ReturnType<typeof useSdk>;
-type Environment = Awaited<ReturnType<Sdk["environments"]["get"]>>;
-type Repository = {
-  key: string;
-  label: string;
-  path: string;
-  hostId: string;
-  environmentId?: string;
-  sourceId?: string;
-  mergeBaseBranch?: string;
-};
+import { RepositorySelectors, type ProjectCheckout, type ProjectRepositories } from "./project-repositories";
 
 const selectClass = "min-w-0 max-w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm";
 const sections = { changes: "Changes", history: "History", refs: "Branches & tags", review: "Review", repository: "Repository" };
 
-async function readyEnvironments(sdk: Sdk, projectId: string, signal: AbortSignal) {
-  const environments: Environment[] = [];
-  const limit = 100;
-  for (let offset = 0; ; offset += limit) {
-    const page = await sdk.environments.list({ projectId, status: "ready", limit, offset, signal });
-    environments.push(...page);
-    if (page.length < limit) return environments;
-  }
-}
+export type GitFileLocation = { hostId: string; checkoutPath: string; rootPath: string };
+export type GitFileActions = {
+  onOpenFile?: (path: string) => void;
+  onUpload?: (location: GitFileLocation, paths: string[]) => Promise<void>;
+};
 
-function checkoutOptions(
-  sources: Awaited<ReturnType<Sdk["projects"]["get"]>>["sources"],
-  environments: Environment[],
-): Repository[] {
-  const options = new Map<string, Repository>();
-  const keyOf = (hostId: string, path: string) => JSON.stringify([hostId, path]);
-  for (const source of [...sources].sort((a, b) => Number(b.isDefault) - Number(a.isDefault))) {
-    const key = keyOf(source.hostId, source.path);
-    options.set(key, { key, sourceId: source.id, label: source.isDefault ? "Project checkout" : "Project source", hostId: source.hostId, path: source.path });
-  }
-  for (const environment of environments) {
-    const { path, hostId } = environment;
-    if (path === null || environment.lifecycle.phase !== "active") continue;
-    const key = keyOf(hostId, path);
-    if (options.get(key)?.environmentId !== undefined) continue;
-    const label = environment.name ?? (environment.isWorktree ? "Worktree" : options.get(key)?.label ?? "Environment");
-    options.set(key, {
-      key, label, hostId, path, environmentId: environment.id,
-      mergeBaseBranch: environment.mergeBaseBranch ?? environment.defaultBranch ?? undefined,
-    });
-  }
-  return [...options.values()];
-}
-
-export function ProjectGit({ projectId, onSshTerminal }: { projectId: string; onSshTerminal?: () => void }) {
-  const sdk = useSdk();
-  const [repositories, setRepositories] = useState<Repository[] | null>(null);
-  const [selected, setSelected] = useState("");
-  const [nestedPath, setNestedPath] = useState("");
-  const [nested, setNested] = useState<Awaited<ReturnType<Sdk["environments"]["experimental_repos"]>>>();
-  const [nestedError, setNestedError] = useState<string>();
-  const [error, setError] = useState<string>();
-  const [revision, setRevision] = useState(0);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    setError(undefined);
-    void Promise.allSettled([sdk.projects.get({ projectId, signal }), readyEnvironments(sdk, projectId, signal)]).then(([project, environmentResult]) => {
-      if (signal.aborted) return;
-      if (project.status === "rejected") {
-        setError(errorMessage(project.reason));
-        return;
-      }
-      if (environmentResult.status === "rejected") setError(errorMessage(environmentResult.reason));
-      const options = checkoutOptions(project.value.sources, environmentResult.status === "fulfilled" ? environmentResult.value : []);
-      setRepositories(options);
-      setSelected((previous) => options.some(({ key }) => key === previous) ? previous : options[0]?.key ?? "");
-    });
-    return () => controller.abort();
-  }, [sdk, projectId, revision]);
-
-  const checkout = repositories?.find(({ key }) => key === selected);
-  const environmentId = checkout?.environmentId;
-  useEffect(() => {
-    if (environmentId === undefined) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    setNestedError(undefined);
-    void sdk.environments.experimental_repos({ environmentId, signal }).then((result) => {
-      if (signal.aborted) return;
-      setNested(result);
-      setNestedPath((previous) => result.repos.some(({ path, source }) => source !== "main" && path === previous) ? previous : "");
-    }).catch((cause) => { if (!signal.aborted) setNestedError(errorMessage(cause)); });
-    return () => controller.abort();
-  }, [sdk, environmentId, revision]);
-
-  const choices = nested?.repos.filter(({ source, path }) => source !== "main" && path !== checkout?.path) ?? [];
-  const repository = choices.find(({ path }) => path === nestedPath)?.path;
+export function ProjectGit({ repositories, onSshTerminal, onOpenFile, onUpload }: {
+  repositories: ProjectRepositories;
+  onSshTerminal?: () => void;
+} & GitFileActions) {
+  const { checkout, destination } = repositories;
   return (
     <section aria-label="Git workspace" className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2">
-        {checkout && repositories ? <>
-          <label className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
-            Checkout
-            <select className={selectClass} value={selected} onChange={(event) => {
-              setSelected(event.target.value);
-              setNested(undefined);
-              setNestedError(undefined);
-              setNestedPath("");
-            }}>
-              {repositories.map((entry) => <option key={entry.key} value={entry.key}>{entry.label} · {entry.path} ({entry.hostId})</option>)}
-            </select>
-          </label>
-          {choices.length > 0 ? <label className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
-            Repository
-            <select className={selectClass} value={repository ?? ""} onChange={(event) => setNestedPath(event.target.value)}>
-              <option value="">Main repository</option>
-              {choices.map(({ label, path }) => <option key={path} value={path}>{label || path}</option>)}
-            </select>
-          </label> : null}
-        </> : null}
-        <Button size="sm" variant="ghost" onClick={() => setRevision((value) => value + 1)}>Reload checkouts</Button>
+        <RepositorySelectors repositories={repositories} />
         {onSshTerminal && <Button size="sm" variant="ghost" onClick={onSshTerminal}>SSH Git terminal</Button>}
       </div>
-      {error || nestedError ? <p role="alert" className="border-b border-border px-3 py-2 text-sm text-destructive">{error ?? nestedError}</p> : null}
-      {nested?.truncated ? <p className="px-3 py-2 text-xs text-muted-foreground">BB found more repositories than can be listed here.</p> : null}
-      {checkout ? (
-        <CheckoutGit key={JSON.stringify([checkout.key, environmentId, repository])} checkout={checkout} destination={
-          environmentId !== undefined
-            ? { projectId, environmentId, ...(repository !== undefined ? { repository } : {}) }
-            : { projectId, sourceId: checkout.sourceId! }
-        } />
-      ) : repositories === null && error === undefined ? <LoadingState label="Loading project checkouts…" /> : (
+      {checkout && destination ? (
+        <CheckoutGit key={JSON.stringify(destination)} checkout={checkout} destination={destination}
+          onOpenFile={onOpenFile} onUpload={onUpload} />
+      ) : !repositories.checkoutLoading && !repositories.error && repositories.checkouts.length === 0 ? (
         <EmptyState icon="GitBranch" title="No checkout available" description="Add a project source or open a project environment in BB." />
-      )}
+      ) : null}
     </section>
   );
 }
@@ -147,7 +43,10 @@ export function ProjectGit({ projectId, onSshTerminal }: { projectId: string; on
 export type RunGitAction = (action: GitAction, label: string) => Promise<boolean>;
 export type ChooseGitCommand = (command: GitCommand, values?: [string?, string?]) => void;
 
-function CheckoutGit({ checkout, destination }: { checkout: Repository; destination: GitDestination }) {
+function CheckoutGit({ checkout, destination, onOpenFile, onUpload }: {
+  checkout: ProjectCheckout;
+  destination: GitDestination;
+} & GitFileActions) {
   const sdk = useSdk();
   const navigate = useBbNavigate();
   const snapshot = experimental_useRpcQuery({ contract: workspaceGitContract, method: "git_snapshot", input: destination });
@@ -223,7 +122,7 @@ function CheckoutGit({ checkout, destination }: { checkout: Repository; destinat
         {data?.initialized ? <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
           <Icon name="GitBranch" className="size-4 shrink-0" />
           <span className="break-all font-medium">{data.branch ?? "Detached " + (data.head?.slice(0, 8) ?? "HEAD")}</span>
-          {data.upstream && <span className="text-xs text-muted-foreground">{data.upstream} · ↑{data.ahead} ↓{data.behind}</span>}
+          {data.upstream && <span className="break-all text-xs text-muted-foreground">{data.upstream} · ↑{data.ahead} ↓{data.behind}</span>}
           {data.operation && <span className="rounded border border-border px-2 py-0.5 text-xs">{data.operation} in progress</span>}
         </div> : null}
         <div className="ml-auto flex flex-wrap items-center gap-1">
@@ -267,7 +166,8 @@ function CheckoutGit({ checkout, destination }: { checkout: Repository; destinat
     {data === undefined ? snapshot.error ? null : <LoadingState label="Loading Git status…" /> : !data.initialized ? (
       <EmptyState icon="GitBranch" title="This folder has no Git repository" description={path}
         action={<Button variant="outline" disabled={busy} onClick={() => choose("init")}>Initialize repository</Button>} />
-    ) : section === "changes" ? <GitChanges destination={destination} checkout={checkout} snapshot={data} busy={busy} revision={revision} run={run} choose={choose} />
+    ) : section === "changes" ? <GitChanges destination={destination} checkout={checkout} snapshot={data} busy={busy}
+      revision={revision} run={run} choose={choose} onOpenFile={onOpenFile} onUpload={onUpload} />
       : section === "history" ? <GitHistory destination={destination} revision={revision} choose={choose} busy={busy} hasHead={data.head !== null} />
       : section === "review" && destination.environmentId ? <GitReview destination={destination} environmentId={destination.environmentId} snapshot={data} defaultBase={checkout.mergeBaseBranch} />
       : <GitResources key={section} destination={destination} section={section === "refs" ? "refs" : "repository"} revision={revision} choose={choose} busy={busy} />}

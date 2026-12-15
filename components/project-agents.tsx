@@ -402,7 +402,7 @@ function MainOrchestratorEditor({ projectId, initial, initialScope, template, te
       <RoleEditor role={draft} legend="Team coordinator" nameLabel="Name" projectId={executionProject} seed={seed}
         defaultBadgeColor={defaultThreadBadgeColors.orchestrator} disabled={busy}
         onChange={(role) => setDraft((current) => ({ ...role, teamIds: current.teamIds }))} />
-      <fieldset className="space-y-2 rounded-md border border-border p-3 text-sm" disabled={busy}>
+      <fieldset className="min-w-0 space-y-2 rounded-md border border-border p-3 text-sm" disabled={busy}>
         <legend className="px-1 font-medium">Available teams</legend>
         {eligible.length === 0 ? <p className="text-muted-foreground">Create a standard team to give this coordinator its first assignment option.</p> : null}
         {eligible.map(({ id, name, scope: teamScope }) => <label key={id} className="flex items-center gap-2">
@@ -410,7 +410,7 @@ function MainOrchestratorEditor({ projectId, initial, initialScope, template, te
             const checked = event.currentTarget.checked;
             setDraft((current) => ({ ...current, teamIds: checked ? [...current.teamIds, id] : current.teamIds.filter((teamId) => teamId !== id) }));
           }} />
-          <span>{name} <span className="text-muted-foreground">({teamScope === "global" ? "Global" : "Project"})</span></span>
+          <span className="min-w-0 break-words">{name} <span className="text-muted-foreground">({teamScope === "global" ? "Global" : "Project"})</span></span>
         </label>)}
         {projectLinks.length > 0 ? <div className="space-y-2 border-t border-border pt-2">
           <p className="text-muted-foreground">Copy linked project teams to the global library or select existing global teams.</p>
@@ -466,7 +466,7 @@ function RoleEditor({ role, legend, nameLabel = "Role name", projectId, seed, de
 }) {
   const selection = role.execution ?? seed;
   return (
-    <fieldset className="space-y-2 rounded-md border border-border p-3" disabled={disabled}>
+    <fieldset className="min-w-0 space-y-2 rounded-md border border-border p-3" disabled={disabled}>
       <legend className="px-1 text-sm font-medium">{legend}</legend>
       <label className="block space-y-1 text-sm">
         <span>{nameLabel}</span>

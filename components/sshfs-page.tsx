@@ -1,7 +1,7 @@
 // SSH connections page: mount list on the left (add/edit/delete/connect), remote file
 // browser on the right. Configuration is stored in the plugin's `configs`
 // setting (JSON); secrets stay server-side.
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import {
   experimental_saveFile,
   experimental_useAppPanel,
@@ -21,7 +21,8 @@ import { cn } from "@/lib/utils";
 import { ProjectThreads } from "./project-threads";
 import { ProjectAgents } from "./project-agents";
 import { ProjectAiUsagePage } from "./project-ai-usage";
-import { ProjectGit } from "./project-git";
+import { ProjectGit, type GitFileLocation } from "./project-git";
+import { RepositorySelectors, useProjectRepositories } from "./project-repositories";
 import { parseWorkspaceRoute, projectViewPath, workspaceViews, type WorkspaceView, WORKSPACE_PATH } from "./workspace-route";
 import { PROJECT_PICKER_PATH, readWorkspaceFolders, rememberWorkspaceFolder, rememberWorkspaceSubPath } from "./workspace-state";
 import { RemoteFileEditor } from "./file-editor";
@@ -29,9 +30,9 @@ import { SshTerminal } from "./ssh-terminal";
 import type { LocalFileHandle, LocalFolderHandle } from "./local-files";
 import { LocalBrowser, type SelectedLocalFile } from "./local-browser";
 import { FileComparisonDialog, type FileComparisonTarget } from "./file-comparison";
-import { projectSourceId } from "./project-files";
-import { comparisonLabels, matchMapping, setComparisonExcluded, useMappedComparison } from "./compare-files";
-import { FolderMappingDialog, mappingPath, projectWorkspace, readProjectBindings, storeProjectBindings, type FolderMapping } from "./project-folders";
+import { openProjectFile, projectFolderHandle, type ProjectFolderHandle } from "./project-files";
+import { comparisonLabels, mappingsInRepository, matchMapping, setComparisonExcluded, useMappedComparison, type RemoteListing } from "./compare-files";
+import { FolderMappingDialog, mappingPath, mappingRelative, projectWorkspace, readProjectBindings, storeProjectBindings, type FolderMapping } from "./project-folders";
 import { RemoteBrowser } from "./remote-browser";
 import { ConfigDialog, type PasswordAction } from "./config-dialog";
 import { ConfirmDialog } from "./confirm-dialog";
@@ -52,7 +53,7 @@ import {
   setLastSelectedMount,
   setMountCwd,
 } from "./session-store";
-import { errorMessage, formatBytes, parentRel } from "./utils";
+import { baseName, errorMessage, formatBytes, joinRel, parentRel } from "./utils";
 import {
   cancelAllUploads,
   cancelUpload,
@@ -104,20 +105,41 @@ function groupNames(configs: ConfigView[] | null): string[] {
   return groupConfigs(configs ?? []).map((group) => group.name);
 }
 
+type PreparedUpload = { path: string; file: File; replace?: boolean };
+
+function repositoryPrefix({ checkoutPath, rootPath }: GitFileLocation): string {
+  const windows = /^[a-z]:|^\\\\/i.test(checkoutPath);
+  const normalize = (path: string) => (windows ? path.replaceAll("\\", "/") : path).replace(/\/$/, "");
+  const checkout = normalize(checkoutPath);
+  const repository = normalize(rootPath);
+  if (checkout === "") return repository.replace(/^\//, "");
+  const nested = windows ? mappingRelative(checkout.toLowerCase(), repository.toLowerCase()) : mappingRelative(checkout, repository);
+  return nested ? repository.slice(-nested.length) : "";
+}
+
 export function SshFsPage({ subPath, projectName }: { subPath: string; projectName?: string }) {
   const rpc = useRpc<typeof rpcContract>();
   const { configs, error, reload } = useConfigs();
   const sdk = useSdk();
   const pluginId = experimental_usePluginId();
-  const [localDirectory, setLocalDirectory] = useState<LocalFolderHandle | null>(null);
   const [localRefresh, setLocalRefresh] = useState(0);
   const { projectId } = useBbContext();
   const navigate = useBbNavigate();
   const project = parseWorkspaceRoute(subPath);
   const fileProject = project?.id ?? "";
+  const repositories = useProjectRepositories(project?.id);
+  const { checkout, location, destination, defaultCheckout } = repositories;
+  const heading = repositories.projectName ?? projectName;
+  const repositoryKey = location === undefined ? undefined : JSON.stringify([location.hostId, location.checkoutPath, location.rootPath]);
+  const treeKey = fileProject === "" ? "local" : repositoryKey ?? "loading";
+  const localFolderKey = repositoryKey === undefined ? undefined : "local:" + repositoryKey;
+  const prefix = location === undefined ? "" : repositoryPrefix(location);
   const toast = useWorkspaceToast(project !== null);
   const routeThread = project?.threadId;
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>(project?.view ?? "files");
+  const [showMountsOnNarrowLayout, setShowMountsOnNarrowLayout] = useState(true);
+  const [fileSide, setFileSide] = useState<"local" | "server">(() => project === null ? "server" : "local");
+  const [showFileSettings, setShowFileSettings] = useState(false);
   const [projectTool, setProjectTool] = useState<{ kind: "editor" | "terminal"; mount: string; path: string; name: string } | null>(null);
   const [bindings, setBindings] = useState(readProjectBindings);
   const workspaceWrites = useRef(new Map<string, number>());
@@ -130,19 +152,33 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     setProjectFolders((previous) => ({ ...previous, [key]: path }));
     rememberWorkspaceFolder(fileProject, key, path);
   };
-  const [localRoot, setLocalRoot] = useState<LocalFolderHandle | null>(null);
+  const [rootState, setRootState] = useState<{ key: string; folder: ProjectFolderHandle | null }>();
+  const [directoryState, setDirectoryState] = useState<{ key: string; folder: LocalFolderHandle | null }>();
+  const localRoot = rootState?.key === repositoryKey ? rootState?.folder ?? null : null;
+  const comparisonRoot = useMemo(() => localRoot ?? (location === undefined
+    ? null : projectFolderHandle(sdk, location.hostId, location.rootPath)), [sdk, localRoot, location]);
+  const localDirectory = directoryState?.key === treeKey ? directoryState.folder : null;
+  const setLocalRoot = useCallback((folder: ProjectFolderHandle | null) => {
+    if (repositoryKey !== undefined) setRootState((previous) => folder === null && previous?.key !== repositoryKey ? previous : { key: repositoryKey, folder });
+  }, [repositoryKey]);
+  const setLocalDirectory = useCallback((folder: LocalFolderHandle | null) => {
+    setDirectoryState((previous) => folder === null && previous?.key !== treeKey ? previous : { key: treeKey, folder });
+  }, [treeKey]);
   const [localPaths, setLocalPaths] = useState<readonly string[]>([]);
   const [remotePaths, setRemotePaths] = useState<readonly string[]>([]);
-  const [comparisonTarget, setComparisonTarget] = useState<FileComparisonTarget | null>(null);
+  const [comparisonTarget, setComparisonTarget] = useState<(FileComparisonTarget & { repositoryKey?: string }) | null>(null);
+  const [confirmGitUpload, setConfirmGitUpload] = useState<{ mount: string; uploads: PreparedUpload[] }>();
   const [filesRefresh, setFilesRefresh] = useState(0);
   const binding = fileProject === "" ? undefined : bindings[fileProject];
   const mapping = binding?.mappings.find((entry) => entry.id === binding.activeMapping);
-  const relativePath = projectFolders.local ?? "";
+  const relativePath = (localFolderKey === undefined ? undefined : projectFolders[localFolderKey])
+    ?? (checkout && location?.rootPath === checkout.path && checkout.key === defaultCheckout?.key ? projectFolders.local : undefined) ?? "";
   const projectCwd = projectFolders.server ?? "";
   const getProjectCwd = useCallback(() => projectCwd, [projectCwd]);
-  const mappings = useMemo(() => [...binding?.mappings ?? []].sort(
+  const checkoutMappings = useMemo(() => [...binding?.mappings ?? []].sort(
     (a, b) => Number(b.id === binding?.activeMapping) - Number(a.id === binding?.activeMapping),
   ), [binding]);
+  const mappings = useMemo(() => mappingsInRepository(checkoutMappings, prefix), [checkoutMappings, prefix]);
   const mount = binding?.mount;
   const readRemoteFolder = useCallback((path: string) => rpc.call("fs_list", { mount: mount!, path: path || "." }), [rpc, mount]);
   const { statuses, ready: canCheck, checkingAll, checkPath, checkAll } = useMappedComparison({
@@ -154,6 +190,16 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     mappings,
     remoteRead: readRemoteFolder,
   });
+  const pendingFileCheck = useRef<{ key: string; path: string } | undefined>(undefined);
+  useEffect(() => {
+    const pending = pendingFileCheck.current;
+    if (pending === undefined) return;
+    if (pending.key !== repositoryKey) pendingFileCheck.current = undefined;
+    else if (canCheck) {
+      pendingFileCheck.current = undefined;
+      checkPath("local", pending.path);
+    }
+  }, [repositoryKey, canCheck, checkPath]);
   const comparisonCounts = useMemo(() => {
     const unique = new Map<string, ReturnType<typeof statuses.local.get>>();
     for (const side of ["local", "remote"] as const) {
@@ -607,6 +653,10 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
       autoReconnectAttempts.current.delete(name);
       recoveringMounts.current.delete(name);
       select(name);
+      if (fileProject === "") {
+        setFileSide("server");
+        setShowMountsOnNarrowLayout(false);
+      }
       toast.success(`Connected ${name}`);
       await reload();
     } catch (cause) {
@@ -748,7 +798,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
 
   const updateComparisonRule = async (path: string, excluded: boolean) => {
     if (binding === undefined || savingComparisonRule.current) return;
-    const match = matchMapping(mappings, "local", path);
+    const match = matchMapping(checkoutMappings, "local", joinRel(prefix, path));
     if (match === undefined) return;
     savingComparisonRule.current = true;
     setComparisonRuleSaving(true);
@@ -767,23 +817,34 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     }
   };
 
-  const navigateLocal = (next: string) => changeFolder("local", next);
+  const navigateLocal = (next: string) => {
+    if (localFolderKey !== undefined) changeFolder(localFolderKey, next);
+  };
 
-  const openLocalFile = (file: LocalFileHandle, path: string) => {
-    const match = matchMapping(mappings, "local", path);
-    const connected = selectedConfig?.connected === true;
-    checkPath("local", path);
-    const sourceId = projectSourceId(localRoot);
+  const mappedServerPath = (path: string, available: readonly FolderMapping[] = mappings) => {
+    const match = matchMapping(available.filter(({ localRoot }) => localRoot !== path), "local", path);
+    return match === undefined ? undefined : mappingPath(match.mapping.remoteRoot, match.relative);
+  };
+
+  const openLocalFile = (path: string, browserFile?: LocalFileHandle) => {
+    const file = comparisonRoot?.fileAt(path) ?? browserFile;
+    if (file === undefined) return;
+    const serverPath = mappedServerPath(path);
+    const server = serverPath !== undefined && selectedConfig?.connected
+      ? { mount: selectedConfig.name, path: serverPath }
+      : undefined;
+    if (server !== undefined && !canCheck && repositoryKey !== undefined) {
+      pendingFileCheck.current = { key: repositoryKey, path };
+    } else checkPath("local", path);
     setComparisonTarget({
       name: file.name,
       localFile: file,
-      git: sourceId === undefined ? undefined : { projectId: fileProject, sourceId, path },
-      localRoot,
-      relative: match === undefined ? undefined : path,
-      server: match !== undefined && selectedConfig?.connected
-        ? { mount: selectedConfig.name, path: mappingPath(match.mapping.remoteRoot, match.relative) }
-        : undefined,
-      initialView: match === undefined || !connected ? "local" : "diff",
+      repositoryKey,
+      git: destination === undefined ? undefined : { ...destination, path },
+      localRoot: comparisonRoot,
+      relative: serverPath === undefined ? undefined : path,
+      server,
+      initialView: server === undefined ? "local" : "diff",
     });
   };
 
@@ -793,10 +854,10 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     if (match === undefined) return false;
     if (entry.kind === "file") checkPath("remote", path);
     const localPath = match.mapping.localRoot === undefined ? undefined : mappingPath(match.mapping.localRoot, match.relative);
-    const sourceId = projectSourceId(localRoot);
     setComparisonTarget({
       name: entry.name,
-      git: sourceId === undefined || localPath === undefined ? undefined : { projectId: fileProject, sourceId, path: localPath },
+      repositoryKey,
+      git: destination === undefined || localPath === undefined ? undefined : { ...destination, path: localPath },
       localRoot: localPath === undefined ? null : localRoot,
       relative: localPath,
       server: { mount: selectedConfig.name, path },
@@ -805,37 +866,101 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     return true;
   };
 
+  const queueLocalUploads = (mountName: string, uploads: PreparedUpload[]) => {
+    const groups = new Map<string, { target: string; createOnly: boolean; files: File[] }>();
+    for (const { path, file, replace } of uploads) {
+      const target = parentRel(path);
+      const createOnly = !replace;
+      const key = JSON.stringify([target, createOnly]);
+      const group = groups.get(key) ?? { target, createOnly, files: [] };
+      group.files.push(file);
+      groups.set(key, group);
+    }
+    for (const group of groups.values()) {
+      enqueueUploads({ pluginId, mount: mountName, ...group, staged: fileProject !== "", projectId: fileProject || undefined });
+    }
+    toast.success(`Queued ${uploads.length} ${uploads.length === 1 ? "file" : "files"} for the server`);
+  };
+
   const uploadLocalFiles = async (selection: SelectedLocalFile[]) => {
     if (!selectedConfig?.connected) return;
     const mountName = selectedConfig.name;
     const fallback = fileProject === "" ? getMountCwd(mountName) : getProjectCwd();
     const uploads = await Promise.all(selection.map(async ({ handle, path }) => {
-      const match = matchMapping(mappings, "local", path);
-      return {
-        target: match === undefined ? fallback : parentRel(mappingPath(match.mapping.remoteRoot, match.relative)),
-        file: await handle.getFile(),
-      };
+      const mapped = mappedServerPath(path);
+      const file = await handle.getFile();
+      return { path: joinRel(mapped === undefined ? fallback : parentRel(mapped), file.name), file };
     }));
-    const groups = new Map<string, File[]>();
-    for (const { target, file } of uploads) {
-      const files = groups.get(target) ?? [];
-      files.push(file);
-      groups.set(target, files);
-    }
-    for (const [target, files] of groups) {
-      enqueueUploads({ pluginId, mount: mountName, target, files, createOnly: true, staged: fileProject !== "", projectId: fileProject || undefined });
-    }
-    toast.success(`Queued ${uploads.length} ${uploads.length === 1 ? "file" : "files"} for the server`);
+    queueLocalUploads(mountName, uploads);
   };
 
+  const uploadGitFiles = async (location: GitFileLocation, paths: string[]) => {
+    if (!selectedConfig?.connected) throw new Error("Connect the project's SSH connection before uploading.");
+    const mountName = selectedConfig.name;
+    const prefix = repositoryPrefix(location);
+    const targets = paths.map((path) => {
+      const relativePath = joinRel(prefix, path);
+      return mappedServerPath(relativePath, checkoutMappings) ?? joinRel(getProjectCwd(), relativePath);
+    });
+    const duplicate = targets.find((target, index) => targets.indexOf(target) !== index);
+    if (duplicate !== undefined) throw new Error(`Multiple selected files map to the same server path: ${duplicate}`);
+
+    const directories = new Map<string, Promise<RemoteListing>>();
+    const listingAt = (directory: string) => {
+      let listing = directories.get(directory);
+      if (listing === undefined) {
+        listing = rpc.call("fs_list", { mount: mountName, path: directory || "." }).catch((cause) => {
+          if (errorMessage(cause).endsWith(": not found")) return { entries: [], truncated: false };
+          throw new Error(`Could not check server folder ${directory || "."}: ${errorMessage(cause)}`);
+        });
+        directories.set(directory, listing);
+      }
+      return listing;
+    };
+    const replaceAt = async (target: string) => {
+      const listing = await listingAt(parentRel(target));
+      const entry = listing.entries.find(({ name }) => name === baseName(target));
+      if (entry !== undefined) {
+        if (entry.kind !== "file") throw new Error(`The server destination is not a regular file: ${target}`);
+        return true;
+      }
+      if (!listing.truncated) return false;
+      try {
+        await rpc.call("fs_read", { mount: mountName, path: target, maxBytes: 1 });
+        return true;
+      } catch (cause) {
+        const message = errorMessage(cause);
+        if (/file is \d+ bytes \(max 1\)$/.test(message)) return true;
+        if (message.endsWith(": not found")) return false;
+        throw new Error(`Could not check server file ${target}: ${message}`);
+      }
+    };
+    const uploads = await Promise.all(paths.map(async (path, index): Promise<PreparedUpload> => {
+      const target = targets[index];
+      const localFile = openProjectFile(sdk, location.hostId, location.rootPath, path);
+      const file = await localFile.getFile().catch((cause) => {
+        throw new Error(`Could not read ${path} for upload: ${errorMessage(cause)}`);
+      });
+      return { path: target, file, replace: await replaceAt(target) };
+    }));
+    if (uploads.some(({ replace }) => replace)) setConfirmGitUpload({ mount: mountName, uploads });
+    else queueLocalUploads(mountName, uploads);
+  };
+  const replacedPaths = confirmGitUpload?.uploads.filter(({ replace }) => replace).map(({ path }) => path) ?? [];
+
   return (
-    <div className="flex h-full min-h-0">
+    <div className="@container/ssh-layout flex h-full min-h-0 min-w-0">
       {/* Mount list (collapsible + resizable) */}
-      {panelOpen && fileProject === "" ? (
+      {fileProject === "" ? (
         <>
           <aside
-            style={{ width: panelWidth }}
-            className="flex shrink-0 flex-col border-r border-border/70 bg-card"
+            style={{ "--mount-panel-width": `${panelWidth}px` } as CSSProperties}
+            aria-label="Mounts"
+            className={cn(
+              "min-h-0 w-full shrink-0 flex-col bg-card @3xl/ssh-layout:w-[var(--mount-panel-width)] @3xl/ssh-layout:max-w-[55%] @3xl/ssh-layout:border-r @3xl/ssh-layout:border-border/70",
+              showMountsOnNarrowLayout ? "flex" : "hidden",
+              panelOpen ? "@3xl/ssh-layout:flex" : "@3xl/ssh-layout:hidden",
+            )}
           >
         <div className="flex flex-wrap items-center gap-1 border-b border-border/70 px-2.5 py-2">
           <h2 className="mr-auto flex items-center gap-1.5 text-sm font-medium">
@@ -848,7 +973,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
             <Button
               variant="ghost"
               size="icon"
-              className="size-6 text-muted-foreground hover:text-foreground"
+              className="size-6 text-muted-foreground hover:text-foreground max-md:size-9"
               aria-label="Add config"
               title="Add config"
               onClick={() => setConfigDialog({ mode: "add" })}
@@ -858,7 +983,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
             <Button
               variant="ghost"
               size="icon"
-              className="size-6 text-muted-foreground hover:text-foreground"
+              className="size-6 text-muted-foreground hover:text-foreground max-md:size-9"
               aria-label="Export configs"
               title="Export configs as JSON"
               onClick={() => void exportConfigs()}
@@ -868,7 +993,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
             <Button
               variant="ghost"
               size="icon"
-              className="size-6 text-muted-foreground hover:text-foreground"
+              className="size-6 text-muted-foreground hover:text-foreground max-md:size-9"
               aria-label="Import configs"
               title="Import configs from JSON"
               onClick={() => setImportOpen(true)}
@@ -878,7 +1003,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
             <Button
               variant="ghost"
               size="icon"
-              className="size-6 text-muted-foreground hover:text-foreground"
+              className="hidden size-6 text-muted-foreground hover:text-foreground @3xl/ssh-layout:inline-flex"
               aria-label="Hide mounts panel"
               title="Hide mounts panel"
               onClick={() => setPanelOpen(false)}
@@ -886,6 +1011,10 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
               <Icon name="PanelLeft" className="size-3.5" />
             </Button>
           </div>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-1 border-b border-border px-2 @3xl/ssh-layout:hidden">
+          <Button variant="ghost" size="sm" onClick={() => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: PROJECT_PICKER_PATH })}>Back to projects</Button>
+          <Button variant="ghost" size="sm" onClick={() => setShowMountsOnNarrowLayout(false)}>Browse files <Icon name="ChevronRight" aria-hidden="true" /></Button>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto p-2">
           {error !== null ? (
@@ -917,7 +1046,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
                   <section key={group.name} className="space-y-1.5">
                     <button
                       type="button"
-                      className="flex w-full items-center gap-1.5 rounded-sm px-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      className="flex w-full items-center gap-1.5 rounded-sm px-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring max-md:min-h-10"
                       aria-expanded={!collapsed}
                       aria-label={
                         collapsed ? `Expand group ${group.name}` : `Collapse group ${group.name}`
@@ -959,7 +1088,13 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
                       <button
                         type="button"
                         className="flex w-full items-start gap-2.5 rounded-sm text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                        onClick={() => select(config.name)}
+                        onClick={() => {
+                          select(config.name);
+                          if (config.connected) {
+                            setFileSide("server");
+                            setShowMountsOnNarrowLayout(false);
+                          }
+                        }}
                       >
                         <span
                           className={cn(
@@ -1241,7 +1376,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
             role="separator"
             aria-orientation="vertical"
             aria-label="Resize mounts panel"
-            className="group/resizer relative w-1 shrink-0 cursor-col-resize touch-none"
+            className={cn("group/resizer relative hidden w-1 shrink-0 cursor-col-resize touch-none", panelOpen && "@3xl/ssh-layout:block")}
             onPointerDown={onResizeStart}
           >
             <div className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-border transition-colors group-hover/resizer:bg-primary/50" />
@@ -1250,9 +1385,9 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
       ) : null}
 
       {/* Remote browser */}
-      <main className="@container flex min-w-0 flex-1 flex-col">
+      <main className={cn("@container min-h-0 min-w-0 flex-1 flex-col", fileProject === "" && showMountsOnNarrowLayout ? "hidden @3xl/ssh-layout:flex" : "flex")}>
         {!panelOpen && fileProject === "" ? (
-          <div className="flex items-center border-b border-border px-2 py-1.5">
+          <div className="hidden items-center border-b border-border px-2 py-1.5 @3xl/ssh-layout:flex">
             <Button
               variant="ghost"
               size="sm"
@@ -1266,15 +1401,24 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
           </div>
         ) : null}
         {fileProject === "" ? (
-          <div className="border-b border-border px-3 py-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border px-2 py-1">
+            <Button variant="ghost" size="sm" className="@3xl/ssh-layout:hidden" onClick={() => setShowMountsOnNarrowLayout(true)}>
+              <Icon name="ChevronLeft" aria-hidden="true" /> Mounts
+            </Button>
             <Button variant="ghost" size="sm" onClick={() => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: PROJECT_PICKER_PATH })}>Back to projects</Button>
           </div>
         ) : (
-          <header aria-label="Current project" className="shrink-0 border-b border-border bg-card/40 px-4 py-3">
-            <h1 className="min-w-0 truncate text-lg font-semibold" title={projectName}>{projectName ?? "Project workspace"}</h1>
-            <nav aria-label="Workspace sections" className="mt-2 flex flex-wrap gap-1">
+          <header aria-label="Current project" className="min-w-0 shrink-0 border-b border-border bg-card/40 px-2 py-1.5 @3xl:px-4 @3xl:py-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="min-w-0 truncate text-lg font-semibold" title={heading}>{heading ?? "Project workspace"}</h1>
+              <RepositorySelectors repositories={repositories} header />
+            </div>
+            <nav aria-label="Workspace sections" className="mt-1 flex gap-1 overflow-x-auto p-1 @3xl:mt-2 @3xl:flex-wrap @3xl:p-0">
               {(Object.keys(workspaceViews) as WorkspaceView[]).map((view) => (
-                <Button key={view} variant={workspaceView === view ? "secondary" : "ghost"} aria-pressed={workspaceView === view} size="sm" className="h-7 text-xs" onClick={() => showWorkspaceView(view)}>{workspaceViews[view]}</Button>
+                <Button key={view} variant={workspaceView === view ? "secondary" : "ghost"} aria-pressed={workspaceView === view} size="sm" className="h-9 shrink-0 px-2 text-xs @3xl:h-7 @3xl:px-3" onClick={(event) => {
+                  event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+                  showWorkspaceView(view);
+                }}>{workspaceViews[view]}</Button>
               ))}
             </nav>
           </header>
@@ -1282,16 +1426,28 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
         {workspaceView === "threads" && fileProject !== "" ? <ProjectThreads key={`${fileProject}:${routeThread ?? ""}`} projectId={fileProject} initialThread={routeThread} /> : null}
         {workspaceView === "agents" && fileProject !== "" ? <ProjectAgents key={fileProject} projectId={fileProject} /> : null}
         {workspaceView === "ai-usage" && fileProject !== "" ? <ProjectAiUsagePage key={fileProject} projectId={fileProject} /> : null}
-        {workspaceView === "git" && fileProject !== "" ? <ProjectGit projectId={fileProject} onSshTerminal={selectedConfig?.connected && mapping !== undefined ? () => setProjectTool({
-          kind: "terminal", mount: selectedConfig.name, path: mapping.remoteRoot || ".", name: "Git terminal",
-        }) : undefined} /> : null}
-        <div className={cn("flex min-h-0 flex-1 flex-col", workspaceView !== "files" && "hidden")}>
-        {fileProject !== "" && workspaceView === "files" ? <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2">
+        {workspaceView === "git" && fileProject !== "" ? <ProjectGit repositories={repositories} onOpenFile={openLocalFile} onUpload={selectedConfig?.connected ? uploadGitFiles : undefined}
+          onSshTerminal={selectedConfig?.connected && mapping !== undefined ? () => setProjectTool({
+            kind: "terminal", mount: selectedConfig.name, path: mapping.remoteRoot || ".", name: "Git terminal",
+          }) : undefined} /> : null}
+        <div className={cn("min-h-0 min-w-0 flex-1 flex-col", workspaceView === "files" ? "flex" : "hidden")}>
+        <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border p-1 @2xl:hidden" role="group" aria-label="File browser">
+          {(["local", "server"] as const).map((side) => (
+            <Button key={side} size="sm" variant={fileSide === side ? "secondary" : "ghost"} aria-pressed={fileSide === side} onClick={() => setFileSide(side)}>
+              {side === "local" ? "Local files" : "Server files"}
+            </Button>
+          ))}
+          {fileProject !== "" ? <Button size="sm" variant="ghost" className="ml-auto px-2" aria-expanded={showFileSettings} onClick={() => setShowFileSettings((visible) => !visible)}>
+            SSH &amp; mappings <Icon name="ChevronDown" aria-hidden="true" />
+          </Button> : null}
+        </div>
+        <div className={cn("min-h-0 shrink-0 overflow-y-auto @2xl:block", showFileSettings ? "max-h-[40%] @2xl:max-h-none" : "hidden")}>
+        {fileProject !== "" && workspaceView === "files" ? <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
           <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setConfigDialog(selectedConfig === null ? { mode: "add" } : { mode: "edit", config: selectedConfig })}>SSH connection</Button>
           {binding !== undefined && binding.mappings.length > 0 ? (
-            <label className="flex items-center gap-1.5 text-xs">
+            <label className="flex min-w-0 items-center gap-1.5 text-xs">
               Mapping
-              <select aria-label="Folder mapping" disabled={comparisonRuleSaving} value={mapping?.id ?? ""} onChange={(event) => void chooseMapping(event.target.value)} className="max-w-48 rounded-md border border-input bg-background px-2 py-1 text-xs">
+              <select aria-label="Folder mapping" disabled={comparisonRuleSaving} value={mapping?.id ?? ""} onChange={(event) => void chooseMapping(event.target.value)} className="min-w-0 max-w-48 rounded-md border border-input bg-background px-2 py-1 text-xs">
                 {binding.mappings.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
               </select>
             </label>
@@ -1314,7 +1470,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
         </div> : null}
         {mapping !== undefined ? (
           <div className="flex min-h-8 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border px-3 py-1 text-xs" aria-live="polite">
-            <span className="font-mono">{binding?.mount}:/{mapping.remoteRoot}</span>
+            <span className="break-all font-mono">{binding?.mount}:/{mapping.remoteRoot}</span>
             {comparisonCounts.length === 0 ? <span className="text-muted-foreground">Check all mappings or select a status dot in either tree.</span> : (
               (["changed", "local", "server", "same", "pending", "unknown", "excluded"] as const).map((status) => {
                 const count = comparisonCounts.filter((value) => value === status).length;
@@ -1323,6 +1479,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
             )}
           </div>
         ) : null}
+        </div>
         {fileProject === "" && connectedTabs.length > 0 ? (
           <div
             className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border/70 bg-muted/30 px-2 pt-1.5"
@@ -1353,30 +1510,32 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
             })}
           </div>
         ) : null}
-        <div className="grid min-h-0 flex-1 grid-rows-2 @lg:grid-cols-2 @lg:grid-rows-1">
-          <div className="min-h-0 min-w-0 border-b border-border @lg:border-b-0 @lg:border-r">
+        <div className="grid min-h-0 min-w-0 flex-1 grid-rows-1 @2xl:grid-cols-2">
+          <div className={cn("min-h-0 min-w-0 @2xl:border-r @2xl:border-border", fileSide !== "local" && "hidden @2xl:block")}>
             <LocalBrowser
-              key={fileProject}
+              key={treeKey}
               projectId={fileProject || undefined}
+              repository={location}
+              gitDestination={destination}
               relativePath={fileProject === "" ? undefined : relativePath}
               onNavigate={navigateLocal}
-              onRootChange={setLocalRoot}
+              onProjectRootChange={setLocalRoot}
               onVisiblePaths={fileProject === "" ? undefined : setLocalPaths}
               mappings={mappings}
               statuses={statuses.local}
               onCheckStatus={canCheck ? (path) => checkPath("local", path) : undefined}
               comparisonRuleSaving={comparisonRuleSaving}
               onSetComparisonExcluded={fileProject === "" ? undefined : updateComparisonRule}
-              onOpenFile={openLocalFile}
+              onOpenFile={(file, path) => openLocalFile(path, file)}
               remoteConnected={selectedConfig?.connected === true}
               refreshVersion={localRefresh + filesRefresh}
               onDirectoryChange={setLocalDirectory}
               onUpload={uploadLocalFiles}
             />
           </div>
-          <section aria-label="Server files" className="flex min-h-0 min-w-0 flex-col">
-            <h2 className="border-b border-border/70 bg-card/30 px-3 py-2 text-xs font-medium">Server files</h2>
-            <div className="min-h-0 flex-1">
+          <section aria-label="Server files" className={cn("min-h-0 min-w-0 flex-col", fileSide === "server" ? "flex" : "hidden @2xl:flex")}>
+            <h2 className="hidden shrink-0 border-b border-border/70 bg-card/30 px-3 py-2 text-xs font-medium @2xl:block">Server files</h2>
+            <div className={cn("min-h-0 flex-1", !selectedConfig?.connected && "overflow-y-auto")}>
               {selectedConfig === null || !selectedConfig.connected ? (
                 <EmptyState
                   icon="FolderOpen"
@@ -1389,7 +1548,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
                   }
                   description={
                     selectedConfig === null
-                      ? fileProject !== "" ? "Configure this project's SSH connection to browse its server files." : `Pick a mount on the left to browse its files${
+                      ? fileProject !== "" ? "Configure this project's SSH connection to browse its server files." : `Pick a mount to browse its files${
                           subPath === "" ? "" : ` (subPath: ${subPath})`
                         }.`
                       : selectedWillReconnect
@@ -1397,7 +1556,9 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
                         : `${selectedConfig.name} is not connected. Connect it from the mounts list to browse its files.`
                   }
                   className="h-full"
-                  action={fileProject !== "" && selectedConfig !== null && !selectedWillReconnect ? (
+                  action={fileProject !== "" && selectedConfig === null ? (
+                    <Button variant="outline" size="sm" onClick={() => setConfigDialog({ mode: "add" })}>Set up SSH connection</Button>
+                  ) : fileProject !== "" && selectedConfig !== null && !selectedWillReconnect ? (
                     <Button variant="outline" size="sm" disabled={busyName === selectedConfig.name} onClick={() => void connect(selectedConfig.name)}>
                       Connect project SSH
                     </Button>
@@ -1407,7 +1568,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
                 <RemoteBrowser
                   // Remount on connect/disconnect so the tree starts fresh from
                   // the remembered directory.
-                  key={selectedConfig.name}
+                  key={JSON.stringify([selectedConfig.name, treeKey])}
                   config={selectedConfig}
                   confirmDelete={confirmDeleteFiles}
                   initialPath={fileProject === "" ? getMountCwd(selectedConfig.name) : projectCwd}
@@ -1431,8 +1592,10 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
             </div>
           </section>
         </div>
-        {fileProject === "" ? null : <UploadStatusPanel projectId={fileProject} />}
         </div>
+        {fileProject !== "" && <div className={cn("shrink-0", workspaceView !== "files" && workspaceView !== "git" && "hidden")}>
+          <UploadStatusPanel projectId={fileProject} />
+        </div>}
       </main>
 
       <FolderMappingDialog
@@ -1446,13 +1609,23 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
       />
       <FileComparisonDialog target={comparisonTarget} onClose={() => setComparisonTarget(null)} onFilesChanged={() => {
         setFilesRefresh((value) => value + 1);
-        if (comparisonTarget?.server !== undefined) checkPath("remote", comparisonTarget.server.path);
+        if (comparisonTarget?.server !== undefined && comparisonTarget.repositoryKey === repositoryKey) checkPath("remote", comparisonTarget.server.path);
       }} />
+      <ConfirmDialog open={confirmGitUpload !== undefined}
+        title={replacedPaths.length === 1 ? "Replace server file?" : "Replace server files?"}
+        description={<span className="block max-h-48 overflow-auto break-all">
+          {replacedPaths.map((path) => <span key={path} className="block">{confirmGitUpload?.mount}:/{path}</span>)}
+        </span>}
+        confirmLabel={replacedPaths.length === 1 ? "Replace file" : "Replace files"}
+        onClose={() => setConfirmGitUpload(undefined)}
+        onConfirm={() => {
+          if (confirmGitUpload !== undefined) queueLocalUploads(confirmGitUpload.mount, confirmGitUpload.uploads);
+        }} />
       <Dialog open={projectTool !== null} onOpenChange={(open) => { if (!open) setProjectTool(null); }}>
-        <DialogContent className="flex h-[85vh] w-[95vw] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-[90rem]">
+        <DialogContent className="flex h-[85dvh] w-full max-w-none flex-col gap-0 overflow-hidden p-0 md:w-[95vw] md:max-w-[90rem]">
           <DialogHeader className="border-b border-border p-4 pr-10">
-            <DialogTitle>{projectTool?.name}</DialogTitle>
-            <DialogDescription>{projectTool?.mount}:/{projectTool?.path}</DialogDescription>
+            <DialogTitle className="break-all">{projectTool?.name}</DialogTitle>
+            <DialogDescription className="break-all">{projectTool?.mount}:/{projectTool?.path}</DialogDescription>
           </DialogHeader>
           <div className="min-h-0 flex-1">
             {projectTool?.kind === "editor" ? <RemoteFileEditor subPath="" params={projectTool} /> :
@@ -1566,8 +1739,8 @@ function UploadStatusPanel({ projectId }: { projectId?: string }) {
       <div className="mt-2 space-y-2">
         {uploads.length === 0 ? (
           <p className="leading-relaxed">
-            No uploads yet. Right-click a folder in the browser and choose
-            <span className="font-medium text-foreground/80"> Upload file</span>.
+            No uploads yet.{projectId === undefined && <> Open a folder’s menu in the server file browser and choose
+              <span className="font-medium text-foreground/80"> Upload file</span>.</>}
           </p>
         ) : (
           <>

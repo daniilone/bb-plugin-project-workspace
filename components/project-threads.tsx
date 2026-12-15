@@ -225,6 +225,7 @@ export function ProjectThreads({ projectId, initialThread }: { projectId: string
   const navigate = useBbNavigate();
   const requests = useThreadRequests();
   const [selected, setSelected] = useState(() => initialThread ?? readWorkspaceThread(projectId));
+  const [showThreadPane, setShowThreadPane] = useState(initialThread !== undefined);
   const [composing, setComposing] = useState(false);
   const [composeSection, setComposeSection] = useState<string | null>(null);
   const [archived, setArchived] = useState(false);
@@ -263,6 +264,11 @@ export function ProjectThreads({ projectId, initialThread }: { projectId: string
   const invalidSelection = selected !== undefined && (selectedThread.status === "notFound" ||
     (selectedThread.status === "ready" && selectedThread.thread.projectId !== projectId));
   const showComposer = composing || selected === undefined || invalidSelection;
+  const startComposer = (section: string | null) => {
+    setComposeSection(section);
+    setComposing(true);
+    setShowThreadPane(true);
+  };
   const archivePage = archived ? sidebar.experimental_archived : null;
   const status = archivePage?.status ?? sidebar.status;
 
@@ -403,11 +409,11 @@ export function ProjectThreads({ projectId, initialThread }: { projectId: string
 
   let remaining = limit;
   return (
-    <section aria-label="Project threads" className="flex min-h-0 flex-1 flex-col @lg:flex-row">
-      <div className="flex min-h-0 shrink-0 flex-col border-b border-border @lg:w-[27.3rem] @lg:max-w-[50%] @lg:border-b-0 @lg:border-r">
-        <div className="space-y-2 border-b border-border p-2">
+    <section aria-label="Project threads" className="flex min-h-0 min-w-0 flex-1 flex-col @3xl:flex-row">
+      <div className={cn("min-h-0 min-w-0 flex-1 flex-col @3xl:w-[27.3rem] @3xl:max-w-[50%] @3xl:flex-none @3xl:border-r @3xl:border-border", showThreadPane ? "hidden @3xl:flex" : "flex")}>
+        <div className="shrink-0 space-y-2 border-b border-border p-2">
           <div className="flex flex-wrap items-center gap-1">
-            <Button size="sm" onClick={() => { setComposeSection(null); setComposing(true); }}>New thread</Button>
+            <Button size="sm" onClick={() => startComposer(null)}>New thread</Button>
             <Button size="sm" variant="ghost" aria-pressed={archived} onClick={() => {
               setArchived(!archived);
               setLimit(pageSize);
@@ -443,7 +449,7 @@ export function ProjectThreads({ projectId, initialThread }: { projectId: string
             </div>
           ) : null}
         </div>
-        <div className="max-h-48 overflow-auto p-2 @lg:max-h-none" aria-label={archived ? "Archived threads" : "Active threads"}>
+        <div className="min-h-0 flex-1 overflow-y-auto p-2" aria-label={archived ? "Archived threads" : "Active threads"}>
           {status === "loading" && matchingThreads.length === 0 ? <p className="p-2 text-xs text-muted-foreground">Loading threads…</p> : null}
           {status === "error" ? <p className="p-2 text-xs text-destructive" role="alert">Could not load threads.</p> : null}
           {status === "ready" && matchingThreads.length === 0 ? (
@@ -472,7 +478,7 @@ export function ProjectThreads({ projectId, initialThread }: { projectId: string
                     <button type="button" className="flex min-w-0 flex-1 items-center gap-1 px-2 py-1 text-left text-xs font-medium text-muted-foreground" aria-expanded={!collapsed.has(group.id)} onClick={() => setCollapsed((previous) => { const next = new Set(previous); if (next.has(group.id)) next.delete(group.id); else next.add(group.id); return next; })}>
                       <Icon name="ChevronRight" className={cn("size-3", !collapsed.has(group.id) && "rotate-90")} /><h2 className="truncate">{group.name}</h2>
                     </button>
-                    <Button size="icon" variant="ghost" className="size-7" aria-label={"New thread in " + group.name} onClick={() => { setComposeSection(isSection ? group.id : null); setComposing(true); }}><Icon name="MessageSquarePlus" aria-hidden="true" /></Button>
+                    <Button size="icon" variant="ghost" className="size-7 max-md:size-9" aria-label={"New thread in " + group.name} onClick={() => startComposer(isSection ? group.id : null)}><Icon name="MessageSquarePlus" aria-hidden="true" /></Button>
                     <DropdownMenu.Root>
                       <DropdownMenu.Trigger asChild><Button size="icon" variant="ghost" className="size-7" aria-label={"Section actions for " + group.name}><Icon name="MoreHorizontal" aria-hidden="true" /></Button></DropdownMenu.Trigger>
                       <DropdownMenu.Portal><DropdownMenu.Content {...portalScope} align="end" sideOffset={4} className="z-50 min-w-40 rounded-md border border-border bg-card p-1 text-foreground shadow-md">
@@ -501,7 +507,7 @@ export function ProjectThreads({ projectId, initialThread }: { projectId: string
                     current={!showComposer && selected === row.thread.id}
                     selecting={selecting}
                     bulkThreads={bulkThreads}
-                    onSelect={() => { setSelected(row.thread.id); setComposing(false); }}
+                    onSelect={() => { setSelected(row.thread.id); setComposing(false); setShowThreadPane(true); }}
                     onToggle={() => setChecked((previous) => {
                       const next = new Set(previous);
                       if (next.has(row.thread.id)) next.delete(row.thread.id);
@@ -527,9 +533,14 @@ export function ProjectThreads({ projectId, initialThread }: { projectId: string
           ) : null}
         </div>
       </div>
-      <div className="min-h-0 min-w-0 flex-1">
+      <div className={cn("min-h-0 min-w-0 flex-1 flex-col", showThreadPane ? "flex" : "hidden @3xl:flex")}>
+        <div className="shrink-0 border-b border-border px-2 @3xl:hidden">
+          <Button type="button" size="sm" variant="ghost" onClick={() => setShowThreadPane(false)}>
+            <Icon name="ChevronLeft" aria-hidden="true" /> Back to threads
+          </Button>
+        </div>
         {showComposer ? (
-          <div className="mx-auto flex h-full min-h-0 w-full max-w-[760px] flex-col overflow-y-auto px-4 pb-4 pt-2">
+          <div className="mx-auto flex min-h-0 w-full max-w-[760px] flex-1 flex-col overflow-y-auto px-4 pb-4 pt-2">
             {selected === undefined || invalidSelection ? null : (
               <div className="flex shrink-0 justify-end">
                 <Button size="sm" variant="ghost" onClick={() => setComposing(false)}>Cancel</Button>

@@ -246,12 +246,28 @@ shows BB's related threads, changed files, and environment details for the
 selected conversation. **Open in BB** opens the conversation as a standard BB
 thread page.
 
-Open **Git**, next to **Files**, to select a project checkout, a BB worktree,
-or a repository discovered inside a BB environment. Use **Changes** to inspect
-diffs, stage files or individual hunks, resolve conflicts, and commit. **History**
+Choose a checkout or repository next to the project name or inside **Git**.
+Both controls share the same selection, and **Files** opens the selected root,
+including BB worktrees and repositories discovered inside an environment.
+The project remembers the selection on this client. If a checkout disappears
+from a complete list, the project uses its default checkout. If a nested
+repository disappears, the project opens the main repository of that checkout.
+
+Use **Changes** to inspect diffs, stage files or individual hunks, resolve
+conflicts, and commit. **History**
 shows commits and their patches. **Review** compares against a branch and shares
 Viewed marks with BB. **Git actions** includes sync, rebase, stash, tag, reset,
 and other repository operations.
+
+In **Changes**, right-click a file and choose **Open working file** to open it
+in the same viewer used by **Files**. For mapped files, **Differences** and **Server**
+use the project's SSH connection. Choose **Upload to server** from the same
+menu to upload a single file. To upload a group, check the files and
+right-click any checked row. Uploads use the selected checkout's working copy,
+including for staged entries. Unmapped files keep their relative paths under
+the server folder currently open in **Files**. Replacing an existing
+server file requires confirmation. Follow progress and errors in **Upload
+Status**. Deleted entries can be inspected in the Git diff.
 
 **Git terminal** opens a BB shell in the selected checkout. It supports the
 Git commands, interactive editors, and credential prompts available on that
@@ -262,17 +278,24 @@ mapped server folder.
    connection. Use the separate **SSH connections** page to manage shared
    connection settings.
 2. Click **Add mapping** and fill in **Local folder** and **Server folder**.
-   The local path is relative to the project’s source folder. For example, pair
-   `src/assets` with `public/images`. Use `.` for the source folder
-   itself. The server path can be relative to the connection root or a
-   full path within that root. A project can have several mappings with
-   the same source folder and SSH connection.
+   The local path is relative to the selected checkout root. For example, pair
+   `src/assets` with `public/images`. Use `.` for the checkout root itself.
+   The server path can be relative to the connection root or a full path
+   within that root. The project's mappings and SSH connection are shared
+   across its checkouts.
+
+When you select a repository inside a checkout, matching still includes its
+path from the checkout root. With `.` mapped to `deploy`, a file named
+`src/app.ts` in the selected `packages/plugin` repository maps to
+`deploy/packages/plugin/src/app.ts`. Server paths outside the selected local
+tree can still be browsed on the server. The open server folder is shared
+across the project's repositories.
 
 BB stores connection assignments and mapping paths on its server. For older
 mappings that were created by choosing a folder in the browser, set the path
 relative to the project’s source folder in **Edit mapping**.
 
-Browse the project’s source folder and the SSH root independently. Use the
+Browse the selected repository and the SSH root independently. Use the
 chevrons to expand folders in either tree. The server lists folders before
 files in every sort order. Rows outside the mappings have a faint orange
 tint. The dot beside

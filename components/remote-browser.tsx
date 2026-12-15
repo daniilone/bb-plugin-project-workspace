@@ -19,7 +19,6 @@ import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
-  ContextMenuPortal,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -250,10 +249,12 @@ export function RemoteBrowser({
     name: string;
   } | null>(null);
 
-  /** The entry that was right-clicked (with its root-relative path). Null
-   * means right-click hit empty space — create uses `cwd`, rename/delete
-   * are disabled. */
-  const [contextEntry, setContextEntry] = useState<{ entry: FsEntry; path: string } | null>(null);
+  const [contextEntry, setContextEntry] = useState<RemoteSelection | null>(null);
+  const [actionsOpen, setActionsOpen] = useState(false);
+  const showActions = (target: RemoteSelection | null) => {
+    setContextEntry(target);
+    setActionsOpen(true);
+  };
   const [pathDraft, setPathDraft] = useState(initialPath ?? "");
   const [pathEditing, setPathEditing] = useState(false);
   const [pathError, setPathError] = useState<string | null>(null);
@@ -675,6 +676,25 @@ export function RemoteBrowser({
   // the current directory when the click hit empty space.
   const createParent = contextEntry !== null ? (contextEntry.entry.kind === "dir" ? contextEntry.path : parentRel(contextEntry.path)) : cwd;
   const createParentLabel = createParent === "" ? "/" : createParent;
+  const actions = [
+    { label: "New file", run: () => setDialog({ kind: "file" }) },
+    { label: "New folder", run: () => setDialog({ kind: "folder" }) },
+    { label: "Upload file", run: chooseUpload },
+    { label: downloadLabel(contextEntry), run: () => setConfirmDownload(contextEntry ?? { entry: null, path: cwd }) },
+    { label: "Open terminal", run: () => openTerminal(createParent, createParentLabel) },
+  ];
+  if (contextEntry !== null) {
+    const target = contextEntry;
+    if (onCompare !== undefined && target.entry.kind !== "dir") {
+      actions.push({ label: "Edit server file", run: () => openFile(target.path, target.entry.name) });
+    }
+    actions.push(
+      { label: "Rename", run: () => setDialog({ kind: "rename", ...target }) },
+      { label: "Delete", run: () => requestDelete(target) },
+      { label: "Copy Relative Path", run: () => copyPathToClipboard(target.path, "Relative path copied") },
+      { label: "Copy Path", run: () => copyPathToClipboard(absoluteRemotePath(config.root ?? "/", target.path), "Path copied") },
+    );
+  }
 
   // Recursive row builder: expanded dirs render their children inline under
   // the row (indented); hover rename/delete buttons are on top-level rows
@@ -740,7 +760,11 @@ export function RemoteBrowser({
             projectId !== undefined && !mapped && "bg-orange-500/5 hover:bg-orange-500/10",
             status === "excluded" && "bg-violet-500/10 hover:bg-violet-500/15",
           )}
-          style={{ paddingLeft: 8 + depth * 14 }}
+          style={{ paddingInlineStart: `min(${8 + depth * 14}px, 24%)` }}
+          onContextMenu={() => setContextEntry({ entry, path })}
+          onPointerDown={(event) => {
+            if (event.pointerType !== "mouse") setContextEntry({ entry, path });
+          }}
         >
           {canCopyToLocal ? (
             entry.kind !== "other" ? (
@@ -781,10 +805,6 @@ export function RemoteBrowser({
               if (isDir) navigate(path);
               else if (!onCompare?.(path, entry)) openFile(path, entry.name);
             }}
-            onContextMenu={() => {
-              // Right-click on a folder → create inside it; on a file → parent dir.
-              setContextEntry({ entry, path });
-            }}
             title={isDir ? `Open ${entry.name}` : onCompare && mapped ? `Compare ${entry.name}` : `Edit ${entry.name}`}
           >
             {entry.kind === "file" && entry.size > 0 && entry.size <= PHP_ICON_READ_BYTES && isPhpFile(entry.name)
@@ -800,7 +820,10 @@ export function RemoteBrowser({
           <span className="hidden w-24 shrink-0 text-right text-[11px] tabular-nums text-muted-foreground @lg:block">
             {formatMtime(entry.mtimeMs)}
           </span>
-          <div className="flex w-14 shrink-0 items-center justify-end gap-0.5">
+          <Button type="button" variant="ghost" size="icon" className="size-9 shrink-0 @lg:pointer-fine:hidden" aria-label={`Actions for ${entry.name}`} aria-haspopup="dialog" onClick={() => showActions({ entry, path })}>
+            <Icon name="MoreHorizontal" aria-hidden="true" />
+          </Button>
+          <div className="hidden w-14 shrink-0 items-center justify-end gap-0.5 @lg:pointer-fine:flex">
             {depth === 0 ? (
               <>
                 <Button
@@ -885,7 +908,6 @@ export function RemoteBrowser({
                   setPathDraft(event.target.value);
                   setPathError(null);
                 }}
-                onBlur={cancelEditingPath}
                 onKeyDown={(event) => {
                   if (event.key === "Escape") {
                     event.preventDefault();
@@ -896,70 +918,88 @@ export function RemoteBrowser({
                 aria-label="Go to path"
                 aria-invalid={pathError !== null}
                 spellCheck={false}
-                className="h-7 text-xs"
+                className="h-9 min-w-0 text-base @lg:h-7 @lg:text-xs"
               />
               <Button
                 type="submit"
                 variant="outline"
                 size="sm"
-                className="h-7 shrink-0 px-2 text-xs"
-                onPointerDown={(event) => event.preventDefault()}
+                className="h-9 shrink-0 px-2 text-xs @lg:h-7"
               >
                 Go
               </Button>
+              <Button type="button" variant="ghost" size="icon" className="size-9 shrink-0 @lg:size-7" aria-label="Cancel path editing" onClick={cancelEditingPath}>
+                <Icon name="X" aria-hidden="true" />
+              </Button>
             </>
           ) : (
-            <div
-              className="flex h-7 min-w-0 flex-1 cursor-text items-center overflow-hidden rounded-md border border-input/80 bg-background/60 px-1 transition-colors hover:border-input hover:bg-background"
-              onClick={startEditingPath}
-              title="Click to type a path"
-            >
-              <Button
-                variant="ghost"
-                size="sm"
-                type="button"
-                className={cn("h-6 shrink-0 px-1.5 text-xs", cwd === "" && "text-foreground")}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  navigate("");
-                }}
-                aria-label="Mount root"
+            <>
+              <div
+                className="flex h-9 min-w-0 flex-1 cursor-text items-center gap-1 overflow-hidden rounded-md border border-input/80 bg-background/60 px-1 @lg:h-7"
+                onClick={startEditingPath}
+                title="Click to type a path"
               >
-                <Icon name="Terminal" className="mr-1 size-3.5" />
-                <span className="max-w-24 truncate">{mount}</span>
-              </Button>
-              {crumbs.map((segment, index) => {
-                const path = crumbs.slice(0, index + 1).join("/");
-                const last = index === crumbs.length - 1;
-                return (
-                  <span key={path} className="flex min-w-0 items-center">
-                    <Icon name="ChevronRight" className="size-3 shrink-0 text-muted-foreground" />
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      type="button"
-                      className={cn("h-6 min-w-0 px-1.5 text-xs", last && "text-foreground")}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        navigate(path);
-                      }}
-                    >
-                      <span className="max-w-32 truncate">{segment}</span>
-                    </Button>
-                  </span>
-                );
-              })}
-              <button
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  type="button"
+                  className={cn("h-8 shrink-0 px-1.5 text-xs @lg:h-6", cwd === "" && "text-foreground")}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    navigate("");
+                  }}
+                  aria-label="Mount root"
+                >
+                  <Icon name="Terminal" className="mr-1 size-3.5" />
+                  <span className={cn("truncate @lg:max-w-24", cwd === "" ? "max-w-32" : "hidden @lg:block")}>{mount}</span>
+                </Button>
+                {crumbs.length > 1 ? (
+                  <Button type="button" variant="ghost" size="icon" className="size-8 shrink-0 @lg:hidden" aria-label="Go to parent folder" title={parentRel(cwd)} onClick={(event) => {
+                    event.stopPropagation();
+                    navigate(parentRel(cwd));
+                  }}>
+                    <Icon name="ArrowUp" aria-hidden="true" />
+                  </Button>
+                ) : null}
+                {crumbs.map((segment, index) => {
+                  const path = crumbs.slice(0, index + 1).join("/");
+                  const last = index === crumbs.length - 1;
+                  return (
+                    <span key={path} className={cn("min-w-0 items-center", last ? "flex" : "hidden @lg:flex")}>
+                      <Icon name="ChevronRight" className="hidden size-3 shrink-0 text-muted-foreground @lg:block" />
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        type="button"
+                        className={cn("h-8 min-w-0 px-1.5 text-xs @lg:h-6", last && "text-foreground")}
+                        aria-current={last ? "location" : undefined}
+                        title={segment}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          navigate(path);
+                        }}
+                      >
+                        <span className="max-w-32 truncate">{segment}</span>
+                      </Button>
+                    </span>
+                  );
+                })}
+              </div>
+              <Button
                 type="button"
-                className="h-full min-w-4 flex-1 cursor-text rounded-sm"
+                variant="ghost"
+                size="icon"
+                className="size-9 shrink-0 @lg:size-7"
                 aria-label="Edit path"
                 title="Type a path"
                 onClick={(event) => {
-                  event.stopPropagation();
+                  event.preventDefault();
                   startEditingPath();
                 }}
-              />
-            </div>
+              >
+                <Icon name="EditFile" aria-hidden="true" />
+              </Button>
+            </>
           )}
         </form>
         {pathError === null ? null : (
@@ -972,7 +1012,7 @@ export function RemoteBrowser({
               onChange={(event) => setFilter(event.target.value)}
               placeholder="Filter this folder"
               aria-label="Filter by name"
-              className="h-7 pr-7 text-xs"
+              className="h-9 pr-7 text-base @lg:h-7 @lg:text-xs"
             />
             {filter === "" ? null : (
               <button
@@ -1004,6 +1044,9 @@ export function RemoteBrowser({
           >
             <Icon name="RotateCcw" className="size-3.5" />
           </Button>
+          <Button type="button" variant="ghost" size="icon" className="size-9 shrink-0 @lg:pointer-fine:hidden" aria-label="Folder actions" aria-haspopup="dialog" onClick={() => showActions(null)}>
+            <Icon name="MoreHorizontal" aria-hidden="true" />
+          </Button>
         </div>
       </div>
 
@@ -1015,6 +1058,9 @@ export function RemoteBrowser({
           <div
             className="min-h-0 flex-1 overflow-y-auto p-2"
             onContextMenuCapture={() => setContextEntry(null)}
+            onPointerDownCapture={(event) => {
+              if (event.pointerType !== "mouse") setContextEntry(null);
+            }}
           >
             {loading && currentEntries === null ? (
               <LoadingState label={`Loading ${cwd === "" ? "/" : cwd}…`} />
@@ -1070,7 +1116,7 @@ export function RemoteBrowser({
                         {sortKey === key ? (sortDir === "asc" ? " ↑" : " ↓") : null}
                       </button>
                     ))}
-                    <span className="w-14 shrink-0" aria-hidden />
+                    <span className="w-9 shrink-0 @lg:pointer-fine:w-14" aria-hidden />
                   </li>
                   {listingRows}
                 </ul>
@@ -1084,60 +1130,7 @@ export function RemoteBrowser({
           </div>
         </ContextMenuTrigger>
         <ContextMenuContent>
-          {/* Ordered by priority: create → transfer → terminal → modify →
-              destructive → copy. No separator lines; the list reads as one
-              uninterrupted stack (see the plugin's context-menu styling). */}
-          <ContextMenuItem onSelect={() => setDialog({ kind: "file" })}>
-            New file
-          </ContextMenuItem>
-          <ContextMenuItem onSelect={() => setDialog({ kind: "folder" })}>
-            New folder
-          </ContextMenuItem>
-          <ContextMenuItem onSelect={() => chooseUpload()}>
-            Upload file
-          </ContextMenuItem>
-          <ContextMenuItem
-            onSelect={() =>
-              setConfirmDownload(contextEntry ?? { entry: null, path: cwd })
-            }
-          >
-            {downloadLabel(contextEntry)}
-          </ContextMenuItem>
-          <ContextMenuItem onSelect={() => openTerminal(createParent, createParentLabel)}>
-            Open terminal
-          </ContextMenuItem>
-          {contextEntry !== null ? (
-            <>
-              {onCompare !== undefined && contextEntry.entry.kind !== "dir" ? (
-                <ContextMenuItem onSelect={() => openFile(contextEntry.path, contextEntry.entry.name)}>Edit server file</ContextMenuItem>
-              ) : null}
-              <ContextMenuItem
-                onSelect={() => setDialog({ kind: "rename", entry: contextEntry.entry, path: contextEntry.path })}
-              >
-                Rename
-              </ContextMenuItem>
-              <ContextMenuItem
-                onSelect={() => requestDelete(contextEntry)}
-              >
-                Delete
-              </ContextMenuItem>
-              <ContextMenuItem
-                onSelect={() => copyPathToClipboard(contextEntry.path, "Relative path copied")}
-              >
-                Copy Relative Path
-              </ContextMenuItem>
-              <ContextMenuItem
-                onSelect={() =>
-                  copyPathToClipboard(
-                    absoluteRemotePath(config.root ?? "/", contextEntry.path),
-                    "Path copied",
-                  )
-                }
-              >
-                Copy Path
-              </ContextMenuItem>
-            </>
-          ) : null}
+          {actions.map(({ label, run }) => <ContextMenuItem key={label} onSelect={run}>{label}</ContextMenuItem>)}
         </ContextMenuContent>
       </ContextMenu>
 
@@ -1150,6 +1143,21 @@ export function RemoteBrowser({
         </div>
       ) : null}
 
+      <Dialog open={actionsOpen} onOpenChange={setActionsOpen}>
+        <DialogContent className="max-h-[85dvh] max-w-sm overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle className="break-all pr-8">{contextEntry?.entry.name ?? "Folder actions"}</DialogTitle>
+          </DialogHeader>
+          <div className="grid gap-1">
+            {actions.map(({ label, run }) => (
+              <Button key={label} type="button" variant="ghost" className="h-10 justify-start px-2" onClick={() => {
+                setActionsOpen(false);
+                run();
+              }}>{label}</Button>
+            ))}
+          </div>
+        </DialogContent>
+      </Dialog>
       {/* Dialogs */}
       <input
         ref={uploadFileInput}

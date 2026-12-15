@@ -26,20 +26,55 @@ export const comparisonColors: Record<Exclude<ComparisonStatus, "excluded">, str
 export type RemoteListing = { entries: FsEntry[]; truncated: boolean };
 export type ReadRemoteFolder = (path: string) => Promise<RemoteListing>;
 export type MappingMatch = { mapping: FolderMapping; relative: string };
+const noResults: ReadonlyMap<string, ComparisonStatus> = new Map();
 
-export function matchMapping(mappings: readonly FolderMapping[], side: "local" | "remote", path: string): MappingMatch | undefined {
+type RepositoryMapping = FolderMapping & { checkoutLocalRoot?: string; checkoutRemoteRoot?: string };
+
+export function matchMapping(mappings: readonly RepositoryMapping[], side: "local" | "remote", path: string): MappingMatch | undefined {
   let best: MappingMatch | undefined;
   let longest = -1;
   for (const mapping of mappings) {
     const root = side === "local" ? mapping.localRoot : mapping.remoteRoot;
-    if (root === undefined || root.length <= longest) continue;
+    const checkoutRoot = side === "local" ? mapping.checkoutLocalRoot : mapping.checkoutRemoteRoot;
+    if (root === undefined) continue;
+    const specificity = (checkoutRoot ?? root).length;
+    if (specificity <= longest) continue;
     const relative = mappingRelative(root, path);
     if (relative !== null) {
       best = { mapping, relative };
-      longest = root.length;
+      longest = specificity;
     }
   }
   return best;
+}
+
+export function mappingsInRepository(mappings: readonly FolderMapping[], prefix: string): readonly RepositoryMapping[] {
+  if (prefix === "") return mappings;
+  return mappings.flatMap((mapping): RepositoryMapping[] => {
+    if (mapping.localRoot === undefined) return [mapping];
+    const localRoot = mappingRelative(prefix, mapping.localRoot);
+    if (localRoot !== null) return [{ ...mapping, localRoot, checkoutLocalRoot: mapping.localRoot }];
+
+    const serverOnly = { ...mapping, localRoot: undefined };
+    const remotePrefix = mappingRelative(mapping.localRoot, prefix);
+    if (remotePrefix === null) return [serverOnly];
+    const scopedRules = (paths: readonly string[] = []) => paths.flatMap((path) => {
+      const relative = mappingRelative(remotePrefix, path);
+      return relative === null ? [] : [relative];
+    });
+    const comparisonExcludes = new Set(scopedRules(mapping.comparisonExcludes));
+    if (isExcluded({ mapping, relative: remotePrefix })) comparisonExcludes.add("");
+    // Keep the rest of this server folder mapped for remote-only operations.
+    return [{
+      ...mapping,
+      localRoot: "",
+      remoteRoot: mappingPath(mapping.remoteRoot, remotePrefix),
+      checkoutLocalRoot: mapping.localRoot,
+      checkoutRemoteRoot: mapping.remoteRoot,
+      comparisonExcludes: [...comparisonExcludes],
+      comparisonIncludes: scopedRules(mapping.comparisonIncludes),
+    }, serverOnly];
+  });
 }
 
 export function isExcluded({ mapping, relative }: MappingMatch): boolean {
@@ -233,9 +268,12 @@ export function useMappedComparison({
   mappings: readonly FolderMapping[];
   remoteRead: ReadRemoteFolder;
 }) {
-  const [results, setResults] = useState<ReadonlyMap<string, ComparisonStatus>>(new Map());
+  const scope = useMemo(() => ({ pluginId, mount, localRoot, mappings, remoteRead }), [pluginId, mount, localRoot, mappings, remoteRead]);
+  const [comparison, setComparison] = useState<{ scope: typeof scope; results: ReadonlyMap<string, ComparisonStatus> }>();
+  const results = comparison?.scope === scope ? comparison.results : noResults;
   const [checkingAll, setCheckingAll] = useState(false);
   const session = useRef<{
+    scope: typeof scope;
     controller: AbortController;
     run: ReturnType<typeof limitReads>;
     latest: Map<string, number>;
@@ -245,21 +283,21 @@ export function useMappedComparison({
 
   useEffect(() => {
     const controller = new AbortController();
-    session.current = { controller, run: limitReads(4), latest: new Map(), sequence: 0, checkingAll: false };
-    setResults(new Map());
+    session.current = { scope, controller, run: limitReads(4), latest: new Map(), sequence: 0, checkingAll: false };
+    setComparison(undefined);
     setCheckingAll(false);
     return () => {
       controller.abort();
       session.current = null;
     };
-  }, [pluginId, mount, localRoot, mappings, remoteRead]);
+  }, [scope]);
 
   const statuses = useMemo(() => {
     const visible = { local: new Map<string, ComparisonStatus>(), remote: new Map<string, ComparisonStatus>() };
     for (const side of ["local", "remote"] as const) {
       for (const path of side === "local" ? localPaths : remotePaths) {
         const match = matchMapping(mappings, side, path);
-        if (match === undefined) continue;
+        if (match?.mapping.localRoot === undefined) continue;
         const status = isExcluded(match) ? "excluded" : results.get(comparisonKey(match)) ?? "unknown";
         visible[side].set(path, status);
       }
@@ -269,15 +307,15 @@ export function useMappedComparison({
 
   async function check(matches: readonly MappingMatch[], all: boolean, visible: readonly MappingMatch[] = []) {
     const current = session.current;
-    if (current === null || localRoot === null || mount === undefined || (all && current.checkingAll)) return;
+    if (current?.scope !== scope || localRoot === null || mount === undefined || (all && current.checkingAll)) return;
     const { controller, run, latest } = current;
     const version = ++current.sequence;
     const pending = [...matches, ...visible].map(comparisonKey);
     for (const key of pending) latest.set(key, version);
-    setResults((previous) => {
-      const next = new Map(previous);
+    setComparison((previous) => {
+      const next = new Map(previous?.scope === scope ? previous.results : noResults);
       for (const key of pending) next.set(key, "pending");
-      return next;
+      return { scope, results: next };
     });
     if (all) {
       current.checkingAll = true;
@@ -297,7 +335,10 @@ export function useMappedComparison({
       if ((!all && key !== pending[0]) || (latest.get(key) ?? 0) > version) completed.delete(key);
       else latest.set(key, version);
     }
-    setResults((previous) => new Map([...previous, ...completed]));
+    setComparison((previous) => ({
+      scope,
+      results: new Map([...(previous?.scope === scope ? previous.results : noResults), ...completed]),
+    }));
     if (all) {
       current.checkingAll = false;
       setCheckingAll(false);

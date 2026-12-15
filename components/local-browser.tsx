@@ -16,7 +16,8 @@ import {
   type LocalFolderHandle,
   type LocalFileHandle,
 } from "./local-files";
-import { openProjectFolder, projectSourceId } from "./project-files";
+import { openProjectFolder, type ProjectFolderHandle } from "./project-files";
+import type { GitDestination } from "../lib/git-contract";
 import { ComparisonDot } from "./comparison-dot";
 import { FileTypeIcon, LocalFileTypeIcon } from "./file-type-icon";
 import { comparisonLabels, isExcluded, matchMapping, type ComparisonStatus } from "./compare-files";
@@ -35,10 +36,12 @@ export function LocalBrowser({
   onDirectoryChange,
   onUpload,
   projectId,
+  repository,
+  gitDestination,
   relativePath,
   onNavigate,
   onVisiblePaths,
-  onRootChange,
+  onProjectRootChange,
   mappings = [],
   statuses,
   onCheckStatus,
@@ -51,10 +54,12 @@ export function LocalBrowser({
   onDirectoryChange: (directory: LocalFolderHandle | null) => void;
   onUpload: (files: SelectedLocalFile[]) => Promise<void>;
   projectId?: string;
+  repository?: { hostId: string; rootPath: string };
+  gitDestination?: GitDestination;
   relativePath?: string;
   onNavigate?: (path: string) => void;
   onVisiblePaths?: (paths: readonly string[]) => void;
-  onRootChange?: (root: LocalFolderHandle | null) => void;
+  onProjectRootChange?: (root: ProjectFolderHandle | null) => void;
   mappings?: readonly FolderMapping[];
   statuses?: ReadonlyMap<string, ComparisonStatus>;
   onCheckStatus?: (path: string) => void;
@@ -68,7 +73,7 @@ export function LocalBrowser({
   const sdk = useSdk();
   const projectFiles = projectId !== undefined;
   const supported = !projectFiles && canPickLocalDirectory();
-  const [projectRoot, setProjectRoot] = useState<LocalFolderHandle | null>(null);
+  const [projectRoot, setProjectRoot] = useState<ProjectFolderHandle | null>(null);
   const [projectRetry, setProjectRetry] = useState(0);
   const [saved, setSaved] = useState<LocalDirectory | null>(null);
   const [trail, setTrail] = useState<LocalFolderHandle[]>([]);
@@ -101,14 +106,15 @@ export function LocalBrowser({
     if (entries !== undefined) visit(entries, viewRoot, 0);
     return result;
   }, [entries, viewRoot, expanded, childFolders]);
-  const gitInfo = useProjectGitTree(projectId, projectSourceId(root), manualRefresh + refreshVersion);
+  const gitInfo = useProjectGitTree(root === null ? undefined : gitDestination, manualRefresh + refreshVersion);
 
+  const { hostId, rootPath } = repository ?? {};
   useEffect(() => {
-    if (projectId === undefined) return;
+    if (hostId === undefined || rootPath === undefined) return;
     const controller = new AbortController();
     setOpening(true);
     setError(null);
-    void openProjectFolder(sdk, projectId, controller.signal).then((folder) => {
+    void openProjectFolder(sdk, hostId, rootPath, controller.signal).then((folder) => {
       if (!controller.signal.aborted) setProjectRoot(folder);
     }).catch((cause) => {
       if (!controller.signal.aborted) setError(errorMessage(cause));
@@ -116,7 +122,7 @@ export function LocalBrowser({
       if (!controller.signal.aborted) setOpening(false);
     });
     return () => controller.abort();
-  }, [sdk, projectId, projectRetry]);
+  }, [sdk, hostId, rootPath, projectRetry]);
 
   useEffect(() => {
     if (!supported) return;
@@ -159,9 +165,9 @@ export function LocalBrowser({
   }, [rows, onVisiblePaths]);
 
   useEffect(() => {
-    onRootChange?.(root);
-    return () => onRootChange?.(null);
-  }, [root, onRootChange]);
+    onProjectRootChange?.(projectRoot);
+    return () => onProjectRootChange?.(null);
+  }, [projectRoot, onProjectRootChange]);
 
   useEffect(() => {
     openDirectories.current.clear();
@@ -300,7 +306,9 @@ export function LocalBrowser({
       <div className="min-h-0 flex-1 overflow-auto p-2">
         {error !== null ? <p role="alert" className="p-2 text-xs text-destructive">{error}</p> : null}
         {projectFiles && root === null ? (
-          opening || error === null ? (
+          repository === undefined ? (
+            <p className="p-2 text-xs text-muted-foreground">Choose an available project repository.</p>
+          ) : opening || error === null ? (
             <p className="p-2 text-xs text-muted-foreground">Opening project folder…</p>
           ) : <Button variant="outline" size="sm" onClick={() => setProjectRetry((value) => value + 1)}>Retry</Button>
         ) : !projectFiles && !supported ? (
@@ -342,10 +350,10 @@ export function LocalBrowser({
                   "flex items-center gap-2 py-1.5 pr-2 text-sm hover:bg-accent/40",
                   remoteConnected && relativePath !== undefined && !mapped && "bg-orange-500/5 hover:bg-orange-500/10",
                   remoteConnected && status === "excluded" && "bg-violet-500/10 hover:bg-violet-500/15",
-                )} style={{ paddingLeft: 8 + depth * 15 }}>
+                )} style={{ paddingInlineStart: `min(${8 + depth * 15}px, 24%)` }}>
                   {entry.kind === "directory" ? (
                     <>
-                      <button type="button" aria-label={`${expanded.has(path) ? "Collapse" : "Expand"} ${name}`} aria-expanded={expanded.has(path)} className="rounded p-0.5 hover:bg-accent" onClick={() => void expandDirectory(path, entry.handle)}>
+                      <button type="button" aria-label={`${expanded.has(path) ? "Collapse" : "Expand"} ${name}`} aria-expanded={expanded.has(path)} className="shrink-0 rounded p-0.5 hover:bg-accent max-md:grid max-md:size-8 max-md:place-items-center" onClick={() => void expandDirectory(path, entry.handle)}>
                         <Icon name="ChevronRight" className={cn("size-4", expanded.has(path) && "rotate-90")} />
                       </button>
                       <button type="button" data-git-status={git} title={gitTitle} className="flex min-w-0 items-center gap-2 text-left" onClick={() => {

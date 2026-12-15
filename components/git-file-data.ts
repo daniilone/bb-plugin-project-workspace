@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useRpc } from "@get-bb/plugin-sdk/app";
 import { diffLines } from "diff";
-import { workspaceGitContract, type GitAnnotation, type GitFileRevision, type GitTreeStatus } from "../lib/git-contract";
+import { workspaceGitContract, type GitAnnotation, type GitDestination, type GitFileRevision, type GitTreeStatus } from "../lib/git-contract";
 import { errorMessage, parentRel } from "./utils";
 
 export const gitStatusLabels: Record<GitTreeStatus, string> = {
@@ -43,17 +43,21 @@ export function gitTreeIndex(entries: readonly TreeEntry[]) {
   };
 }
 
-export function useProjectGitTree(projectId: string | undefined, sourceId: string | undefined, refresh: number) {
+export function useProjectGitTree(destination: GitDestination | undefined, refresh: number) {
   const rpc = useRpc<typeof workspaceGitContract>();
-  const [result, setResult] = useState<{ projectId: string; sourceId: string; entries: TreeEntry[] }>();
+  const { projectId, sourceId, environmentId, repository } = destination ?? {};
+  const key = JSON.stringify([projectId, sourceId, environmentId, repository]);
+  const [result, setResult] = useState<{ key: string; entries: TreeEntry[] }>();
   useEffect(() => {
-    if (projectId === undefined || sourceId === undefined) return;
+    if (projectId === undefined) return;
     let active = true;
     let request = 0;
     const load = () => {
       const current = ++request;
-      void rpc.call("git_tree", { projectId, sourceId }).then((entries) => {
-        if (active && current === request) setResult({ projectId, sourceId, entries });
+      const input = sourceId !== undefined ? { projectId, sourceId }
+        : { projectId, environmentId, ...(repository !== undefined ? { repository } : {}) };
+      void rpc.call("git_tree", input).then((entries) => {
+        if (active && current === request) setResult({ key, entries });
       }).catch(() => {
         if (active && current === request) setResult(undefined);
       });
@@ -61,11 +65,11 @@ export function useProjectGitTree(projectId: string | undefined, sourceId: strin
     load();
     window.addEventListener("focus", load);
     return () => { active = false; window.removeEventListener("focus", load); };
-  }, [rpc, projectId, sourceId, refresh]);
-  return useMemo(() => gitTreeIndex(result?.projectId === projectId && result?.sourceId === sourceId ? result?.entries ?? [] : []), [result, projectId, sourceId]);
+  }, [rpc, key, projectId, sourceId, environmentId, repository, refresh]);
+  return useMemo(() => gitTreeIndex(result?.key === key ? result.entries : []), [result, key]);
 }
 
-export type ProjectGitFile = { projectId: string; sourceId: string; path: string };
+export type ProjectGitFile = GitDestination & { path: string };
 export function useProjectGitFile(file: ProjectGitFile | undefined, refresh: number) {
   const rpc = useRpc<typeof workspaceGitContract>();
   const [result, setResult] = useState<{ file: ProjectGitFile; refresh: number; revision?: GitFileRevision; error?: string }>();

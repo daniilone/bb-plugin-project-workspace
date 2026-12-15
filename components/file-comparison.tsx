@@ -6,6 +6,7 @@ import { MAX_FILE_BYTES } from "../contract";
 import type { rpcContract } from "../server";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
 import { errorMessage, parentRel } from "./utils";
 import { copyRemoteToLocal, downloadUrl, lookupLocalDirectory, type LocalFolderHandle, type LocalFileHandle } from "./local-files";
 import { uploadFile } from "./upload";
@@ -79,6 +80,7 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
   const rpc = useRpc<typeof rpcContract>();
   const pluginId = experimental_usePluginId();
   const codeTheme = experimental_useCodeTheme();
+  const compact = useIsCompactViewport();
   const [view, setView] = useState<FileComparisonTarget["initialView"] | "git">(target.initialView);
   const [local, setLocal] = useState<FilePreview>({ kind: "loading" });
   const [remote, setRemote] = useState<FilePreview>({ kind: "loading" });
@@ -211,11 +213,11 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
             <Button size="sm" disabled={!dirty || busy} onClick={() => void saveLocal()}>Save local file</Button>
           )
         ) : null}
-        {target.relative === undefined ? null : (
-          <>
-            <Button variant="outline" size="sm" disabled={!canUpload || dirty || busy} onClick={() => exists(remote) ? setConfirm("upload") : void transfer("upload", false)}>Upload to server</Button>
-            <Button variant="outline" size="sm" disabled={!canDownload || dirty || busy} onClick={() => exists(local) ? setConfirm("download") : void transfer("download", false)}>Download to project</Button>
-          </>
+        {(target.relative !== undefined || target.server !== undefined) && (
+          <Button variant="outline" size="sm" disabled={!canUpload || dirty || busy} onClick={() => exists(remote) ? setConfirm("upload") : void transfer("upload", false)}>Upload to server</Button>
+        )}
+        {target.relative !== undefined && (
+          <Button variant="outline" size="sm" disabled={!canDownload || dirty || busy} onClick={() => exists(local) ? setConfirm("download") : void transfer("download", false)}>Download to project</Button>
         )}
         <Button className="ml-auto" variant="outline" size="sm" disabled={busy} onClick={() => dirty ? setConfirm("reload") : reload()}>Reload file</Button>
       </div>
@@ -238,13 +240,14 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
           </p>
         ) : view === "server" ? <Preview file={remote} path={path} /> : patch?.text ? (
           <>
-            <div className="grid grid-cols-2 border-b border-border bg-muted px-4 py-2 text-xs font-medium">
-              <span>Local</span><span>Server</span>
+            <div className="grid grid-cols-1 gap-1 border-b border-border bg-muted px-4 py-2 text-xs font-medium md:grid-cols-2">
+              <span>{compact ? "− Local" : "Local"}</span><span>{compact ? "+ Server" : "Server"}</span>
             </div>
             <Diff
               path={path}
               patch={patch.text}
-              view="split"
+              view={compact ? "unified" : "split"}
+              overflow={compact ? "wrap" : "scroll"}
               experimental_fullFileContents={{ old: { path, content: patch.localText }, new: { path, content: patch.serverText } }}
             />
           </>
@@ -253,9 +256,9 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
             {patch.identical ? "Both files are identical." : patch.text === null ? "These files differ, but the line comparison timed out." : "The empty file exists on one side only."}
           </p>
         ) : (
-          <div className="grid grid-cols-2 divide-x divide-border">
-            <section aria-label="Local version"><h3 className="px-4 pt-3 text-xs font-medium">Local</h3><Preview file={local} path={path} /></section>
-            <section aria-label="Server version"><h3 className="px-4 pt-3 text-xs font-medium">Server</h3><Preview file={remote} path={path} /></section>
+          <div className="grid grid-cols-1 divide-y divide-border md:grid-cols-2 md:divide-x md:divide-y-0">
+            <section aria-label="Local version" className="min-w-0"><h3 className="px-4 pt-3 text-xs font-medium">Local</h3><Preview file={local} path={path} /></section>
+            <section aria-label="Server version" className="min-w-0"><h3 className="px-4 pt-3 text-xs font-medium">Server</h3><Preview file={remote} path={path} /></section>
           </div>
         )}
       </div>
@@ -284,8 +287,8 @@ export function FileComparisonDialog({ target, onClose, onFilesChanged }: {
   return (
     <>
     <Dialog open={target !== null} onOpenChange={(open) => { if (!open) { if (dirty) setDiscard(true); else onClose(); } }}>
-      <DialogContent className="flex h-[85vh] w-[calc(100%-1.5rem)] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-[min(95vw,90rem)]">
-        <DialogHeader className="border-b border-border p-4 pr-10">
+      <DialogContent className="flex h-[85dvh] w-full max-w-none flex-col gap-0 overflow-hidden p-0 md:w-[95vw] md:max-w-[90rem]">
+        <DialogHeader className="max-h-[20%] shrink-0 overflow-y-auto border-b border-border p-4 pr-10">
           <DialogTitle className="break-all font-mono">{target?.git?.path ?? target?.relative ?? target?.name}</DialogTitle>
           {target?.server ? <DialogDescription className="break-all">{target.server.mount}:/{target.server.path}</DialogDescription> : null}
         </DialogHeader>

@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { experimental_Diff as Diff } from "@get-bb/plugin-sdk/app";
 import { formatPatch, structuredPatch } from "diff";
 import { Button } from "./ui/button";
+import { useIsCompactViewport } from "./ui/hooks/use-compact-viewport";
 import { RemoteCodeEditor, type RemoteCodeEditorProps } from "./code-editor";
 import { gitEditorGutter } from "./git-editor-gutter";
 import { gitChangeLabels, gitLineChanges, type GitLineChange } from "./git-file-data";
@@ -72,6 +73,7 @@ export function GitFileEditor({ revision, ...editor }: RemoteCodeEditorProps & {
 }
 
 export function GitFileDiff({ path, value, revision, dirty }: { path: string; value: string; revision: TextRevision; dirty: boolean }) {
+  const compact = useIsCompactViewport();
   const before = (revision.baseline ?? "").replace(/\r\n/g, "\n");
   const after = value.replace(/\r\n/g, "\n");
   const patch = useMemo(() => {
@@ -84,10 +86,11 @@ export function GitFileDiff({ path, value, revision, dirty }: { path: string; va
 
   return patch ? (
     <>
-      <div className="grid grid-cols-2 border-b border-border bg-muted px-4 py-2 text-xs font-medium">
-        <span>{revision.baseline === null ? "New file" : "HEAD"}</span><span>{dirty ? "Unsaved draft" : "Current file"}</span>
+      <div className="grid grid-cols-1 gap-1 border-b border-border bg-muted px-4 py-2 text-xs font-medium md:grid-cols-2">
+        <span>{compact ? "− " : ""}{revision.baseline === null ? "New file" : "HEAD"}</span>
+        <span>{compact ? "+ " : ""}{dirty ? "Unsaved draft" : "Current file"}</span>
       </div>
-      <Diff path={path} patch={patch} view="split" experimental_fullFileContents={{
+      <Diff path={path} patch={patch} view={compact ? "unified" : "split"} overflow={compact ? "wrap" : "scroll"} experimental_fullFileContents={{
         old: { path: revision.baselinePath, content: before }, new: { path, content: after },
       }} />
     </>

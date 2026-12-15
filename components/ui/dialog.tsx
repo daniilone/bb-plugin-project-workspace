@@ -270,12 +270,21 @@ const DialogContent = React.forwardRef<HTMLDivElement, DialogContentProps>(
           labelledBy={titleId}
           describedBy={descriptionId}
         >
+          {hideCloseButton ? null : (
+            <DialogClose
+              type="button"
+              aria-label="Close"
+              className="absolute right-2 top-0.5 z-10 flex size-10 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-state-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <Icon name="X" className="size-4" aria-hidden="true" />
+            </DialogClose>
+          )}
           <div
             ref={ref}
             className={cn(
-              "grid grid-cols-[minmax(0,1fr)] gap-4 overflow-y-auto px-4 pt-2 pb-4",
+              "grid min-h-0 grid-cols-[minmax(0,1fr)] gap-4 overflow-y-auto overscroll-contain px-4 pt-2 pb-4",
               className,
-              "max-w-none",
+              "w-full max-w-none",
             )}
             {...domProps}
           >

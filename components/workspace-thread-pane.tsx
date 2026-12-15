@@ -69,16 +69,16 @@ export function WorkspaceThreadPane({ projectId, threadId, topic, thread, orches
   }, [showInfo]);
 
   return (
-    <div ref={pane} className="flex h-full min-h-0 flex-col">
+    <div ref={pane} className="flex min-h-0 min-w-0 flex-1 flex-col">
       <header className="flex shrink-0 items-center gap-1 border-b border-border px-3 py-1">
         <h2 className="mr-auto min-w-0 truncate text-sm font-medium">
           {topic ? <ThreadTitleText title={topic} /> : <ThreadTitle threadId={threadId} />}
         </h2>
-        <Button type="button" size="icon" variant="ghost" className="size-8"
+        <Button type="button" size="icon" variant="ghost" className="size-8 shrink-0 max-md:size-10"
           title="Open in BB" aria-label="Open in BB" onClick={() => navigate.toThread(threadId)}>
           <Icon name="ExternalLink" aria-hidden="true" />
         </Button>
-        <Button type="button" size="icon" variant={showInfo ? "secondary" : "ghost"} className="size-8"
+        <Button type="button" size="icon" variant={showInfo ? "secondary" : "ghost"} className="size-8 shrink-0 max-md:size-10"
           title="Thread info" aria-label="Thread info" aria-controls={panelId} aria-expanded={showInfo}
           onClick={() => setInfoPreference(!showInfo)}>
           <Icon name="PanelRight" aria-hidden="true" />

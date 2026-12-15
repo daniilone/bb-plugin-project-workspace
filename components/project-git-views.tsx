@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { experimental_Diff, experimental_FileLink, experimental_useRpcQuery } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { gitCommandArgs, gitCommands } from "@/lib/git-actions";
@@ -10,7 +11,8 @@ import { cn } from "@/lib/utils";
 import { ConfirmDialog } from "./confirm-dialog";
 import { EmptyState, LoadingState } from "./empty-state";
 import { FileTypeIcon } from "./file-type-icon";
-import type { ChooseGitCommand, RunGitAction } from "./project-git";
+import type { ChooseGitCommand, GitFileActions, GitFileLocation, RunGitAction } from "./project-git";
+import { projectFilePath } from "./project-files";
 import { errorMessage } from "./utils";
 
 const textAreaClass = "min-h-20 w-full resize-y rounded-md border border-input bg-background p-2 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
@@ -137,7 +139,12 @@ type FileSide = Extract<GitDiff, { kind: "file" }>["side"];
 type FileSelection = { path: string; side: FileSide };
 type CheckoutLocation = { hostId: string; path: string };
 
-export function GitChanges({ destination, checkout, snapshot, busy, revision, run, choose }: {
+function hasWorkingFile(file: GitFile): boolean {
+  if (file.conflict) return file.working !== "D" || file.index !== "D";
+  return file.working !== "D" && file.index !== "D";
+}
+
+export function GitChanges({ destination, checkout, snapshot, busy, revision, run, choose, onOpenFile, onUpload }: {
   destination: GitDestination;
   checkout: CheckoutLocation;
   snapshot: GitSnapshot;
@@ -145,9 +152,13 @@ export function GitChanges({ destination, checkout, snapshot, busy, revision, ru
   revision: number;
   run: RunGitAction;
   choose: ChooseGitCommand;
-}) {
+} & GitFileActions) {
   const [filter, setFilter] = useState("");
   const [selection, setSelection] = useState<FileSelection>();
+  const [checked, setChecked] = useState<string[]>([]);
+  const [fileError, setFileError] = useState<string>();
+  const [preparingUpload, setPreparingUpload] = useState(false);
+  const uploadLock = useRef(false);
   const [confirm, setConfirm] = useState<{ file: GitFile; kind: "discard" | "ours" | "theirs" }>();
   const [message, setMessage] = useState("");
   const { files, fileCount } = snapshot;
@@ -155,9 +166,34 @@ export function GitChanges({ destination, checkout, snapshot, busy, revision, ru
   const working = files.filter(({ working, untracked, conflict }) => working !== "." && !untracked && !conflict);
   const untracked = files.filter((file) => file.untracked);
   const conflicts = files.filter((file) => file.conflict);
-  const selectedFile = files.find((file) => file.path === selection?.path);
-  const targetRoot = (destination.repository ?? checkout.path).replace(/[/\\]$/, "");
-  const targetSeparator = /^[A-Za-z]:|^\\\\/.test(targetRoot) ? "\\" : "/";
+  const currentFiles = selection?.side === "staged" ? staged : selection?.side === "untracked" ? untracked : [...working, ...conflicts];
+  const selectedFile = currentFiles.find((file) => file.path === selection?.path);
+  const availablePaths = useMemo(() => new Set(files.filter(hasWorkingFile).map(({ path }) => path)), [files]);
+  const selectedPaths = checked.filter((path) => availablePaths.has(path));
+  useEffect(() => {
+    setChecked((previous) => {
+      const next = previous.filter((path) => availablePaths.has(path));
+      return next.length === previous.length ? previous : next;
+    });
+  }, [availablePaths]);
+
+  const location: GitFileLocation = {
+    hostId: checkout.hostId, checkoutPath: checkout.path, rootPath: destination.repository ?? checkout.path,
+  };
+  const upload = async (paths: string[]) => {
+    if (!onUpload || uploadLock.current) return;
+    uploadLock.current = true;
+    setPreparingUpload(true);
+    setFileError(undefined);
+    try {
+      await onUpload(location, paths);
+    } catch (cause) {
+      setFileError(errorMessage(cause));
+    } finally {
+      uploadLock.current = false;
+      setPreparingUpload(false);
+    }
+  };
   const fileActions = (file: GitFile, side: FileSide) => {
     const { path, previousPath, conflict } = file;
     if (conflict) return <>
@@ -177,20 +213,39 @@ export function GitChanges({ destination, checkout, snapshot, busy, revision, ru
     if (matches.length === 0) return null;
     return <section aria-label={title} className="border-t border-border">
       <h3 className="bg-muted/40 px-3 py-1.5 text-xs font-medium">{title} · {matches.length}</h3>
-      <ul>{matches.map((file) => <li key={file.path} className="flex flex-wrap items-center gap-0.5 border-t border-border/50 px-1">
-        <Button variant="ghost" size="sm" className="min-w-0 flex-1 justify-start" title={file.path}
-          aria-pressed={selection?.path === file.path && selection.side === side}
-          onClick={() => setSelection({ path: file.path, side })}>
-          <span className="font-mono text-muted-foreground">{file.conflict ? "!" : side === "staged" ? file.index : file.working}</span>
-          <FileTypeIcon name={file.path} />
-          <span className="truncate">{file.previousPath ? file.previousPath + " → " : ""}{file.path}</span>
-        </Button>
-        {fileActions(file, side)}
-      </li>)}</ul>
+      <ul>{matches.map((file) => {
+        const available = hasWorkingFile(file);
+        const checkedForUpload = available && selectedPaths.includes(file.path);
+        const paths = checkedForUpload ? selectedPaths : [file.path];
+        const uploadLabel = paths.length > 1 ? `Upload ${paths.length} selected files to server` : "Upload to server";
+        return <ContextMenu key={file.path}>
+          <ContextMenuTrigger asChild>
+            <li className="flex flex-wrap items-center gap-0.5 border-t border-border/50 px-1">
+              <input type="checkbox" className="mx-1" aria-label={`Select ${file.path} for upload`} checked={checkedForUpload}
+                disabled={!available || preparingUpload} onChange={(event) => {
+                  const selected = event.target.checked;
+                  setChecked((previous) => selected ? [...previous, file.path] : previous.filter((path) => path !== file.path));
+                }} />
+              <Button variant="ghost" size="sm" className="min-w-0 flex-1 justify-start" title={file.path}
+                aria-pressed={selection?.path === file.path && selection.side === side}
+                onClick={() => setSelection({ path: file.path, side })}>
+                <span className="font-mono text-muted-foreground">{file.conflict ? "!" : side === "staged" ? file.index : file.working}</span>
+                <FileTypeIcon name={file.path} />
+                <span className="truncate">{file.previousPath ? file.previousPath + " → " : ""}{file.path}</span>
+              </Button>
+              {fileActions(file, side)}
+            </li>
+          </ContextMenuTrigger>
+          <ContextMenuContent>
+            <ContextMenuItem disabled={!available || !onOpenFile} onSelect={() => onOpenFile?.(file.path)}>Open working file</ContextMenuItem>
+            <ContextMenuItem disabled={!available || !onUpload || busy || preparingUpload} onSelect={() => void upload(paths)}>
+              {available && !onUpload ? uploadLabel + " (SSH disconnected)" : uploadLabel}
+            </ContextMenuItem>
+          </ContextMenuContent>
+        </ContextMenu>;
+      })}</ul>
     </section>;
   };
-  const selectStillValid = selectedFile && selection && (selection.side === "staged" ? staged.includes(selectedFile)
-    : selection.side === "untracked" ? selectedFile.untracked : working.includes(selectedFile) || selectedFile.conflict);
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (await run({ kind: "command", command: "commit", value: message }, "Commit")) setMessage("");
@@ -215,6 +270,9 @@ export function GitChanges({ destination, checkout, snapshot, busy, revision, ru
           <Button size="sm" variant="outline" disabled={busy || staged.length === 0 || conflicts.length > 0} onClick={() => choose("unstage-all")}>Unstage all</Button>
         </div>
         {fileCount > files.length && <p className="text-xs text-muted-foreground">Showing {files.length} of {fileCount} changed files.</p>}
+        {selectedPaths.length > 0 && <p className="text-xs text-muted-foreground">{selectedPaths.length} selected for upload</p>}
+        {preparingUpload && <p role="status" className="text-xs text-muted-foreground">Reading files for upload…</p>}
+        {fileError && <p role="alert" className="break-words text-sm text-destructive">{fileError}</p>}
         {fileCount === 0 && <p className="text-sm text-muted-foreground">Working tree is clean.</p>}
         {fileCount > 0 && filter && !files.some(({ path, previousPath }) => (path + " " + (previousPath ?? "")).toLowerCase().includes(filter.toLowerCase())) &&
           <p className="text-sm text-muted-foreground">No matching files.</p>}
@@ -225,9 +283,10 @@ export function GitChanges({ destination, checkout, snapshot, busy, revision, ru
       {group("Untracked", "untracked", untracked)}
     </div>
     <div className={gitBody}>
-      {selectStillValid && selection && selectedFile ? <>
-        {(selectedFile.working !== "D" && !(selection.side === "staged" && selectedFile.index === "D")) && <div className="border-b border-border px-3 py-2 text-xs">
-          <GitFileLink target={{ kind: "host", hostId: checkout.hostId, path: targetRoot + targetSeparator + selection.path.replaceAll("/", targetSeparator) }}
+      {selection && selectedFile ? <>
+        {hasWorkingFile(selectedFile) && <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2 text-xs">
+          {onOpenFile && <Button variant="outline" size="sm" onClick={() => onOpenFile(selection.path)}>Open working file</Button>}
+          <GitFileLink target={{ kind: "host", hostId: location.hostId, path: projectFilePath(location.rootPath, selection.path) }}
             className="text-primary underline">Open working file in BB</GitFileLink>
         </div>}
         <GitPatch key={JSON.stringify(selection)} destination={destination} busy={busy} revision={revision} run={!selectedFile.conflict ? run : undefined}
