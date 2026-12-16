@@ -193,19 +193,25 @@ function iconSource(icon: IconId): string {
   return source;
 }
 
-export function FileTypeIcon({ name, phpKind = "script", kind = "file", iconRef }: {
+export function FileTypeIcon({ name, phpKind = "script", kind = "file", iconRef, gitRepository }: {
   name: string;
   phpKind?: PhpKind;
   kind?: "dir" | "file" | "link" | "other";
   iconRef?: Ref<HTMLSpanElement>;
+  gitRepository?: boolean;
 }) {
   const type = kind === "file" ? fileType(name, phpKind) : undefined;
   const icon = kind === "dir" ? "folder" : type?.icon ?? "file";
   const badge = type?.badge;
   return (
-    <span ref={iconRef} aria-hidden="true" title={type?.label} className="relative inline-flex h-5 w-6 shrink-0 items-center justify-center">
+    <span ref={iconRef} aria-hidden="true" title={gitRepository ? "Git repository" : type?.label} className="relative inline-flex h-5 w-6 shrink-0 items-center justify-center">
       {kind === "link" ? (
         <Icon name="Link" className="size-4 text-muted-foreground" />
+      ) : kind === "dir" && gitRepository ? (
+        <span data-file-icon="git-folder" className="relative size-[18px] shrink-0">
+          <img src={iconSource("git")} alt="" draggable={false} width={15} height={15} className="absolute left-0 top-0" />
+          <img src={iconSource("folder")} alt="" draggable={false} width={10} height={10} className="absolute bottom-0 right-0" />
+        </span>
       ) : (
         <img src={iconSource(icon)} alt="" draggable={false} width={18} height={18} data-file-icon={icon} />
       )}

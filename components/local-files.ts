@@ -67,11 +67,13 @@ export function localPermission(directory: LocalDirectory, request = false) {
 export interface LocalFileHandle {
   readonly kind: "file";
   readonly name: string;
+  readonly size?: number;
   getFile(): Promise<File>;
   createWritable(): Promise<WritableStream<Uint8Array<ArrayBuffer>>>;
 }
 
 export interface LocalFolderHandle {
+  readonly gitRepository?: boolean;
   readonly kind: "directory";
   readonly name: string;
   keys(): AsyncIterableIterator<string>;
@@ -95,9 +97,8 @@ export async function listLocalDirectory(directory: LocalFolderHandle): Promise<
   );
 }
 
-export function downloadUrl(pluginId: string, mount: string, path: string, fingerprint = false): string {
+export function downloadUrl(pluginId: string, mount: string, path: string): string {
   const query = new URLSearchParams({ mount, path: path || "." });
-  if (fingerprint) query.set("fingerprint", "true");
   return `/api/v1/plugins/${encodeURIComponent(pluginId)}/http${DOWNLOAD_ROUTE}?${query}`;
 }
 

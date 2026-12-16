@@ -1,9 +1,10 @@
 import type { useSdk } from "@get-bb/plugin-sdk/app";
 import type { LocalFileHandle, LocalFolderHandle } from "./local-files";
-import { baseName, errorMessage } from "./utils";
+import type { ProjectDirectory } from "../lib/git-contract";
+import { baseName, errorMessage, joinRel } from "./utils";
 
 type Sdk = ReturnType<typeof useSdk>;
-type DirectoryListing = Awaited<ReturnType<Sdk["hosts"]["directory"]>>;
+type ReadProjectDirectory = (path: string) => Promise<ProjectDirectory>;
 type FileContent = Awaited<ReturnType<Sdk["files"]["read"]>>;
 
 export interface ProjectFolderHandle extends LocalFolderHandle {
@@ -57,7 +58,10 @@ async function resolveEntry<T>(operation: Promise<T>): Promise<T> {
   }
 }
 
-function fileHandle(sdk: Sdk, hostId: string, rootPath: string, name: string, path: string, firstRead?: FileContent, creating = false): LocalFileHandle {
+function fileHandle(
+  sdk: Sdk, hostId: string, rootPath: string, name: string, path: string,
+  { firstRead, creating = false, size }: { firstRead?: FileContent; creating?: boolean; size?: number } = {},
+): LocalFileHandle {
   let pending = firstRead;
   let sha256 = firstRead?.sha256;
   const read = () => resolveEntry(sdk.files.read({ hostId, rootPath, path }));
@@ -65,6 +69,7 @@ function fileHandle(sdk: Sdk, hostId: string, rootPath: string, name: string, pa
   return {
     kind: "file",
     name,
+    size,
     async getFile() {
       const content = pending ?? await read();
       pending = undefined;
@@ -98,15 +103,11 @@ function fileHandle(sdk: Sdk, hostId: string, rootPath: string, name: string, pa
   };
 }
 
-export async function openProjectFolder(sdk: Sdk, hostId: string, path: string, signal: AbortSignal): Promise<ProjectFolderHandle> {
-  const initial = await sdk.hosts.directory({ hostId, path, signal });
-  return projectFolderHandle(sdk, hostId, initial.directory, initial);
-}
-
-export function projectFolderHandle(sdk: Sdk, hostId: string, rootPath: string, initial?: DirectoryListing): ProjectFolderHandle {
-  const windows = /^[a-z]:[/\\]|^\\\\/i.test(rootPath);
+export function projectFolderHandle(
+  sdk: Sdk, hostId: string, rootPath: string, readDirectory: ReadProjectDirectory, initial?: ProjectDirectory,
+): ProjectFolderHandle {
+  const windows = isWindowsProjectPath(rootPath);
   const separator = windows ? "\\" : "/";
-  const normalize = (path: string) => windows ? path.replaceAll("/", "\\").toLowerCase() : path;
 
   function childPath(parent: string, name: string) {
     if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\0") ||
@@ -116,19 +117,10 @@ export function projectFolderHandle(sdk: Sdk, hostId: string, rootPath: string, 
     return parent.endsWith(separator) ? parent + name : parent + separator + name;
   }
 
-  async function readDirectory(path: string) {
-    const listing = await resolveEntry(sdk.hosts.directory({ hostId, path }));
-    // Directory browsing can follow symlinks. Keep navigation inside the project tree.
-    if (normalize(listing.directory) !== normalize(path)) {
-      throw new DOMException("Linked folders cannot be opened in the project tree.", "TypeMismatchError");
-    }
-    return listing;
-  }
-
-  function folder(name: string, path: string, initialListing?: DirectoryListing): LocalFolderHandle {
-    let pending: DirectoryListing | undefined = initialListing;
+  function folder(name: string, path: string, relativePath: string, initialListing?: ProjectDirectory, gitRepository?: boolean): LocalFolderHandle {
+    let pending = initialListing;
     async function entries() {
-      const listing = pending ?? await readDirectory(path);
+      const listing = pending ?? await resolveEntry(readDirectory(relativePath));
       pending = undefined;
       return listing.entries;
     }
@@ -136,37 +128,39 @@ export function projectFolderHandle(sdk: Sdk, hostId: string, rootPath: string, 
     return {
       kind: "directory",
       name,
+      gitRepository,
       async *keys() {
         for (const entry of await entries()) yield entry.name;
       },
       async *values() {
         for (const entry of await entries()) {
           const child = childPath(path, entry.name);
-          if (entry.kind === "file") yield fileHandle(sdk, hostId, rootPath, entry.name, child);
-          else yield folder(entry.name, child);
+          if (entry.kind === "file") yield fileHandle(sdk, hostId, rootPath, entry.name, child, { size: entry.size });
+          else yield folder(entry.name, child, joinRel(relativePath, entry.name), undefined, entry.gitRepository);
         }
       },
       async getDirectoryHandle(name, { create = false } = {}) {
         const child = childPath(path, name);
+        const childRelative = joinRel(relativePath, name);
         try {
-          return folder(name, child, await readDirectory(child));
+          return folder(name, child, childRelative, await resolveEntry(readDirectory(childRelative)));
         } catch (cause) {
           if (!create || !(cause instanceof DOMException) || cause.name !== "NotFoundError") throw cause;
           await sdk.files.mkdir({ hostId, rootPath, path: child, recursive: true });
-          return folder(name, child, await readDirectory(child));
+          return folder(name, child, childRelative, await resolveEntry(readDirectory(childRelative)));
         }
       },
       async getFileHandle(name, { create = false } = {}) {
         const child = childPath(path, name);
-        if (create) return fileHandle(sdk, hostId, rootPath, name, child, undefined, true);
+        if (create) return fileHandle(sdk, hostId, rootPath, name, child, { creating: true });
         const content = await resolveEntry(sdk.files.read({ hostId, rootPath, path: child }));
-        return fileHandle(sdk, hostId, rootPath, name, child, content);
+        return fileHandle(sdk, hostId, rootPath, name, child, { firstRead: content });
       },
     };
   }
 
   return {
-    ...folder(rootPath.split(windows ? /[/\\]/ : "/").filter(Boolean).at(-1) ?? rootPath, rootPath, initial),
+    ...folder(rootPath.split(windows ? /[/\\]/ : "/").filter(Boolean).at(-1) ?? rootPath, rootPath, "", initial),
     fileAt: (relativePath) => openProjectFile(sdk, hostId, rootPath, relativePath),
   };
 }

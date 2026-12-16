@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Frontend behavior: the SSH connections page lists configs and connects, and the
 // remote file editor loads, edits, and saves over RPC.
-import { app, copyToClipboardMock, expandAllGroups, neverCalled, PROD_VIEW, saveFileMock, toastMock } from "./app-test-harness";
+import { app, copyToClipboardMock, expandAllGroups, goToFolder, neverCalled, PROD_VIEW, saveFileMock, toastMock } from "./app-test-harness";
 import { File as NodeFile } from "node:buffer";
 import { createHash, webcrypto } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
@@ -20,9 +20,9 @@ import { useProjectRepositories } from "../components/project-repositories";
 import { LocalBrowser } from "../components/local-browser";
 import { RemoteBrowser } from "../components/remote-browser";
 import { FileComparisonDialog } from "../components/file-comparison";
-import { workspaceGitContract, type GitDestination, type GitDiff, type GitFile } from "../lib/git-contract";
+import { workspaceGitContract, type GitAction, type GitDestination, type GitDiff, type GitFile } from "../lib/git-contract";
 import { getDirtyDraft, setDirtyDraft } from "../components/draft-store";
-import { markMountConnected } from "../components/session-store";
+import { markMountConnected, setMountCwd } from "../components/session-store";
 import { rememberWorkspaceFolder } from "../components/workspace-state";
 
 describe("Project Workspace Git working files", () => {
@@ -140,6 +140,7 @@ describe("Project Workspace Git working files", () => {
         fs_list: listServer, fs_read: readServer, fs_write: neverCalled, fs_mkdir: neverCalled, fs_delete: neverCalled, fs_rename: neverCalled,
         terminal_open: neverCalled, terminal_write: neverCalled, terminal_resize: neverCalled, terminal_close: neverCalled,
         tmux_list: neverCalled, tmux_create: neverCalled, tmux_reconnect: neverCalled, tmux_delete: neverCalled,
+        project_directory: neverCalled,
         project_copy: neverCalled,
         git_snapshot: ({ sourceId }) => ({
           initialized: true, branch: sourceId === alternate.id ? "feature" : "main", head: "a".repeat(40),
@@ -373,6 +374,7 @@ describe("Project Workspace checkout and repository selection", () => {
     repos: [
       { label: "Feature worktree", path: worktree.path, rootPath: worktree.path, source: "main" },
       { label: "Plugin repository", path: nestedPath, rootPath: nestedPath, source: "discovered" },
+      { label: "Feature nested repository", path: worktree.path + "/feature", rootPath: worktree.path + "/feature", source: "discovered" },
     ],
     truncated: false,
   };
@@ -399,7 +401,8 @@ describe("Project Workspace checkout and repository selection", () => {
     const directoryEntries = new Map([
       [source.path, ["main-only.txt"]],
       [otherSource.path, ["other-only.txt"]],
-      [worktree.path, ["worktree-only.txt", "src", "packages"]],
+      [worktree.path, ["worktree-only.txt", "src", "packages", "feature"]],
+      [worktree.path + "/feature", ["same-name-only.txt"]],
       [worktree.path + "/packages", ["plugin"]],
       [worktree.path + "/src", ["app.ts"]],
       [nestedPath, ["nested-only.txt", "src"]],
@@ -417,7 +420,10 @@ describe("Project Workspace checkout and repository selection", () => {
         directory: path, parent: null, roots: [],
         entries: names.map((name) => {
           const child = path + "/" + name;
-          return { name, path: child, kind: directoryEntries.has(child) ? "directory" as const : "file" as const };
+          return {
+            name, path: child, kind: directoryEntries.has(child) ? "directory" as const : "file" as const,
+            ...(nestedRepos.repos.some((repo) => repo.path === child) ? { gitRepository: true } : {}),
+          };
         }),
       };
     });
@@ -436,17 +442,26 @@ describe("Project Workspace checkout and repository selection", () => {
       contents.set(path, bytes.toString());
       return { outcome: "written" as const, sizeBytes: bytes.length, sha256: sha256(bytes.toString()) };
     });
-    const branches = {
+    const branches: Record<string, string> = {
       [source.id]: "main-branch",
       [otherSource.id]: "other-branch",
       [worktree.id]: "feature-branch",
       [nestedPath]: "plugin-branch",
+      [worktree.path + "/feature"]: "nested-feature-branch",
     };
+    const branchKey = (destination: GitDestination) => destination.repository ?? destination.environmentId ?? destination.sourceId ?? "";
     const snapshot = vi.fn((destination: GitDestination) => ({
-      initialized: true, branch: branches[destination.repository ?? destination.environmentId ?? destination.sourceId ?? ""],
+      initialized: true, branch: branches[branchKey(destination)],
       head: "a".repeat(40), upstream: null, ahead: 0, behind: 0, operation: null, remotes: [],
       fileCount: 1, files: [{ path: file, index: ".", working: "M", previousPath: null, untracked: false, conflict: false }],
     }));
+    const branchAction = vi.fn(({ action, ...destination }: GitDestination & { action: GitAction }) => {
+      if (action.kind !== "command" || action.command !== "switch" || action.value === undefined) {
+        throw new Error("Expected a branch switch");
+      }
+      branches[branchKey(destination)] = action.value;
+      return { exitCode: 0, output: "" };
+    });
     const tree = vi.fn((_destination: GitDestination) => [{ path: file, status: "modified" as const }]);
     const listServer = vi.fn(({ path }: { mount: string; path: string }) => ({
       path, truncated: false,
@@ -501,8 +516,19 @@ describe("Project Workspace checkout and repository selection", () => {
         fs_list: listServer, fs_read: readServer, fs_write: neverCalled, fs_mkdir: neverCalled, fs_delete: neverCalled, fs_rename: neverCalled,
         terminal_open: neverCalled, terminal_write: neverCalled, terminal_resize: neverCalled, terminal_close: neverCalled,
         tmux_list: neverCalled, tmux_create: neverCalled, tmux_reconnect: neverCalled, tmux_delete: neverCalled,
+        project_directory: ({ sourceId, repository, path }) => {
+          const checkout = sourceId === source.id ? source : sourceId === otherSource.id ? otherSource : worktree;
+          const root = repository ?? checkout.path;
+          return directory({ hostId: checkout.hostId, path: path === "" ? root : root + "/" + path });
+        },
         project_copy: neverCalled,
-        git_snapshot: snapshot, git_tree: tree, git_detail: neverCalled, git_action: neverCalled, git_diff: neverCalled,
+        git_snapshot: snapshot, git_tree: tree, git_action: branchAction, git_diff: neverCalled,
+        git_detail: ({ detail, ...destination }) => {
+          if (detail.kind !== "refs") throw new Error("Expected Git refs");
+          const sha = "a".repeat(40);
+          return { refs: [...new Set([branches[branchKey(destination)], "feature/review-ui"])].map((name) =>
+            ({ name, fullName: "refs/heads/" + name, sha, subject: "" })) };
+        },
         git_file_revision: revision,
       },
     });
@@ -523,18 +549,19 @@ describe("Project Workspace checkout and repository selection", () => {
       if (!request.pathname.endsWith("/download") || request.searchParams.has("fingerprint")) return [];
       return [{ mount: request.searchParams.get("mount"), path: request.searchParams.get("path") }];
     });
-    return { slot, switchTab, directory, listEnvironments, repos, snapshot, tree, listServer, read, write, readServer,
+    return { slot, switchTab, directory, listEnvironments, repos, snapshot, tree, branchAction, listServer, read, write, readServer,
       contents, sha256, uploads, downloads, revision, releaseRoot };
   }
 
   it("requires an explicit checkout choice when project sources fail to load", async () => {
     const { slot, snapshot } = renderWorkspace({ failProjectRead: true });
     try {
-      await header().findByText("Could not load project sources");
-      expect(selected(header(), "Project checkout")).toBe("Select a checkout");
+      await git().findByText("Could not load project sources");
+      expect(header().queryByRole("combobox")).toBeNull();
+      expect(selected(git(), "Checkout")).toBe("Select a checkout");
       expect(snapshot).not.toHaveBeenCalled();
 
-      await choose(header(), "Project checkout", /Feature worktree/);
+      await choose(git(), "Checkout", /Feature worktree/);
       await git().findByText("feature-branch");
       expect(snapshot).toHaveBeenCalledWith(worktreeDestination);
     } finally {
@@ -542,29 +569,135 @@ describe("Project Workspace checkout and repository selection", () => {
     }
   });
 
-  it("synchronizes both selectors in both directions and keeps the project server folder across Git and Files", async () => {
+  it("navigates to the checkout root from a mapped folder with the same name", async () => {
+    const { slot, switchTab } = renderWorkspace({ localRoot: "feature" });
+    try {
+      await choose(git(), "Checkout", /Feature worktree/);
+      await git().findByText("feature-branch");
+      switchTab("Files");
+      expect(await local().findByRole("button", { name: "same-name-only.txt" })).toBeTruthy();
+      expect(local().queryByRole("button", { name: "worktree-only.txt" })).toBeNull();
+      const pathBar = within(local().getByRole("navigation", { name: "Local path" }));
+      expect(pathBar.getByRole("button", { name: "feature" }).getAttribute("aria-current")).toBe("location");
+      fireEvent.click(pathBar.getByRole("button", { name: "Local root" }));
+      expect(await local().findByRole("button", { name: "worktree-only.txt" })).toBeTruthy();
+      expect(pathBar.getByRole("button", { name: "Local root" }).getAttribute("aria-current")).toBe("location");
+
+      await goToFolder(local(), "local", "feature");
+      await local().findByRole("button", { name: "same-name-only.txt" });
+      fireEvent.click(local().getByRole("button", { name: "Choose local path" }));
+      const picker = within(await screen.findByRole("dialog", { name: "Go to local folder" }));
+      expect(await picker.findByRole("button", { name: "feature" })).toBeTruthy();
+      fireEvent.click(picker.getByRole("button", { name: "feature (root)" }));
+      expect(picker.getByRole("textbox", { name: "Go to path" })).toHaveProperty("value", ".");
+      fireEvent.click(picker.getByRole("button", { name: "Go" }));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Go to local folder" })).toBeNull());
+      await local().findByRole("button", { name: "worktree-only.txt" });
+
+      await goToFolder(local(), "local", "feature");
+      await local().findByRole("button", { name: "same-name-only.txt" });
+      await goToFolder(local(), "local", worktree.path);
+      await local().findByRole("button", { name: "worktree-only.txt" });
+      switchTab("Git");
+      switchTab("Files");
+      expect(await local().findByRole("button", { name: "worktree-only.txt" })).toBeTruthy();
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("leaves the selected nested repository when navigating to the checkout root", async () => {
+    const { slot, switchTab, directory } = renderWorkspace({ localRoot: "feature" });
+    try {
+      await choose(git(), "Checkout", /Feature worktree/);
+      await choose(git(), "Repository", "Feature nested repository");
+      switchTab("Files");
+      await local().findByRole("button", { name: "same-name-only.txt" });
+      expect(local().queryByRole("button", { name: "worktree-only.txt" })).toBeNull();
+      expect(local().getByRole("button", { name: "Local root" }).getAttribute("title")).toBe(worktree.path);
+      fireEvent.click(local().getByRole("button", { name: "Local root" }));
+      await local().findByRole("button", { name: "worktree-only.txt" });
+      expect(selected(local(), "Local repository")).toBe("Feature worktree");
+      expect(directory).toHaveBeenCalledWith({ hostId: worktree.hostId, path: worktree.path });
+
+      await choose(local(), "Local repository", "Plugin repository");
+      await local().findByRole("button", { name: "nested-only.txt" });
+      await goToFolder(local(), "local", worktree.path);
+      await local().findByRole("button", { name: "worktree-only.txt" });
+
+      await choose(local(), "Local repository", "Feature nested repository");
+      const nestedFile = await local().findByRole("button", { name: "same-name-only.txt" });
+      fireEvent.click(nestedFile.closest("li")!);
+      fireEvent.keyDown(local().getByRole("group", { name: "Local file tree" }), { key: "ArrowLeft" });
+      const rootFolder = await within(local().getByRole("group", { name: "Local file tree" })).findByRole("button", { name: "feature" });
+      await waitFor(() => expect(rootFolder.closest("li")?.dataset.selected).toBe("true"));
+      expect(selected(local(), "Local repository")).toBe("Feature nested repository");
+      switchTab("Git");
+      expect(selected(git(), "Repository")).toBe("Main repository");
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("shows the selected file's repository and switches to a named local branch there", async () => {
+    const { slot, switchTab, branchAction } = renderWorkspace();
+    try {
+      await git().findByText("main-branch");
+      expect(header().queryByRole("combobox")).toBeNull();
+      switchTab("Files");
+      await choose(local(), "Local repository", "Feature worktree");
+      const rootFile = await local().findByRole("button", { name: "worktree-only.txt" });
+      const currentBranch = () => local().getByRole("button", { name: "Local branch" });
+      await waitFor(() => expect(currentBranch().textContent).toBe("feature-branch"));
+
+      const repoFolder = local().getByRole("button", { name: "feature" });
+      expect(repoFolder.querySelectorAll('[data-file-icon="git-folder"] img')).toHaveLength(2);
+      expect(local().getByRole("button", { name: "src" }).querySelector('img[data-file-icon="folder"]')).toBeTruthy();
+      fireEvent.click(repoFolder.closest("li")!);
+      expect(selected(local(), "Local repository")).toBe("Feature nested repository");
+      await waitFor(() => expect(currentBranch().textContent).toBe("nested-feature-branch"));
+      expect(rootFile.isConnected).toBe(true);
+      fireEvent.keyDown(currentBranch(), { key: "Enter" });
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: "feature/review-ui" }));
+      await waitFor(() => expect(currentBranch().textContent).toBe("feature/review-ui"));
+      expect(branchAction).toHaveBeenCalledWith({
+        ...worktreeDestination, repository: worktree.path + "/feature",
+        action: { kind: "command", command: "switch", value: "feature/review-ui" },
+      });
+
+      fireEvent.click((await local().findByRole("button", { name: "worktree-only.txt" })).closest("li")!);
+      expect(selected(local(), "Local repository")).toBe("Feature worktree");
+      await waitFor(() => expect(currentBranch().textContent).toBe("feature-branch"));
+      switchTab("Git");
+      await git().findByText("feature-branch");
+      expect(selected(git(), "Checkout")).toMatch(/Feature worktree/);
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("keeps the project server folder across Git and Files", async () => {
     const { slot, switchTab, directory, repos, snapshot, tree, listServer, uploads } = renderWorkspace({ localRoot: "other" });
     try {
       await git().findByText("main-branch");
       expect(snapshot).toHaveBeenCalledWith(sourceDestination);
-      expect(selected(header(), "Project checkout")).toMatch(/\/checkout\/main/);
-      await choose(header(), "Project checkout", /Feature worktree/);
+      expect(selected(git(), "Checkout")).toMatch(/\/checkout\/main/);
+      await choose(git(), "Checkout", /Feature worktree/);
       await git().findByText("feature-branch");
-      expect(selected(git(), "Checkout")).toBe(selected(header(), "Project checkout"));
       expect(snapshot).toHaveBeenLastCalledWith(worktreeDestination);
       expect(repos).toHaveBeenCalledWith(expect.objectContaining({ environmentId: worktree.id }));
 
       await choose(git(), "Repository", "Plugin repository");
       await git().findByText("plugin-branch");
-      expect(selected(header(), "Project repository")).toBe("Plugin repository");
       expect(snapshot).toHaveBeenLastCalledWith(nestedDestination);
       switchTab("Files");
       expect(await local().findByRole("button", { name: "nested-only.txt" })).toBeTruthy();
+      expect(selected(local(), "Local repository")).toBe("Plugin repository");
       expect(local().queryByRole("button", { name: "worktree-only.txt" })).toBeNull();
       expect(local().queryByRole("button", { name: "main-only.txt" })).toBeNull();
       expect(directory).toHaveBeenCalledWith(expect.objectContaining({ hostId: worktree.hostId, path: nestedPath }));
       await waitFor(() => expect(tree).toHaveBeenCalledWith(nestedDestination));
-      fireEvent.click(await server().findByTitle("Open incoming"));
+      await goToFolder(server(), "server", "incoming");
       await server().findByRole("button", { name: "server-only.txt" });
       expect(listServer).toHaveBeenLastCalledWith({ mount: "prod", path: "incoming" });
 
@@ -576,7 +709,7 @@ describe("Project Workspace checkout and repository selection", () => {
       await waitFor(() => expect(uploads()).toEqual([{
         mount: "prod", path: "incoming/" + nestedPrefix + "/" + file, content: originalText,
       }]));
-      await choose(header(), "Project repository", "Main repository");
+      await choose(git(), "Repository", "Main repository");
       await git().findByText("feature-branch");
       expect(selected(git(), "Repository")).toBe("Main repository");
       switchTab("Files");
@@ -588,8 +721,7 @@ describe("Project Workspace checkout and repository selection", () => {
       switchTab("Git");
       await choose(git(), "Checkout", /\/checkout\/main/);
       await git().findByText("main-branch");
-      expect(selected(header(), "Project checkout")).toMatch(/\/checkout\/main/);
-      expect(header().queryByRole("combobox", { name: "Project repository" })).toBeNull();
+      expect(selected(git(), "Checkout")).toMatch(/\/checkout\/main/);
       expect(git().queryByRole("combobox", { name: "Repository" })).toBeNull();
     } finally {
       slot.lifecycle.unmount();
@@ -605,8 +737,8 @@ describe("Project Workspace checkout and repository selection", () => {
     const { slot, switchTab, directory, tree, read, write, readServer, contents, sha256, uploads, downloads, revision, releaseRoot } =
       renderWorkspace({ localRoot, remoteRoot, delayRoot });
     try {
-      await choose(header(), "Project checkout", /Feature worktree/);
-      if (nested) await choose(header(), "Project repository", "Plugin repository");
+      await choose(git(), "Checkout", /Feature worktree/);
+      if (nested) await choose(git(), "Repository", "Plugin repository");
       await git().findByText(nested ? "plugin-branch" : "feature-branch");
       const rootPath = nested ? nestedPath : worktree.path;
       const destination = nested ? nestedDestination : worktreeDestination;
@@ -749,7 +881,7 @@ describe("Project Workspace checkout and repository selection", () => {
   it.each(["restored", "removed"] as const)("handles a saved repository that is %s after a list error", async (outcome) => {
     const { slot, repos, snapshot, tree, directory } = renderWorkspace();
     try {
-      await choose(header(), "Project checkout", /Feature worktree/);
+      await choose(git(), "Checkout", /Feature worktree/);
       await choose(git(), "Repository", "Plugin repository");
       await git().findByText("plugin-branch");
 
@@ -760,31 +892,26 @@ describe("Project Workspace checkout and repository selection", () => {
       tree.mockClear();
       directory.mockClear();
       slot.lifecycle.rerender(<WorkspacePage subPath="project/proj_main/git" />);
-      expect(await header().findByText("Loading repositories…")).toBeTruthy();
       expect(await git().findByText("Loading repositories…")).toBeTruthy();
-      expect(selected(header(), "Project repository")).toBe(nestedPath);
+      expect(selected(git(), "Repository")).toBe(nestedPath);
       expect(snapshot).not.toHaveBeenCalled();
 
       act(() => failRepos(new Error("Repository list unavailable")));
-      expect((await header().findByRole("alert")).textContent).toBe("Repository list unavailable");
       expect((await git().findByRole("alert")).textContent).toBe("Repository list unavailable");
       expect(snapshot).not.toHaveBeenCalled();
       expect(tree).not.toHaveBeenCalled();
       expect(directory).not.toHaveBeenCalled();
 
       if (outcome === "removed") repos.mockResolvedValueOnce({ repos: nestedRepos.repos.slice(0, 1), truncated: false });
-      fireEvent.click(header().getByRole("button", { name: "Retry" }));
+      fireEvent.click(git().getByRole("button", { name: "Retry" }));
       await git().findByText(outcome === "restored" ? "plugin-branch" : "feature-branch");
-      expect(header().queryByRole("alert")).toBeNull();
       expect(git().queryByRole("alert")).toBeNull();
       expect(snapshot.mock.calls.map(([destination]) => destination)).toEqual([
         outcome === "restored" ? nestedDestination : worktreeDestination,
       ]);
       if (outcome === "restored") {
-        expect(selected(header(), "Project repository")).toBe("Plugin repository");
         expect(selected(git(), "Repository")).toBe("Plugin repository");
       } else {
-        expect(header().queryByRole("combobox", { name: "Project repository" })).toBeNull();
         expect(git().queryByRole("combobox", { name: "Repository" })).toBeNull();
       }
     } finally {
@@ -795,27 +922,25 @@ describe("Project Workspace checkout and repository selection", () => {
   it("isolates the checkout selection by project and falls back when the selected worktree disappears", async () => {
     const { slot, listEnvironments, snapshot } = renderWorkspace();
     try {
-      await choose(header(), "Project checkout", /Feature worktree/);
+      await choose(git(), "Checkout", /Feature worktree/);
       await git().findByText("feature-branch");
       expect(snapshot).toHaveBeenLastCalledWith(worktreeDestination);
 
       slot.lifecycle.rerender(<WorkspacePage subPath="project/proj_other/git" />);
       await git().findByText("other-branch");
       expect(snapshot).toHaveBeenLastCalledWith(otherDestination);
-      expect(selected(header(), "Project checkout")).toMatch(/\/checkout\/other/);
-      const otherCheckouts = within(header().getByRole("combobox", { name: "Project checkout" }));
+      expect(selected(git(), "Checkout")).toMatch(/\/checkout\/other/);
+      const otherCheckouts = within(git().getByRole("combobox", { name: "Checkout" }));
       expect(otherCheckouts.queryByRole("option", { name: /Feature worktree/ })).toBeNull();
 
       slot.lifecycle.rerender(<WorkspacePage subPath="project/proj_main/git" />);
       await git().findByText("feature-branch");
-      expect(selected(header(), "Project checkout")).toMatch(/Feature worktree/);
       expect(selected(git(), "Checkout")).toMatch(/Feature worktree/);
 
       listEnvironments.mockResolvedValueOnce([]);
       fireEvent.click(git().getByRole("button", { name: "Reload checkouts" }));
       await git().findByText("main-branch");
       expect(snapshot).toHaveBeenLastCalledWith(sourceDestination);
-      expect(selected(header(), "Project checkout")).toMatch(/\/checkout\/main/);
       expect(selected(git(), "Checkout")).toMatch(/\/checkout\/main/);
       expect(within(git().getByRole("combobox", { name: "Checkout" })).queryByRole("option", { name: /Feature worktree/ })).toBeNull();
     } finally {
@@ -1054,6 +1179,7 @@ describe("SSH connections page", () => {
     const slot = renderSlot<{ projectId: string }, typeof workspaceGitContract>({ component: StandaloneProjectGit }, { projectId: "proj_main" }, {
       experimental_rpcContract: workspaceGitContract,
       rpc: {
+        project_directory: neverCalled,
         project_copy: neverCalled,
         git_snapshot: () => ({
           initialized: true, branch: "main", head: "a".repeat(40), upstream: "origin/main", ahead: 1, behind: 0,
@@ -1108,6 +1234,9 @@ describe("SSH connections page", () => {
     }, { subPath: "" }, {
       experimental_rpcContract: workspaceGitContract,
       rpc: {
+        project_directory: () => ({
+          directory: "/checkout", entries: [{ name: "src", kind: "directory" }],
+        }),
         project_copy: neverCalled,
         git_snapshot: neverCalled, git_action: neverCalled, git_diff: neverCalled, git_detail: neverCalled,
         git_tree: () => [{ path: "src/file.txt", status: "modified" }],
@@ -1373,7 +1502,7 @@ describe("SSH connections page", () => {
       rpc: stubs,
     });
     await first.findByText("apps");
-    fireEvent.click(screen.getByRole("button", { name: "apps" })); // the row, not "Expand apps"
+    await goToFolder(screen, "server", "apps");
     await first.findByText("main.ts");
     first.lifecycle.unmount(); // "navigate away"
 
@@ -1406,7 +1535,7 @@ describe("SSH connections page", () => {
           entries: (
             path === "apps/src"
               ? [{ name: "main.ts", kind: "file", size: 5, mtimeMs: 1, mode: 0o100644 }]
-              : [{ name: "apps", kind: "dir", size: 0, mtimeMs: 1, mode: 0o040755 }]
+              : [{ name: path === "apps" ? "src" : "apps", kind: "dir", size: 0, mtimeMs: 1, mode: 0o040755 }]
           ) as FsEntry[],
           truncated: false,
         };
@@ -1444,21 +1573,23 @@ describe("SSH connections page", () => {
     expect(screen.queryByRole("textbox", { name: "Go to path" })).toBeNull();
 
     // A traversal attempt is refused in the UI, before any RPC call.
-    const callsBefore = listedPaths.length;
     fireEvent.click(screen.getByRole("button", { name: "Edit path" }));
-    const invalid = screen.getByRole("textbox", { name: "Go to path" });
+    const pathDialog = within(await screen.findByRole("dialog", { name: "Go to server folder" }));
+    await pathDialog.findByRole("button", { name: "src" });
+    const invalid = pathDialog.getByRole("textbox", { name: "Go to path" });
+    const callsBefore = listedPaths.length;
     fireEvent.change(invalid, { target: { value: "../etc" } });
-    fireEvent.click(screen.getByRole("button", { name: "Go" }));
+    fireEvent.click(pathDialog.getByRole("button", { name: "Go" }));
     await slot.findByText("Path escapes the mount root");
     expect(listedPaths).toHaveLength(callsBefore);
 
     // Escape cancels editing without navigating.
     fireEvent.keyDown(invalid, { key: "Escape" });
-    expect(screen.queryByRole("textbox", { name: "Go to path" })).toBeNull();
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Go to path" })).toBeNull());
     slot.lifecycle.unmount();
   });
 
-  it("expands folders in place with the chevron; the row click still navigates", async () => {
+  it("expands and collapses folders with either the chevron or the folder name", async () => {
     const listedPaths: string[] = [];
     const stubs = {
       configs_list: () => ({ configs: [{ ...PROD_VIEW, connected: true }] }),
@@ -1517,13 +1648,14 @@ describe("SSH connections page", () => {
     fireEvent.click(screen.getByRole("button", { name: "Collapse apps" }));
     await waitFor(() => expect(screen.queryByText("readme.md")).toBeNull());
 
-    // Clicking a folder row navigates into it — including from a subdirectory
-    // (paths must stay root-relative, not the plain entry name).
     fireEvent.click(screen.getByRole("button", { name: "apps" }));
     await slot.findByText("readme.md");
     fireEvent.click(screen.getByRole("button", { name: "src" }));
-    await slot.findByText("Empty directory");
+    await slot.findByText("Empty");
     expect(listedPaths).toContain("apps/src");
+    expect(within(screen.getByRole("navigation", { name: "Server path" })).getByRole("button", { name: "Mount root" }).getAttribute("aria-current")).toBe("location");
+    fireEvent.click(screen.getByRole("button", { name: "apps" }));
+    expect(screen.queryByText("readme.md")).toBeNull();
     slot.lifecycle.unmount();
   });
 
@@ -1574,15 +1706,14 @@ describe("SSH connections page", () => {
     });
     await slot.findByText("apps");
 
-    // Fast double-click on the same row while "apps" is still loading: after
-    // the first click the row is gone, so the second click must not resolve
-    // the old root entry name against the new path ("apps/apps").
+    // A second click collapses the branch even if its children are still loading.
     const row = screen.getByRole("button", { name: "apps" });
     fireEvent.click(row);
     fireEvent.click(row);
-    await slot.findByText(/Loading apps/);
-
+    expect(row.getAttribute("aria-expanded")).toBe("false");
     appsGate.resolve();
+    expect(screen.queryByText("main.ts")).toBeNull();
+    fireEvent.click(row);
     await slot.findByText("main.ts");
     expect(listedPaths).toEqual([".", "apps"]);
     slot.lifecycle.unmount();
@@ -1629,19 +1760,19 @@ describe("SSH connections page", () => {
       terminal_close: neverCalled,
     };
 
+    setMountCwd("prod", "apps");
     const slot = renderSlot<{ subPath: string }, typeof rpcContract>(app.navPanels[0]!, { subPath: "" }, {
       experimental_rpcContract: rpcContract,
       rpc: stubs,
     });
-    await slot.findByText("apps");
+    await waitFor(() => expect(listedPaths).toEqual(["apps"]));
 
-    // Enter "apps" (slow), then go back to the cached root before it resolves.
-    fireEvent.click(screen.getByRole("button", { name: "apps" }));
+    // Leave the restored directory before its listing resolves.
     fireEvent.click(screen.getByRole("button", { name: "Mount root" }));
     appsGate.resolve();
 
     await waitFor(() => {
-      expect(listedPaths).toEqual([".", "apps"]);
+      expect(listedPaths).toEqual(["apps", "."]);
       expect(screen.getByRole("button", { name: "apps" })).toBeTruthy();
       expect(screen.queryByText("main.ts")).toBeNull();
     });
@@ -1939,8 +2070,8 @@ describe("SSH connections page", () => {
     await first.findByText("prod");
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
     await first.findByText("apps");
-    fireEvent.click(screen.getByRole("button", { name: "apps" }));
-    await waitFor(() => expect(listedPaths).toContain("apps"));
+    await goToFolder(screen, "server", "apps");
+    expect(listedPaths).toContain("apps");
     first.lifecycle.unmount();
 
     // Away longer than `sessionRememberSeconds`: idle-closed and expired.
@@ -2938,7 +3069,7 @@ describe("SSH FS browser", () => {
     slot.lifecycle.unmount();
   });
 
-  it("filters the listing by file and folder name", async () => {
+  it("highlights file and folder name matches while keeping all rows visible", async () => {
     const stubs = {
       configs_list: () => ({ configs: [{ ...PROD_VIEW, connected: true }] }),
       configs_save: neverCalled,
@@ -2956,6 +3087,7 @@ describe("SSH FS browser", () => {
           { name: "apps", kind: "dir", size: 0, mtimeMs: 1, mode: 0o040755 },
           { name: "cfg.ini", kind: "file", size: 2, mtimeMs: 1, mode: 0o100644 },
           { name: "docs", kind: "dir", size: 0, mtimeMs: 1, mode: 0o040755 },
+          { name: "привет.txt", kind: "file", size: 1, mtimeMs: 1, mode: 0o100644 },
         ] as FsEntry[],
         truncated: false,
       }),
@@ -2981,25 +3113,39 @@ describe("SSH FS browser", () => {
     );
     await slot.findByText("alpha.txt");
 
-    // Files and folders both filter; non-matching entries disappear.
-    const filterInput = screen.getByRole("textbox", { name: "Filter by name" });
-    fireEvent.change(filterInput, { target: { value: "a" } });
-    await waitFor(() => expect(screen.getByText("alpha.txt")).toBeTruthy());
-    expect(screen.getByText("apps")).toBeTruthy();
-    expect(screen.queryByText("cfg.ini")).toBeNull();
-    expect(screen.queryByText("docs")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Search by name" }));
+    const searchInput = screen.getByRole("textbox", { name: "Search by name" });
+    fireEvent.change(searchInput, { target: { value: "a" } });
+    const apps = screen.getByRole("button", { name: "apps" });
+    const alpha = screen.getByRole("button", { name: "alpha.txt" });
+    expect(apps.querySelector("mark")?.textContent).toBe("a");
+    expect(Array.from(alpha.querySelectorAll("mark"), (match) => match.textContent)).toEqual(["a", "a"]);
+    expect(apps.closest("li")?.dataset.selected).toBe("true");
+    fireEvent.keyDown(searchInput, { key: "ArrowDown" });
+    expect(alpha.closest("li")?.dataset.selected).toBe("true");
+    expect(screen.getByText("cfg.ini")).toBeTruthy();
+    expect(screen.getByText("docs")).toBeTruthy();
 
-    // Clearing restores the full listing.
-    fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
-    await waitFor(() => expect(screen.getByText("cfg.ini")).toBeTruthy());
+    fireEvent.change(searchInput, { target: { value: "GHBDTN" } });
+    const cyrillicFile = screen.getByRole("button", { name: "привет.txt" });
+    expect(cyrillicFile.querySelector("mark")?.textContent).toBe("привет");
+    expect(cyrillicFile.closest("li")?.dataset.selected).toBe("true");
 
-    // A filter without hits shows the no-matches state.
-    fireEvent.change(filterInput, { target: { value: "zzz" } });
-    await waitFor(() => expect(screen.getByText(/No matches for/)).toBeTruthy());
-    expect(screen.queryByText("apps")).toBeNull();
+    fireEvent.change(searchInput, { target: { value: "zzz" } });
+    expect(screen.getByText("0 matches")).toBeTruthy();
+    expect(apps.isConnected).toBe(true);
+    expect(alpha.querySelector("mark")).toBeNull();
+    fireEvent.keyDown(searchInput, { key: "ArrowLeft" });
+    expect(screen.queryByRole("textbox", { name: "Search by name" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Search by name" }));
+    const reopenedSearch = screen.getByRole("textbox", { name: "Search by name" });
+    fireEvent.change(reopenedSearch, { target: { value: "apps" } });
+    fireEvent.keyDown(reopenedSearch, { key: "Enter" });
+    expect(screen.queryByRole("textbox", { name: "Search by name" })).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("group", { name: "Server file tree" }));
     slot.lifecycle.unmount();
   });
-  it("keeps an expanded folder visible when a matching item is nested inside it", async () => {
+  it("finds nested files in expanded folders without changing the listing", async () => {
     const stubs = {
       configs_list: () => ({ configs: [{ ...PROD_VIEW, connected: true }] }),
       configs_save: neverCalled,
@@ -3049,19 +3195,16 @@ describe("SSH FS browser", () => {
     fireEvent.click(screen.getByRole("button", { name: "Expand apps" }));
     await slot.findByText("readme.md");
 
-    // "apps" doesn't match "alpha", but it is the expanded ancestor of a
-    // matching file: keep it visible and hide only the non-matching sibling.
-    const filterInput = screen.getByRole("textbox", { name: "Filter by name" });
-    fireEvent.change(filterInput, { target: { value: "alpha" } });
-    await waitFor(() => expect(screen.getByText("alpha.txt")).toBeTruthy());
+    const tree = screen.getByRole("group", { name: "Server file tree" });
+    for (const key of "alpha") fireEvent.keyDown(tree, { key });
+    expect(screen.getByRole("button", { name: "alpha.txt" }).querySelector("mark")?.textContent).toBe("alpha");
     expect(screen.getByText("apps")).toBeTruthy();
-    expect(screen.queryByText("readme.md")).toBeNull();
-    expect(screen.queryByText("cfg.ini")).toBeNull();
-
-    // A query with no hits in the expanded subtree still shows the empty state.
-    fireEvent.change(filterInput, { target: { value: "zzz" } });
-    await waitFor(() => expect(screen.getByText(/No matches for/)).toBeTruthy());
-    expect(screen.queryByText("apps")).toBeNull();
+    expect(screen.getByText("readme.md")).toBeTruthy();
+    expect(screen.getByText("cfg.ini")).toBeTruthy();
+    expect(screen.getByText("1 match")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Collapse apps" }));
+    expect(screen.getByText("0 matches")).toBeTruthy();
+    expect(screen.getByText("apps")).toBeTruthy();
     slot.lifecycle.unmount();
   });
   it("renames entries from the right-click context menu", async () => {

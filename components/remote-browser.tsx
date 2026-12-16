@@ -1,9 +1,9 @@
 // Remote directory browser: breadcrumb navigation, dir listing, row
-// actions (open, rename, delete), a name filter, and a right-click context
+// actions (open, rename, delete), name search, and a right-click context
 // menu with the create tools (new file / new folder), uploads, and downloads.
 // Uploads hand off to the shared upload store; their progress lives in the
 // left sidebar's "Upload Status" section.
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode, type RefObject } from "react";
 import {
   experimental_copyToClipboard,
   experimental_saveFile,
@@ -29,10 +29,14 @@ import { ConfirmDialog } from "./confirm-dialog";
 import { clearDirtyDraft, getDirtyDraft } from "./draft-store";
 import { EmptyState, LoadingState } from "./empty-state";
 import { copyRemoteToLocal, downloadUrl, lookupLocalDirectory, type LocalFolderHandle } from "./local-files";
+import { FolderPathDialog } from "./folder-path-dialog";
+import { focusFileTree, navigateFileTree, revealTreeRow, useFileTreeRefreshShortcut } from "./file-tree-keyboard";
+import { FileTreeIcon, fileTreeColumns, fileTreeName, fileTreeRowStyle, fileTreeSlot } from "./file-tree-layout";
+import { createFileNameSearch, FileNameSearch, fileNamePattern, highlightFileName } from "./file-name-search";
 import { ComparisonDot } from "./comparison-dot";
 import { FileTypeIcon, PhpFileTypeIcon } from "./file-type-icon";
 import { isPhpFile, PHP_ICON_READ_BYTES } from "./php-file-kind";
-import { comparisonLabels, matchMapping, type ComparisonStatus } from "./compare-files";
+import { comparisonLabels, isExcluded, matchMapping, type ComparisonStatus, type VisibleComparisonEntry } from "./compare-files";
 import { mappingPath } from "./project-folders";
 import { enqueueUploads, getUploads, isActive, subscribeUploads } from "./upload-store";
 import { absoluteRemotePath, errorMessage, formatBytes, formatMtime, formatTerminalTarget, joinRel, parentRel, parsePathInput, segmentsRel } from "./utils";
@@ -121,6 +125,8 @@ type BrowserDialog =
   | { kind: "rename"; entry: FsEntry; path: string };
 
 export function RemoteBrowser({
+  treeRef,
+  switchTree,
   config,
   confirmDelete = true,
   initialPath = "",
@@ -130,13 +136,17 @@ export function RemoteBrowser({
   onLocalCopy,
   mappings = [],
   statuses,
-  onCheckStatus,
-  onVisiblePaths,
+  onCheckStatuses,
+  onVisibleEntries,
+  comparisonRuleSaving,
+  onSetComparisonExcluded,
   onCompare,
   projectId,
   onProjectTool,
   refreshVersion,
 }: {
+  treeRef?: RefObject<HTMLDivElement | null>;
+  switchTree?: (backward: boolean) => boolean;
   /** Must be connected to browse (the page only mounts it when connected). */
   config: ConfigView;
   /** Ask for confirmation before deleting remote files and folders. */
@@ -149,8 +159,10 @@ export function RemoteBrowser({
   onLocalCopy: () => void;
   mappings?: readonly FolderMapping[];
   statuses?: ReadonlyMap<string, ComparisonStatus>;
-  onCheckStatus?: (path: string) => void;
-  onVisiblePaths?: (paths: readonly string[]) => void;
+  onCheckStatuses?: (paths: readonly string[]) => void;
+  onVisibleEntries?: (entries: readonly VisibleComparisonEntry[]) => void;
+  comparisonRuleSaving?: boolean;
+  onSetComparisonExcluded?: (paths: string[], excluded: boolean) => void;
   onCompare?: (path: string, entry: FsEntry) => boolean;
   projectId?: string;
   onProjectTool?: (target: { kind: "editor" | "terminal"; mount: string; path: string; name: string }) => void;
@@ -214,8 +226,8 @@ export function RemoteBrowser({
 
   const [cwd, setCwd] = useState(initialPath ?? "");
   const [entries, setEntries] = useState<FsEntry[] | null>(null);
-  const [filter, setFilter] = useState("");
-  const filterQuery = filter.trim().toLowerCase();
+  const [query, setQuery] = useState("");
+  const searchPattern = fileNamePattern(query);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<{ path: string; message: string } | null>(null);
   const error = loadError?.path === cwd ? loadError.message : null;
@@ -224,12 +236,11 @@ export function RemoteBrowser({
   const firstCwdLoad = useRef(true);
   const lastRefresh = useRef(refreshVersion);
 
-  // In-place folder expansion (chevron) vs. row click (navigate): expanded
-  // dirs are keyed root-relative so they survive breadcrumb navigation.
+  // Expanded folders are keyed root-relative so they survive path navigation.
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const [children, setChildren] = useState<Record<string, { entries: FsEntry[] | null; error: string | null }>>({});
   const childrenCache = useRef(new Map<string, FsEntry[]>());
-  const childrenLoading = useRef(new Set<string>());
+  const childrenLoading = useRef(new Map<string, symbol>());
 
   const [dialog, setDialog] = useState<BrowserDialog | null>(null);
   const [dialogError, setDialogError] = useState<string | null>(null);
@@ -242,6 +253,11 @@ export function RemoteBrowser({
   const uploadFileInput = useRef<HTMLInputElement | null>(null);
   const [busy, setBusy] = useState(false);
   const [selection, setSelection] = useState<RemoteSelection[]>([]);
+  const ownTree = useRef<HTMLDivElement>(null);
+  const tree = treeRef ?? ownTree;
+  const pendingParent = useRef<string | null>(null);
+  const selectionAnchor = useRef<string | null>(null);
+  const activePath = useRef<string | null>(null);
   const [copying, setCopying] = useState(false);
   const [pendingOpen, setPendingOpen] = useState<{
     mount: string;
@@ -255,44 +271,19 @@ export function RemoteBrowser({
     setContextEntry(target);
     setActionsOpen(true);
   };
-  const [pathDraft, setPathDraft] = useState(initialPath ?? "");
-  const [pathEditing, setPathEditing] = useState(false);
-  const [pathError, setPathError] = useState<string | null>(null);
-
-  useEffect(() => {
-    setPathDraft(cwd);
-    setPathEditing(false);
-    setPathError(null);
-  }, [cwd]);
-
-  const startEditingPath = () => {
-    setPathDraft(cwd);
-    setPathError(null);
-    setPathEditing(true);
-  };
-
-  const cancelEditingPath = () => {
-    setPathEditing(false);
-    setPathDraft(cwd);
-    setPathError(null);
-  };
-
-  const submitPath = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    try {
-      const next = parsePathInput(pathDraft, config.root ?? "/");
-      setPathEditing(false);
-      setPathDraft(next);
-      setPathError(null);
-      navigate(next);
-    } catch (cause) {
-      setPathError(errorMessage(cause));
-    }
-  };
+  const [pathPickerOpen, setPathPickerOpen] = useState(false);
 
   const renameTarget =
-    dialog !== null && dialog.kind === "rename" ? { entry: dialog.entry, path: dialog.path } : null;
+    dialog?.kind === "rename" ? { entry: dialog.entry, path: dialog.path } : null;
   const mount = config.name;
+
+  const readPathFolders = useCallback(async (path: string) => {
+    const listing = await rpc.call("fs_list", { mount, path: path || "." });
+    return {
+      ...listing,
+      folders: listing.entries.filter((entry) => entry.kind === "dir").map((entry) => entry.name),
+    };
+  }, [rpc, mount]);
 
   const navigate = (path: string) => {
     if (path !== cwd) setSelection([]);
@@ -351,25 +342,27 @@ export function RemoteBrowser({
 
   useEffect(() => {
     setSelection([]);
+    selectionAnchor.current = null;
+    activePath.current = null;
   }, [cwd]);
 
-  const visiblePaths = useMemo(() => {
-    const paths: string[] = [];
+  const visibleEntries = useMemo(() => {
+    const visible: VisibleComparisonEntry[] = [];
     const visit = (listing: FsEntry[], parent: string) => {
       for (const entry of listing) {
         const path = joinRel(parent, entry.name);
-        paths.push(path);
+        visible.push({ path, file: entry.kind === "file" });
         const nested = children[path]?.entries;
         if (entry.kind === "dir" && nested && expanded.has(path)) visit(nested, path);
       }
     };
     if (currentEntries !== null) visit(currentEntries, cwd);
-    return paths;
+    return visible;
   }, [currentEntries, cwd, children, expanded]);
 
   useEffect(() => {
-    onVisiblePaths?.(visiblePaths);
-  }, [onVisiblePaths, visiblePaths]);
+    onVisibleEntries?.(visibleEntries);
+  }, [onVisibleEntries, visibleEntries]);
 
   // Fresh state per mount: reset the cache and load the (restored) directory.
   useEffect(() => {
@@ -447,16 +440,19 @@ export function RemoteBrowser({
     (path: string) => {
       if (childrenCache.current.has(path) || childrenLoading.current.has(path)) return;
       setChildren((prev) => ({ ...prev, [path]: { entries: null, error: null } }));
-      childrenLoading.current.add(path);
+      const token = Symbol();
+      childrenLoading.current.set(path, token);
       void (async () => {
         try {
           const result = await rpc.call("fs_list", { mount, path: path === "" ? "." : path });
+          if (childrenLoading.current.get(path) !== token) return;
           childrenCache.current.set(path, result.entries);
           setChildren((prev) => ({ ...prev, [path]: { entries: result.entries, error: null } }));
         } catch (cause) {
+          if (childrenLoading.current.get(path) !== token) return;
           setChildren((prev) => ({ ...prev, [path]: { entries: null, error: errorMessage(cause) } }));
         } finally {
-          childrenLoading.current.delete(path);
+          if (childrenLoading.current.get(path) === token) childrenLoading.current.delete(path);
         }
       })();
     },
@@ -464,7 +460,13 @@ export function RemoteBrowser({
   );
 
   const toggleExpand = (path: string) => {
-    if (!expanded.has(path)) loadChildren(path);
+    if (expanded.has(path)) {
+      setSelection((previous) => previous.filter((entry) => !entry.path.startsWith(path + "/")));
+      if (selectionAnchor.current?.startsWith(path + "/")) selectionAnchor.current = path;
+      if (activePath.current?.startsWith(path + "/")) activePath.current = path;
+    } else {
+      loadChildren(path);
+    }
     setExpanded((prev) => {
       const next = new Set(prev);
       if (next.has(path)) next.delete(path);
@@ -476,6 +478,7 @@ export function RemoteBrowser({
   const invalidate = useCallback(() => {
     cache.current.clear();
     childrenCache.current.clear();
+    childrenLoading.current.clear();
     setChildren({});
     for (const path of expanded) loadChildren(path);
     void load(cwd, true);
@@ -665,18 +668,17 @@ export function RemoteBrowser({
     enqueueUploads({ pluginId, mount, target: uploadTarget.current, files, projectId });
   };
 
-  if (!config.connected) {
-    return null; // the page renders the pick-a-mount hint instead
-  }
-
   const canCopyToLocal = (mappedLocalRoot ?? localDirectory) !== null;
+  const selectedPaths = new Set(selection.map(({ path }) => path));
+  const refreshSelection = () => onCheckStatuses?.(selection.map(({ path }) => path));
+  const refreshShortcut = useFileTreeRefreshShortcut(tree, refreshSelection);
   const crumbs = segmentsRel(cwd);
 
   // Directory the create menu will target: a right-clicked folder/file, or
   // the current directory when the click hit empty space.
   const createParent = contextEntry !== null ? (contextEntry.entry.kind === "dir" ? contextEntry.path : parentRel(contextEntry.path)) : cwd;
   const createParentLabel = createParent === "" ? "/" : createParent;
-  const actions = [
+  const actions: { label: string; run: () => void; disabled?: boolean }[] = [
     { label: "New file", run: () => setDialog({ kind: "file" }) },
     { label: "New folder", run: () => setDialog({ kind: "folder" }) },
     { label: "Upload file", run: chooseUpload },
@@ -685,6 +687,10 @@ export function RemoteBrowser({
   ];
   if (contextEntry !== null) {
     const target = contextEntry;
+    const checkTargets = selectedPaths.has(target.path) ? selection : [target];
+    if (onCheckStatuses !== undefined && checkTargets.some(({ path }) => statuses?.has(path) && statuses.get(path) !== "excluded")) {
+      actions.push({ label: "Refresh comparison status", run: () => onCheckStatuses(checkTargets.map(({ path }) => path)) });
+    }
     if (onCompare !== undefined && target.entry.kind !== "dir") {
       actions.push({ label: "Edit server file", run: () => openFile(target.path, target.entry.name) });
     }
@@ -695,41 +701,49 @@ export function RemoteBrowser({
       { label: "Copy Path", run: () => copyPathToClipboard(absoluteRemotePath(config.root ?? "/", target.path), "Path copied") },
     );
   }
+  const comparisonPath = contextEntry?.path ?? cwd;
+  const comparisonMatch = matchMapping(mappings, "remote", comparisonPath);
+  if (comparisonMatch !== undefined && onSetComparisonExcluded !== undefined) {
+    const excluded = isExcluded(comparisonMatch);
+    actions.push({
+      label: excluded ? "Include in comparison" : "Exclude from comparison",
+      disabled: comparisonRuleSaving,
+      run: () => onSetComparisonExcluded([comparisonPath], !excluded),
+    });
+  }
 
   // Recursive row builder: expanded dirs render their children inline under
   // the row (indented); hover rename/delete buttons are on top-level rows
   // only — the context menu offers them for all rows including expanded
-  // children. The name filter hides entries (files and folders alike)
-  // whose name doesn't match, but keeps an expanded ancestor visible when a
-  // matching descendant lives inside it.
-  const matchesFilter = (entry: FsEntry) =>
-    filterQuery === "" || entry.name.toLowerCase().includes(filterQuery);
-
-  const hasMatchingDescendant = (path: string): boolean => {
-    const child = children[path];
-    if (child === undefined || child.entries === null) return false;
-    return child.entries.some((entry) => {
-      if (matchesFilter(entry)) return true;
-      if (entry.kind !== "dir") return false;
-      const childPath = joinRel(path, entry.name);
-      return expanded.has(childPath) && hasMatchingDescendant(childPath);
-    });
-  };
+  // children.
 
   const listingRows: ReactNode[] = [];
-  let visibleMatchCount = 0;
+  const selectableRows: RemoteSelection[] = [];
+  function selectRow(item: RemoteSelection, keys?: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }, toggle = false) {
+    activePath.current = item.path;
+    const additive = keys?.ctrlKey || keys?.metaKey;
+    const start = keys?.shiftKey ? selectableRows.findIndex(({ path }) => path === selectionAnchor.current) : -1;
+    const end = start >= 0 ? selectableRows.findIndex(({ path }) => path === item.path) : -1;
+    if (start >= 0 && end >= 0) {
+      const range = selectableRows.slice(Math.min(start, end), Math.max(start, end) + 1);
+      setSelection((previous) => additive
+        ? [...new Map([...previous, ...range].map((entry) => [entry.path, entry])).values()]
+        : range);
+      return;
+    }
+    selectionAnchor.current = item.path;
+    if (!additive && !toggle) {
+      setSelection([item]);
+      return;
+    }
+    setSelection((previous) => previous.some(({ path }) => path === item.path)
+      ? previous.filter(({ path }) => path !== item.path)
+      : [...previous, item]);
+  }
+
   const buildRows = (dirEntries: FsEntry[], dirPath: string, depth: number) => {
-    const visible =
-      filterQuery === ""
-        ? dirEntries
-        : dirEntries.filter((entry) => {
-            if (matchesFilter(entry)) return true;
-            if (entry.kind !== "dir") return false;
-            const path = joinRel(dirPath, entry.name);
-            return expanded.has(path) && hasMatchingDescendant(path);
-          });
     const factor = sortDir === "asc" ? 1 : -1;
-    const sorted = [...visible].sort((a, b) => {
+    const sorted = [...dirEntries].sort((a, b) => {
       const byKind = Number(b.kind === "dir") - Number(a.kind === "dir");
       if (byKind !== 0) return byKind;
       const compare =
@@ -748,88 +762,101 @@ export function RemoteBrowser({
       const match = matchMapping(mappings, "remote", path);
       const mapped = match !== undefined;
       const status = statuses?.get(path);
-      if (filterQuery !== "" && matchesFilter(entry)) visibleMatchCount += 1;
+      const selectable = entry.kind !== "other";
+      const item = { entry, path };
+      const selected = selectedPaths.has(path);
+      const checkSelection = selected && selection.length > 1;
+      if (selectable) selectableRows.push(item);
       listingRows.push(
         <li
           key={path}
+          data-tree-path={path}
           data-mapped={mapped || undefined}
+          data-selected={selected || undefined}
           title={status === "excluded" ? comparisonLabels.excluded : undefined}
           className={cn(
-            "group flex items-center gap-2 py-1.5 pr-2 transition-colors hover:bg-accent/40",
+            "group relative flex min-h-[22px] items-center gap-1 pr-1 text-xs leading-4 transition-colors hover:bg-accent/40 pointer-coarse:min-h-10 pointer-coarse:text-sm",
             depth === 0 && "rounded-md",
             projectId !== undefined && !mapped && "bg-orange-500/5 hover:bg-orange-500/10",
             status === "excluded" && "bg-violet-500/10 hover:bg-violet-500/15",
+            "data-[selected=true]:bg-blue-500/15 data-[selected=true]:hover:bg-blue-500/20",
           )}
-          style={{ paddingInlineStart: `min(${8 + depth * 14}px, 24%)` }}
+          style={fileTreeRowStyle(depth)}
           onContextMenu={() => setContextEntry({ entry, path })}
+          onClickCapture={(event) => {
+            if (!selectable || !event.currentTarget.contains(event.target as Node) || !(event.shiftKey || event.ctrlKey || event.metaKey)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            selectRow(item, event);
+          }}
+          onClick={(event) => {
+            const target = event.target as Element;
+            const control = target.closest("button,input");
+            if (selectable && event.currentTarget.contains(target) && (control === null || control.hasAttribute("data-select-row"))) selectRow(item);
+          }}
           onPointerDown={(event) => {
             if (event.pointerType !== "mouse") setContextEntry({ entry, path });
           }}
         >
-          {canCopyToLocal ? (
-            entry.kind !== "other" ? (
-              <input
-                type="checkbox"
-                aria-label={`Select ${entry.name}`}
-                checked={selection.some((item) => item.path === path)}
-                onChange={(event) => {
-                  const checked = event.currentTarget.checked;
-                  setSelection((previous) => checked
-                    ? [...previous, { entry, path }]
-                    : previous.filter((item) => item.path !== path));
-                }}
-              />
-            ) : <span className="w-3 shrink-0" />
-          ) : null}
+          {selectable && (
+            <input type="checkbox" className="peer sr-only" aria-label={`Select ${entry.name}`}
+              checked={selected} onChange={() => selectRow(item, undefined, true)} />
+          )}
           {isDir ? (
             <button
               type="button"
-              className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              data-select-row
+              className={cn(fileTreeSlot, "flex h-(--file-tree-slot) items-center justify-center rounded-md border-0 p-0 text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring")}
               aria-label={isOpen ? `Collapse ${entry.name}` : `Expand ${entry.name}`}
-              title={isOpen ? `Collapse ${entry.name}` : `Expand ${entry.name}`}
               onClick={() => toggleExpand(path)}
             >
               <Icon
                 name="ChevronRight"
-                className={cn("size-4 transition-transform", isOpen && "rotate-90")}
+                className={cn("size-3.5 transition-transform", isOpen && "rotate-90")}
               />
             </button>
           ) : (
-            <span className="size-6 shrink-0" />
+            <span aria-hidden="true" className={fileTreeSlot} />
           )}
-          <div className="flex min-w-0 flex-1 items-center gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-1 rounded-sm peer-focus-visible:ring-1 peer-focus-visible:ring-ring">
           <button
             type="button"
-            className="flex min-w-0 items-center gap-2 rounded-sm text-left text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            data-select-row
+            aria-label={entry.name}
+            className={cn(fileTreeName, "rounded-sm text-left pointer-coarse:min-h-9 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring")}
             onClick={() => {
-              if (isDir) navigate(path);
+              if (isDir) toggleExpand(path);
               else if (!onCompare?.(path, entry)) openFile(path, entry.name);
             }}
-            title={isDir ? `Open ${entry.name}` : onCompare && mapped ? `Compare ${entry.name}` : `Edit ${entry.name}`}
+            aria-expanded={isDir ? isOpen : undefined}
+            title={isDir ? `${isOpen ? "Collapse" : "Expand"} ${entry.name}` : onCompare && mapped ? `Compare ${entry.name}` : `Edit ${entry.name}`}
           >
-            {entry.kind === "file" && entry.size > 0 && entry.size <= PHP_ICON_READ_BYTES && isPhpFile(entry.name)
-              ? <RemotePhpIcon entry={entry} path={path} readSource={readPhpSource} />
-              : <FileTypeIcon kind={entry.kind} name={entry.name} />}
-            <span className="truncate">{entry.name}</span>
+            <FileTreeIcon>
+              {entry.kind === "file" && entry.size > 0 && entry.size <= PHP_ICON_READ_BYTES && isPhpFile(entry.name)
+                ? <RemotePhpIcon entry={entry} path={path} readSource={readPhpSource} />
+                : <FileTypeIcon kind={entry.kind} name={entry.name} />}
+            </FileTreeIcon>
+            <span className="truncate">{selectable ? highlightFileName(entry.name, searchPattern) : entry.name}</span>
           </button>
-          <ComparisonDot name={entry.name} status={status} onCheck={match?.mapping.localRoot !== undefined && onCheckStatus !== undefined ? () => onCheckStatus(path) : undefined} />
+          <ComparisonDot name={entry.name} status={status} checkSelection={checkSelection}
+            onCheck={onCheckStatuses === undefined ? undefined : checkSelection ? refreshSelection : () => onCheckStatuses([path])} />
           </div>
-          <span className="hidden w-20 shrink-0 text-right font-mono text-[11px] tabular-nums text-muted-foreground @sm:block">
+          <span className="hidden w-16 shrink-0 text-right font-mono text-[11px] tabular-nums text-muted-foreground @sm:block">
             {isDir ? "" : formatBytes(entry.size)}
           </span>
-          <span className="hidden w-24 shrink-0 text-right text-[11px] tabular-nums text-muted-foreground @lg:block">
+          <span className="hidden w-24 shrink-0 whitespace-nowrap text-right text-[11px] tabular-nums text-muted-foreground @lg:block">
             {formatMtime(entry.mtimeMs)}
           </span>
-          <Button type="button" variant="ghost" size="icon" className="size-9 shrink-0 @lg:pointer-fine:hidden" aria-label={`Actions for ${entry.name}`} aria-haspopup="dialog" onClick={() => showActions({ entry, path })}>
+          <Button type="button" variant="ghost" size="icon" className="size-5 shrink-0 pointer-coarse:size-9 @lg:pointer-fine:hidden" aria-label={`Actions for ${entry.name}`} aria-haspopup="dialog" onClick={() => showActions({ entry, path })}>
             <Icon name="MoreHorizontal" aria-hidden="true" />
           </Button>
-          <div className="hidden w-14 shrink-0 items-center justify-end gap-0.5 @lg:pointer-fine:flex">
+          <div className="hidden w-11 shrink-0 items-center justify-end gap-0.5 @lg:pointer-fine:flex">
             {depth === 0 ? (
               <>
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="size-6 text-muted-foreground/70 hover:text-foreground"
+                  className="size-5 text-muted-foreground/70 hover:text-foreground"
                   aria-label={`Rename "${entry.name}"`}
                   title={`Rename ${entry.name}`}
                   onClick={() => {
@@ -842,7 +869,7 @@ export function RemoteBrowser({
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="size-6 text-muted-foreground/70 hover:text-destructive"
+                  className="size-5 text-muted-foreground/70 hover:text-destructive"
                   aria-label={`Delete "${entry.name}"`}
                   title={`Delete ${entry.name}`}
                   onClick={() => requestDelete({ entry, path })}
@@ -860,7 +887,7 @@ export function RemoteBrowser({
           <li
             key={`${path}:loading`}
             className="flex items-center gap-1.5 py-2 pr-3 text-xs text-muted-foreground"
-            style={{ paddingLeft: 8 + (depth + 1) * 14 }}
+            style={fileTreeRowStyle(depth + 2)}
           >
             <Icon name="Spinner" className="size-3 animate-spin" />
             Loading {path}…
@@ -871,7 +898,7 @@ export function RemoteBrowser({
           <li
             key={`${path}:error`}
             className="py-2 pr-3 text-xs text-destructive"
-            style={{ paddingLeft: 8 + (depth + 1) * 14 }}
+            style={fileTreeRowStyle(depth + 2)}
           >
             {child.error}
           </li>,
@@ -881,7 +908,7 @@ export function RemoteBrowser({
           <li
             key={`${path}:empty`}
             className="py-2 pr-3 text-xs italic text-muted-foreground"
-            style={{ paddingLeft: 8 + (depth + 1) * 14 }}
+            style={fileTreeRowStyle(depth + 2)}
           >
             Empty
           </li>,
@@ -892,163 +919,90 @@ export function RemoteBrowser({
     }
   };
   if (currentEntries !== null) buildRows(currentEntries, cwd, 0);
+  const search = createFileNameSearch({
+    rows: selectableRows, name: ({ entry }) => entry.name, query, setQuery, activePath, tree, select: selectRow,
+  });
+
+  useEffect(() => {
+    const path = pendingParent.current;
+    if (path === null) return;
+    const item = selectableRows.find((entry) => entry.path === path);
+    if (item === undefined) return;
+    pendingParent.current = null;
+    selectionAnchor.current = item.path;
+    activePath.current = item.path;
+    setSelection([item]);
+    revealTreeRow(tree.current, item.path);
+  });
+
+  if (!config.connected) {
+    return null; // the page renders the pick-a-mount hint instead
+  }
 
   return (
-    <div className="@container flex h-full min-h-0 flex-col bg-background">
-      {/* Explorer-style address bar: crumbs by default, edits in place on
-          click. The filter/refresh tools sit on their own row below. */}
-      <div className="border-b border-border/70 bg-card/30">
-        <form className="flex items-center gap-1.5 px-3 py-1.5" onSubmit={submitPath}>
-          {pathEditing ? (
-            <>
-              <Input
-                autoFocus
-                value={pathDraft}
-                onChange={(event) => {
-                  setPathDraft(event.target.value);
-                  setPathError(null);
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === "Escape") {
-                    event.preventDefault();
-                    cancelEditingPath();
-                  }
-                }}
-                placeholder="Type a path and press Enter"
-                aria-label="Go to path"
-                aria-invalid={pathError !== null}
-                spellCheck={false}
-                className="h-9 min-w-0 text-base @lg:h-7 @lg:text-xs"
-              />
-              <Button
-                type="submit"
-                variant="outline"
-                size="sm"
-                className="h-9 shrink-0 px-2 text-xs @lg:h-7"
-              >
-                Go
+    <div {...refreshShortcut} onClickCapture={(event) => focusFileTree(event, tree.current)} className="@container flex h-full min-h-0 flex-col bg-background">
+      <div className="flex shrink-0 items-center gap-1 border-b border-border/70 bg-card/30 p-1">
+        <div className="flex min-w-0 flex-1 items-center gap-1">
+          <nav aria-label="Server path" className="flex h-6 min-w-0 flex-1 items-center overflow-hidden rounded-md border border-input/80 bg-background/60 px-0.5 pointer-coarse:h-9">
+            <Button variant="ghost" size="sm" className="h-5 shrink-0 gap-0.5 px-1 text-xs pointer-coarse:h-8"
+              onClick={() => navigate("")} aria-label="Mount root"
+              aria-current={cwd === "" ? "location" : undefined}>
+              <Icon name="Terminal" className="mr-1 size-3.5" />
+              <span className={cn("truncate @lg:max-w-24", cwd === "" ? "max-w-32" : "hidden @lg:block")}>{mount}</span>
+            </Button>
+            {crumbs.length > 1 && (
+              <Button type="button" variant="ghost" size="icon" className="size-5 shrink-0 pointer-coarse:size-8 @lg:hidden"
+                aria-label="Go to parent folder" title={parentRel(cwd)} onClick={() => navigate(parentRel(cwd))}>
+                <Icon name="ArrowUp" aria-hidden="true" />
               </Button>
-              <Button type="button" variant="ghost" size="icon" className="size-9 shrink-0 @lg:size-7" aria-label="Cancel path editing" onClick={cancelEditingPath}>
-                <Icon name="X" aria-hidden="true" />
-              </Button>
-            </>
-          ) : (
-            <>
-              <div
-                className="flex h-9 min-w-0 flex-1 cursor-text items-center gap-1 overflow-hidden rounded-md border border-input/80 bg-background/60 px-1 @lg:h-7"
-                onClick={startEditingPath}
-                title="Click to type a path"
-              >
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  type="button"
-                  className={cn("h-8 shrink-0 px-1.5 text-xs @lg:h-6", cwd === "" && "text-foreground")}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    navigate("");
-                  }}
-                  aria-label="Mount root"
-                >
-                  <Icon name="Terminal" className="mr-1 size-3.5" />
-                  <span className={cn("truncate @lg:max-w-24", cwd === "" ? "max-w-32" : "hidden @lg:block")}>{mount}</span>
-                </Button>
-                {crumbs.length > 1 ? (
-                  <Button type="button" variant="ghost" size="icon" className="size-8 shrink-0 @lg:hidden" aria-label="Go to parent folder" title={parentRel(cwd)} onClick={(event) => {
-                    event.stopPropagation();
-                    navigate(parentRel(cwd));
-                  }}>
-                    <Icon name="ArrowUp" aria-hidden="true" />
-                  </Button>
-                ) : null}
-                {crumbs.map((segment, index) => {
-                  const path = crumbs.slice(0, index + 1).join("/");
-                  const last = index === crumbs.length - 1;
-                  return (
-                    <span key={path} className={cn("min-w-0 items-center", last ? "flex" : "hidden @lg:flex")}>
-                      <Icon name="ChevronRight" className="hidden size-3 shrink-0 text-muted-foreground @lg:block" />
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        type="button"
-                        className={cn("h-8 min-w-0 px-1.5 text-xs @lg:h-6", last && "text-foreground")}
-                        aria-current={last ? "location" : undefined}
-                        title={segment}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          navigate(path);
-                        }}
-                      >
-                        <span className="max-w-32 truncate">{segment}</span>
-                      </Button>
-                    </span>
-                  );
-                })}
-              </div>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className="size-9 shrink-0 @lg:size-7"
-                aria-label="Edit path"
-                title="Type a path"
-                onClick={(event) => {
-                  event.preventDefault();
-                  startEditingPath();
-                }}
-              >
-                <Icon name="EditFile" aria-hidden="true" />
-              </Button>
-            </>
-          )}
-        </form>
-        {pathError === null ? null : (
-          <p className="px-3 pb-1.5 text-xs text-destructive">{pathError}</p>
-        )}
-        <div className="flex items-center gap-1.5 px-3 pb-1.5">
-          <div className="relative min-w-0 flex-1">
-            <Input
-              value={filter}
-              onChange={(event) => setFilter(event.target.value)}
-              placeholder="Filter this folder"
-              aria-label="Filter by name"
-              className="h-9 pr-7 text-base @lg:h-7 @lg:text-xs"
-            />
-            {filter === "" ? null : (
-              <button
-                type="button"
-                aria-label="Clear filter"
-                title="Clear filter"
-                className="absolute right-1 top-1/2 flex size-5 -translate-y-1/2 items-center justify-center rounded text-muted-foreground hover:bg-state-hover hover:text-foreground"
-                onClick={() => setFilter("")}
-              >
-                <Icon name="X" className="size-3" />
-              </button>
             )}
-          </div>
-          {filterQuery === "" ? null : (
-            <span
-              className="shrink-0 text-[11px] tabular-nums text-muted-foreground"
-              aria-live="polite"
-            >
-              {visibleMatchCount} {visibleMatchCount === 1 ? "match" : "matches"}
-            </span>
-          )}
+            {crumbs.map((segment, index) => {
+              const path = crumbs.slice(0, index + 1).join("/");
+              const last = index === crumbs.length - 1;
+              return (
+                <span key={path} className={cn("min-w-0 items-center", last ? "flex" : "hidden @lg:flex")}>
+                  <Icon name="ChevronRight" className="hidden size-3 shrink-0 text-muted-foreground @lg:block" />
+                  <Button variant="ghost" size="sm" className="h-5 min-w-0 gap-0.5 px-1 text-xs pointer-coarse:h-8"
+                    aria-current={last ? "location" : undefined} title={segment}
+                    onClick={() => last ? setPathPickerOpen(true) : navigate(path)}>
+                    <span className="max-w-32 truncate">{segment}</span>
+                  </Button>
+                </span>
+              );
+            })}
+          </nav>
+          <Button type="button" variant="ghost" size="icon" className="size-6 shrink-0 pointer-coarse:size-9"
+            aria-label="Edit path" title="Go to server folder" aria-haspopup="dialog" onClick={() => setPathPickerOpen(true)}>
+            <Icon name="FolderOpen" aria-hidden="true" />
+          </Button>
+        </div>
+        <div className="flex min-w-0 items-center gap-1 has-[input]:flex-1">
+          <FileNameSearch {...search} switchTree={switchTree} />
           <Button
             variant="ghost"
             size="icon"
-            className="size-7 text-muted-foreground hover:text-foreground"
+            className="size-6 shrink-0 text-muted-foreground hover:text-foreground pointer-coarse:size-9"
             aria-label="Reload"
             title="Reload"
             onClick={invalidate}
           >
             <Icon name="RotateCcw" className="size-3.5" />
           </Button>
-          <Button type="button" variant="ghost" size="icon" className="size-9 shrink-0 @lg:pointer-fine:hidden" aria-label="Folder actions" aria-haspopup="dialog" onClick={() => showActions(null)}>
+          <Button type="button" variant="ghost" size="icon" className="size-6 shrink-0 pointer-coarse:size-9 @lg:pointer-fine:hidden" aria-label="Folder actions" aria-haspopup="dialog" onClick={() => showActions(null)}>
             <Icon name="MoreHorizontal" aria-hidden="true" />
           </Button>
         </div>
       </div>
+
+      {pathPickerOpen && (
+        <FolderPathDialog side="server" initialPath={cwd} rootName={mount}
+          parsePath={(value) => parsePathInput(value, config.root ?? "/")} readFolders={readPathFolders}
+          onClose={() => setPathPickerOpen(false)} onChoose={(path, listing) => {
+            cache.current.set(path, listing);
+            navigate(path);
+            setPathPickerOpen(false);
+          }} />
+      )}
 
       {/* Listing — right-click anywhere (rows, headers, empty space) opens
           the create menu: new file / new folder. Right-clicking a folder
@@ -1056,7 +1010,21 @@ export function RemoteBrowser({
       <ContextMenu>
         <ContextMenuTrigger asChild>
           <div
-            className="min-h-0 flex-1 overflow-y-auto p-2"
+            ref={tree} tabIndex={0} role="group" aria-label="Server file tree"
+            className="min-h-0 flex-1 overflow-y-auto p-1 focus:outline-none focus:ring-1 focus:ring-inset focus:ring-blue-500/50"
+            onKeyDown={(event) => navigateFileTree(event, {
+              rows: selectableRows, currentPath: activePath.current, expanded,
+              isFolder: ({ entry }) => entry.kind === "dir",
+              toggleFolder: ({ path }) => toggleExpand(path),
+              select: selectRow,
+              revealParent: () => {
+                if (cwd === "") return;
+                pendingParent.current = cwd;
+                setQuery("");
+                navigate(parentRel(cwd));
+              },
+              switchTree, search,
+            })}
             onContextMenuCapture={() => setContextEntry(null)}
             onPointerDownCapture={(event) => {
               if (event.pointerType !== "mouse") setContextEntry(null);
@@ -1081,31 +1049,19 @@ export function RemoteBrowser({
                 title="Empty directory"
                 description="This folder has no files or folders."
               />
-            ) : currentEntries !== null && listingRows.length === 0 ? (
-              <EmptyState
-                icon="FolderOpen"
-                title={`No matches for "${filter}"`}
-                description="Try a different name, or reset the filter to see everything again."
-                action={
-                  <Button variant="outline" size="sm" onClick={() => setFilter("")}>
-                    Reset filter
-                  </Button>
-                }
-              />
             ) : (
               <>
-                <ul className="divide-y divide-border/60 overflow-hidden rounded-lg border border-border/80 bg-card">
-                  <li className="flex items-center gap-2 border-b border-border/60 bg-muted/40 px-3 py-1.5 text-[11px] font-medium text-muted-foreground">
-                    {canCopyToLocal ? <span className="w-3 shrink-0" aria-hidden /> : null}
-                    <span className="size-6 shrink-0" />
+                <ul className={cn(fileTreeColumns, "overflow-x-auto divide-y divide-border/60 rounded-lg border border-border/80 bg-card @sm:[--file-tree-row-content:12rem] @lg:[--file-tree-row-content:18rem]")}>
+                  <li className="flex min-h-[22px] items-center gap-1 border-b border-border/60 bg-muted/40 px-1 pointer-coarse:min-h-9 text-[11px] font-medium text-muted-foreground">
+                    <span aria-hidden="true" className={fileTreeSlot} />
                     {(["name", "size", "mtimeMs"] as const).map((key) => (
                       <button
                         key={key}
                         type="button"
                         className={cn(
-                          "rounded-sm font-medium transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                          "rounded-sm font-medium transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-8",
                           key === "name" && "flex min-w-0 flex-1 items-center gap-1 text-left",
-                          key === "size" && "hidden w-20 shrink-0 text-right @sm:block",
+                          key === "size" && "hidden w-16 shrink-0 text-right @sm:block",
                           key === "mtimeMs" && "hidden w-24 shrink-0 text-right @lg:block",
                           sortKey === key && "text-foreground",
                         )}
@@ -1116,7 +1072,7 @@ export function RemoteBrowser({
                         {sortKey === key ? (sortDir === "asc" ? " ↑" : " ↓") : null}
                       </button>
                     ))}
-                    <span className="w-9 shrink-0 @lg:pointer-fine:w-14" aria-hidden />
+                    <span className="w-5 shrink-0 pointer-coarse:w-9 @lg:pointer-fine:w-11" aria-hidden />
                   </li>
                   {listingRows}
                 </ul>
@@ -1130,14 +1086,14 @@ export function RemoteBrowser({
           </div>
         </ContextMenuTrigger>
         <ContextMenuContent>
-          {actions.map(({ label, run }) => <ContextMenuItem key={label} onSelect={run}>{label}</ContextMenuItem>)}
+          {actions.map(({ label, run, disabled }) => <ContextMenuItem key={label} onSelect={run} disabled={disabled}>{label}</ContextMenuItem>)}
         </ContextMenuContent>
       </ContextMenu>
 
-      {canCopyToLocal ? (
-        <div className="flex items-center justify-between gap-2 border-t border-border/70 px-3 py-1.5">
+      {canCopyToLocal && selection.length > 0 ? (
+        <div className="flex shrink-0 items-center justify-between gap-1 border-t border-border/70 px-2 py-0.5">
           <span className="text-xs text-muted-foreground" aria-live="polite">{selection.length} selected</span>
-          <Button variant="outline" size="sm" className="h-7 text-xs" disabled={copying || selection.length === 0} onClick={() => void copySelection()}>
+          <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={copying} onClick={() => void copySelection()}>
             {copying ? "Copying…" : "Copy to local folder"}
           </Button>
         </div>
@@ -1149,8 +1105,8 @@ export function RemoteBrowser({
             <DialogTitle className="break-all pr-8">{contextEntry?.entry.name ?? "Folder actions"}</DialogTitle>
           </DialogHeader>
           <div className="grid gap-1">
-            {actions.map(({ label, run }) => (
-              <Button key={label} type="button" variant="ghost" className="h-10 justify-start px-2" onClick={() => {
+            {actions.map(({ label, run, disabled }) => (
+              <Button key={label} type="button" variant="ghost" className="h-10 justify-start px-2" disabled={disabled} onClick={() => {
                 setActionsOpen(false);
                 run();
               }}>{label}</Button>

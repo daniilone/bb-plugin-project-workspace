@@ -117,6 +117,8 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
   const reload = () => {
     setDraft(null);
     setActionError(null);
+    setLocal({ kind: "loading" });
+    setRemote({ kind: "loading" });
     setRefresh((value) => value + 1);
   };
 

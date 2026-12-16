@@ -16,6 +16,45 @@ function resolveEntry(root: string, path: string) {
   return join(root, ...parts);
 }
 
+export async function listProjectDirectory(cwd: string, path: string, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const root = await realpath(cwd);
+  const requested = path === "" ? root : resolveEntry(root, path);
+  const directory = await realpath(requested);
+  if (relative(requested, directory) !== "") {
+    throw new Error("Linked folders cannot be opened in the project tree.");
+  }
+  const listing = await readdir(directory, { withFileTypes: true });
+  const entries: Array<{ name: string; kind: "directory" | "file"; size?: number; gitRepository?: boolean }> = [];
+  const batchSize = 32;
+  for (let offset = 0; offset < listing.length; offset += batchSize) {
+    signal.throwIfAborted();
+    const batch = await Promise.all(listing.slice(offset, offset + batchSize).map(async (entry) => {
+      if (entry.isDirectory()) {
+        const marker = await lstat(join(directory, entry.name, ".git")).catch(() => null);
+        return {
+          name: entry.name, kind: "directory" as const,
+          ...(marker?.isDirectory() || marker?.isFile() ? { gitRepository: true } : {}),
+        };
+      }
+      if (!entry.isFile()) return null;
+      let stat;
+      try {
+        stat = await lstat(join(directory, entry.name));
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code === "ENOENT") return null;
+        return { name: entry.name, kind: "file" as const };
+      }
+      return stat.isFile() ? { name: entry.name, kind: "file" as const, size: stat.size } : null;
+    }));
+    for (const entry of batch) {
+      if (entry !== null) entries.push(entry);
+    }
+  }
+  signal.throwIfAborted();
+  return { directory, entries };
+}
+
 async function copyEntry(source: string, target: string, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
   const stat = await lstat(source);

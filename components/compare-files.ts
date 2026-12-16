@@ -1,12 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { MAX_COMPARE_BYTES, type FolderMapping, type FsEntry } from "../contract";
-import { downloadUrl, listLocalDirectory, lookupLocalDirectory, type LocalEntry, type LocalFolderHandle, type LocalFileHandle } from "./local-files";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { FolderMapping, FsEntry } from "../contract";
+import { listLocalDirectory, lookupLocalDirectory, type LocalFolderHandle } from "./local-files";
 import { mappingPath, mappingRelative } from "./project-folders";
 import { baseName, errorMessage, joinRel, parentRel } from "./utils";
 
 export type ComparisonStatus = "same" | "changed" | "local" | "server" | "pending" | "unknown" | "excluded";
 export const comparisonLabels: Record<ComparisonStatus, string> = {
-  same: "Identical",
+  same: "Same size",
   changed: "Different",
   local: "Local only",
   server: "Server only",
@@ -26,6 +26,7 @@ export const comparisonColors: Record<Exclude<ComparisonStatus, "excluded">, str
 export type RemoteListing = { entries: FsEntry[]; truncated: boolean };
 export type ReadRemoteFolder = (path: string) => Promise<RemoteListing>;
 export type MappingMatch = { mapping: FolderMapping; relative: string };
+export type VisibleComparisonEntry = { path: string; file: boolean };
 const noResults: ReadonlyMap<string, ComparisonStatus> = new Map();
 
 type RepositoryMapping = FolderMapping & { checkoutLocalRoot?: string; checkoutRemoteRoot?: string };
@@ -83,6 +84,15 @@ export function isExcluded({ mapping, relative }: MappingMatch): boolean {
   return nearest(mapping.comparisonExcludes ?? []) > nearest(mapping.comparisonIncludes ?? []);
 }
 
+function isExcludedFromIndex(match: MappingMatch, mappings: readonly FolderMapping[]): boolean {
+  if (isExcluded(match)) return true;
+  const { mapping, relative } = match;
+  const remote = matchMapping(mappings, "remote", mappingPath(mapping.remoteRoot, relative));
+  const local = mapping.localRoot === undefined ? undefined
+    : matchMapping(mappings, "local", mappingPath(mapping.localRoot, relative));
+  return (remote !== undefined && isExcluded(remote)) || (local !== undefined && isExcluded(local));
+}
+
 export function setComparisonExcluded(mapping: FolderMapping, relative: string, excluded: boolean): FolderMapping {
   const comparisonExcludes = (mapping.comparisonExcludes ?? []).filter((path) => path !== relative);
   const comparisonIncludes = (mapping.comparisonIncludes ?? []).filter((path) =>
@@ -115,38 +125,56 @@ function limitReads(max: number) {
 }
 
 function createComparison(
-  pluginId: string,
-  mount: string,
   localRoot: LocalFolderHandle,
+  mappings: readonly FolderMapping[],
   remoteRead: ReadRemoteFolder,
   signal: AbortSignal,
   run: ReturnType<typeof limitReads>,
   exhaustive: boolean,
   results: Map<string, ComparisonStatus>,
 ) {
-  function memo<T>(read: (path: string) => Promise<T>) {
+  function memo<T>(read: (directory: MappingMatch) => Promise<T>) {
     const reads = new Map<string, Promise<T>>();
-    return (path: string) => {
-      let result = reads.get(path);
+    return (directory: MappingMatch) => {
+      const key = comparisonKey(directory);
+      let result = reads.get(key);
       if (result === undefined) {
         result = run(() => {
           signal.throwIfAborted();
-          return read(path);
+          return read(directory);
         });
-        reads.set(path, result);
+        reads.set(key, result);
       }
       return result;
     };
   }
 
-  const localDirectory = memo(async (path): Promise<Map<string, LocalEntry> | null> => {
-    const directory = await lookupLocalDirectory(localRoot, path);
-    return directory === null ? null : new Map((await listLocalDirectory(directory)).map((entry) => [entry.handle.name, entry]));
+  const excluded = (match: MappingMatch) => isExcludedFromIndex(match, mappings);
+  function index<T>(directory: MappingMatch, entries: T[], name: (entry: T) => string) {
+    const indexed = new Map<string, T>();
+    const skipped = new Set<string>();
+    for (const entry of entries) {
+      const key = name(entry);
+      if (excluded({ mapping: directory.mapping, relative: joinRel(directory.relative, key) })) skipped.add(key);
+      else indexed.set(key, entry);
+    }
+    const includes = (directory.mapping.comparisonIncludes ?? []).filter((path) => {
+      const descendant = mappingRelative(directory.relative, path);
+      if (descendant === null) return false;
+      const separator = descendant.indexOf("/");
+      return separator !== -1 && skipped.has(descendant.slice(0, separator));
+    });
+    return { entries: indexed, includes };
+  }
+
+  const localDirectory = memo(async (match) => {
+    const directory = await lookupLocalDirectory(localRoot, mappingPath(match.mapping.localRoot ?? "", match.relative));
+    return directory === null ? null : index(match, await listLocalDirectory(directory), (entry) => entry.handle.name);
   });
-  const remoteDirectory = memo(async (path) => {
+  const remoteDirectory = memo(async (match) => {
     try {
-      const result = await remoteRead(path);
-      return { entries: new Map(result.entries.map((entry) => [entry.name, entry])), truncated: result.truncated };
+      const result = await remoteRead(mappingPath(match.mapping.remoteRoot, match.relative));
+      return { ...index(match, result.entries, (entry) => entry.name), truncated: result.truncated };
     } catch (cause) {
       if (errorMessage(cause).endsWith(": not found")) return null;
       throw cause;
@@ -154,41 +182,23 @@ function createComparison(
   });
   const difference = new Map<string, Promise<ComparisonStatus>>();
 
-  async function compareFile(local: LocalFileHandle, path: string, size: number): Promise<ComparisonStatus> {
-    const file = await local.getFile();
-    if (file.size !== size) return "changed";
-    if (file.size > MAX_COMPARE_BYTES || !crypto.subtle) return "unknown";
-    const response = await fetch(downloadUrl(pluginId, mount, path, true), { signal });
-    if (!response.ok) return "unknown";
-    const data = await response.json() as { size: number; digest: string };
-    if (file.size !== data.size) return "changed";
-    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", await file.arrayBuffer()));
-    const hex = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
-    return hex === data.digest ? "same" : "changed";
-  }
-
   async function recordMissingChildren(match: MappingMatch, side: "local" | "server") {
     if (!exhaustive || signal.aborted) return;
-    const root = side === "local" ? match.mapping.localRoot ?? "" : match.mapping.remoteRoot;
-    const path = mappingPath(root, match.relative);
-    const entries = side === "local"
-      ? await localDirectory(path).catch(() => null)
-      : await remoteDirectory(path).then((listing) => listing?.entries).catch(() => null);
-    if (entries == null) return;
-    for (const [name, entry] of entries) {
+    const listing = side === "local"
+      ? await localDirectory(match).catch(() => null)
+      : await remoteDirectory(match).catch(() => null);
+    if (listing === null) return;
+    for (const [name, entry] of listing.entries) {
       const relative = joinRel(match.relative, name);
       const child = { mapping: match.mapping, relative };
-      const excluded = isExcluded(child);
-      if (!excluded) results.set(comparisonKey(child), side);
-      if ((entry.kind === "dir" || entry.kind === "directory") && (!excluded ||
-        match.mapping.comparisonIncludes?.some((included) => mappingRelative(relative, included) !== null))) {
-        await recordMissingChildren(child, side);
-      }
+      results.set(comparisonKey(child), side);
+      if (entry.kind === "dir" || entry.kind === "directory") await recordMissingChildren(child, side);
     }
+    for (const relative of listing.includes) await compare({ mapping: match.mapping, relative });
   }
 
-  async function compareDirectory(match: MappingMatch, localPath: string, remotePath: string): Promise<ComparisonStatus> {
-    const [local, remote] = await Promise.all([localDirectory(localPath), remoteDirectory(remotePath)]);
+  async function compareDirectory(match: MappingMatch): Promise<ComparisonStatus> {
+    const [local, remote] = await Promise.all([localDirectory(match), remoteDirectory(match)]);
     if (local === null && remote === null) return "unknown";
     if (local === null || remote === null) {
       const side = local === null ? "server" : "local";
@@ -197,32 +207,25 @@ function createComparison(
     }
     let changed = false;
     let incomplete = remote.truncated;
-    for (const name of new Set([...remote.entries.keys(), ...local.keys()])) {
+    const paths = [...new Set([...remote.entries.keys(), ...local.entries.keys()])].map((name) => joinRel(match.relative, name));
+    for (const relative of new Set([...paths, ...local.includes, ...remote.includes])) {
       if (signal.aborted) return "unknown";
-      const relative = joinRel(match.relative, name);
-      const entry = { mapping: match.mapping, relative };
-      const candidates = isExcluded(entry)
-        ? (match.mapping.comparisonIncludes ?? []).filter((path) => path !== relative && mappingRelative(relative, path) !== null)
-        : [relative];
-      for (const path of candidates) {
-        const status = await compare({ mapping: match.mapping, relative: path });
-        if (status === "local" || status === "server" || status === "changed") {
-          if (!exhaustive) return "changed";
-          changed = true;
-        } else if (status !== "same" && status !== "excluded") incomplete = true;
-      }
+      const status = await compare({ mapping: match.mapping, relative });
+      if (status === "local" || status === "server" || status === "changed") {
+        if (!exhaustive) return "changed";
+        changed = true;
+      } else if (status !== "same" && status !== "excluded") incomplete = true;
     }
     return changed ? "changed" : incomplete ? "unknown" : "same";
   }
 
   async function check(match: MappingMatch): Promise<ComparisonStatus> {
-    const localPath = mappingPath(match.mapping.localRoot ?? "", match.relative);
-    const remotePath = mappingPath(match.mapping.remoteRoot, match.relative);
-    if (match.relative === "") return compareDirectory(match, localPath, remotePath);
+    if (match.relative === "") return compareDirectory(match);
 
-    const [localParent, remoteParent] = await Promise.all([localDirectory(parentRel(localPath)), remoteDirectory(parentRel(remotePath))]);
+    const parent = { mapping: match.mapping, relative: parentRel(match.relative) };
+    const [localParent, remoteParent] = await Promise.all([localDirectory(parent), remoteDirectory(parent)]);
     const name = baseName(match.relative);
-    const local = localParent?.get(name);
+    const local = localParent?.entries.get(name);
     const remote = remoteParent?.entries.get(name);
     if (local === undefined) {
       if (remote?.kind === "dir") await recordMissingChildren(match, "server");
@@ -233,9 +236,13 @@ function createComparison(
       if (local.kind === "directory") await recordMissingChildren(match, "local");
       return "local";
     }
-    if (local.kind === "directory" && remote.kind === "dir") return compareDirectory(match, localPath, remotePath);
+    if (local.kind === "directory" && remote.kind === "dir") return compareDirectory(match);
     if (local.kind === "file" && remote.kind === "file") {
-      return run(() => signal.aborted ? Promise.resolve("unknown") : compareFile(local.handle, remotePath, remote.size));
+      const localSize = local.handle.size ?? await run(async () => {
+        signal.throwIfAborted();
+        return (await local.handle.getFile()).size;
+      });
+      return localSize === remote.size ? "same" : "changed";
     }
     return remote.kind === "dir" || remote.kind === "file" ? "changed" : "unknown";
   }
@@ -244,7 +251,7 @@ function createComparison(
     const key = comparisonKey(match);
     let result = difference.get(key);
     if (result === undefined) {
-      result = isExcluded(match) ? Promise.resolve("excluded") : check(match).catch(() => "unknown" as const);
+      result = excluded(match) ? Promise.resolve("excluded") : check(match).catch(() => "unknown" as const);
       result = result.then((status) => {
         results.set(key, status);
         return status;
@@ -258,17 +265,18 @@ function createComparison(
 }
 
 export function useMappedComparison({
-  pluginId, mount, localRoot, localPaths, remotePaths, mappings, remoteRead,
+  mount, localRoot, localEntries, remoteEntries, mappings, remoteRead, refreshVersion, active,
 }: {
-  pluginId: string;
   mount: string | undefined;
   localRoot: LocalFolderHandle | null;
-  localPaths: readonly string[];
-  remotePaths: readonly string[];
+  localEntries: readonly VisibleComparisonEntry[];
+  remoteEntries: readonly VisibleComparisonEntry[];
   mappings: readonly FolderMapping[];
   remoteRead: ReadRemoteFolder;
+  refreshVersion: number;
+  active: boolean;
 }) {
-  const scope = useMemo(() => ({ pluginId, mount, localRoot, mappings, remoteRead }), [pluginId, mount, localRoot, mappings, remoteRead]);
+  const scope = useMemo(() => ({ mount, localRoot, mappings, remoteRead, refreshVersion }), [mount, localRoot, mappings, remoteRead, refreshVersion]);
   const [comparison, setComparison] = useState<{ scope: typeof scope; results: ReadonlyMap<string, ComparisonStatus> }>();
   const results = comparison?.scope === scope ? comparison.results : noResults;
   const [checkingAll, setCheckingAll] = useState(false);
@@ -295,22 +303,22 @@ export function useMappedComparison({
   const statuses = useMemo(() => {
     const visible = { local: new Map<string, ComparisonStatus>(), remote: new Map<string, ComparisonStatus>() };
     for (const side of ["local", "remote"] as const) {
-      for (const path of side === "local" ? localPaths : remotePaths) {
+      for (const { path } of side === "local" ? localEntries : remoteEntries) {
         const match = matchMapping(mappings, side, path);
-        if (match?.mapping.localRoot === undefined) continue;
-        const status = isExcluded(match) ? "excluded" : results.get(comparisonKey(match)) ?? "unknown";
-        visible[side].set(path, status);
+        if (match === undefined) continue;
+        if (isExcludedFromIndex(match, mappings)) visible[side].set(path, "excluded");
+        else if (match.mapping.localRoot !== undefined) visible[side].set(path, results.get(comparisonKey(match)) ?? "unknown");
       }
     }
     return visible;
-  }, [localPaths, remotePaths, mappings, results]);
+  }, [localEntries, remoteEntries, mappings, results]);
 
-  async function check(matches: readonly MappingMatch[], all: boolean, visible: readonly MappingMatch[] = []) {
+  const check = useCallback(async (matches: readonly MappingMatch[], all: boolean) => {
     const current = session.current;
-    if (current?.scope !== scope || localRoot === null || mount === undefined || (all && current.checkingAll)) return;
+    if (matches.length === 0 || current?.scope !== scope || localRoot === null || mount === undefined || (all && current.checkingAll)) return;
     const { controller, run, latest } = current;
     const version = ++current.sequence;
-    const pending = [...matches, ...visible].map(comparisonKey);
+    const pending = new Set(matches.map(comparisonKey));
     for (const key of pending) latest.set(key, version);
     setComparison((previous) => {
       const next = new Map(previous?.scope === scope ? previous.results : noResults);
@@ -323,16 +331,19 @@ export function useMappedComparison({
     }
 
     const completed = new Map<string, ComparisonStatus>();
-    const compare = createComparison(pluginId, mount, localRoot, remoteRead, controller.signal, run, all, completed);
-    // Start with visible rows so their exact statuses are known even when a
-    // parent directory exists on only one side.
-    for (const match of [...visible, ...matches]) {
-      if (controller.signal.aborted) return;
-      await compare(match);
+    const compare = createComparison(localRoot, mappings, remoteRead, controller.signal, run, all, completed);
+    if (all) {
+      // Check visible rows first so their own results exist even under a one-sided folder.
+      for (const match of matches) {
+        if (controller.signal.aborted) return;
+        await compare(match);
+      }
+    } else {
+      await Promise.all(matches.map(compare));
     }
     if (controller.signal.aborted) return;
     for (const key of completed.keys()) {
-      if ((!all && key !== pending[0]) || (latest.get(key) ?? 0) > version) completed.delete(key);
+      if ((!all && !pending.has(key)) || (latest.get(key) ?? 0) > version) completed.delete(key);
       else latest.set(key, version);
     }
     setComparison((previous) => ({
@@ -343,33 +354,51 @@ export function useMappedComparison({
       current.checkingAll = false;
       setCheckingAll(false);
     }
-  }
+  }, [scope, localRoot, mappings, mount, remoteRead]);
 
+  const visibleMatches = useMemo(() => {
+    const matches = new Map<string, { match: MappingMatch; file: boolean }>();
+    for (const side of ["local", "remote"] as const) {
+      for (const { path, file } of side === "local" ? localEntries : remoteEntries) {
+        const match = matchMapping(mappings, side, path);
+        if (match?.mapping.localRoot === undefined || isExcludedFromIndex(match, mappings)) continue;
+        const key = comparisonKey(match);
+        matches.set(key, { match, file: file || matches.get(key)?.file === true });
+      }
+    }
+    return [...matches.values()];
+  }, [localEntries, remoteEntries, mappings]);
+
+  useEffect(() => {
+    if (!active) return;
+    const files = visibleMatches.filter(({ file }) => file).map(({ match }) => match);
+    void check(files, false);
+  }, [active, check, visibleMatches]);
+
+  const checkPaths = (side: "local" | "remote", paths: readonly string[]) => {
+    const matches = paths.flatMap((path) => {
+      const match = matchMapping(mappings, side, path);
+      return match?.mapping.localRoot === undefined || isExcludedFromIndex(match, mappings) ? [] : [match];
+    });
+    void check(matches, false);
+  };
   const ready = mount !== undefined && localRoot !== null;
   return {
     statuses,
     ready,
     checkingAll,
+    checkPaths,
     checkPath(side: "local" | "remote", path: string) {
-      const match = matchMapping(mappings, side, path);
-      if (match?.mapping.localRoot === undefined || isExcluded(match)) return;
-      void check([match], false);
+      checkPaths(side, [path]);
     },
     checkAll() {
       const roots = mappings.filter((mapping) => mapping.localRoot !== undefined).flatMap((mapping) => {
         const root = { mapping, relative: "" };
-        return isExcluded(root)
+        return isExcludedFromIndex(root, mappings)
           ? (mapping.comparisonIncludes ?? []).map((relative) => ({ mapping, relative }))
           : [root];
       });
-      const visible = new Map<string, MappingMatch>();
-      for (const side of ["local", "remote"] as const) {
-        for (const path of side === "local" ? localPaths : remotePaths) {
-          const match = matchMapping(mappings, side, path);
-          if (match?.mapping.localRoot !== undefined && !isExcluded(match)) visible.set(comparisonKey(match), match);
-        }
-      }
-      void check(roots, true, [...visible.values()]);
+      void check([...visibleMatches.map(({ match }) => match), ...roots], true);
     },
   };
 }

@@ -1,7 +1,7 @@
 // SSH connections page: mount list on the left (add/edit/delete/connect), remote file
 // browser on the right. Configuration is stored in the plugin's `configs`
 // setting (JSON); secrets stay server-side.
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import {
   experimental_saveFile,
   experimental_useAppPanel,
@@ -14,6 +14,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { useWorkspaceToast } from "./workspace-toast";
 import type { rpcContract } from "../server";
+import type { workspaceGitContract } from "../lib/git-contract";
 import { type ConfigView, type FsEntry, type ProjectFolders, type SshFsConfig, type TmuxSession, DEFAULT_GROUP, SSHF_CHANGED } from "../contract";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -22,7 +23,8 @@ import { ProjectThreads } from "./project-threads";
 import { ProjectAgents } from "./project-agents";
 import { ProjectAiUsagePage } from "./project-ai-usage";
 import { ProjectGit, type GitFileLocation } from "./project-git";
-import { RepositorySelectors, useProjectRepositories } from "./project-repositories";
+import { useProjectRepositories } from "./project-repositories";
+import { LocalRepositoryControls } from "./local-repository-controls";
 import { parseWorkspaceRoute, projectViewPath, workspaceViews, type WorkspaceView, WORKSPACE_PATH } from "./workspace-route";
 import { PROJECT_PICKER_PATH, readWorkspaceFolders, rememberWorkspaceFolder, rememberWorkspaceSubPath } from "./workspace-state";
 import { RemoteFileEditor } from "./file-editor";
@@ -31,7 +33,7 @@ import { copyRemoteToLocal, downloadUrl, lookupLocalDirectory, type LocalFileHan
 import { LocalBrowser, type SelectedLocalFile, type SelectedProjectEntry } from "./local-browser";
 import { FileComparisonDialog, type FileComparisonTarget } from "./file-comparison";
 import { isWindowsProjectPath, openProjectFile, projectFolderHandle, validProjectEntryName, type ProjectFolderHandle } from "./project-files";
-import { comparisonLabels, mappingsInRepository, matchMapping, setComparisonExcluded, useMappedComparison, type RemoteListing } from "./compare-files";
+import { comparisonLabels, mappingsInRepository, matchMapping, setComparisonExcluded, useMappedComparison, type RemoteListing, type VisibleComparisonEntry } from "./compare-files";
 import { FolderMappingDialog, mappingPath, mappingRelative, projectWorkspace, readProjectBindings, storeProjectBindings, type FolderMapping } from "./project-folders";
 import { RemoteBrowser } from "./remote-browser";
 import { ConfigDialog, type PasswordAction } from "./config-dialog";
@@ -129,16 +131,53 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
   const fileProject = project?.id ?? "";
   const repositories = useProjectRepositories(project?.id);
   const { checkout, location, destination, defaultCheckout } = repositories;
+  const gitRpc = useRpc<typeof workspaceGitContract>();
   const heading = repositories.projectName ?? projectName;
   const repositoryKey = location === undefined ? undefined : JSON.stringify([location.hostId, location.checkoutPath, location.rootPath]);
   const treeKey = fileProject === "" ? "local" : repositoryKey ?? "loading";
   const localFolderKey = repositoryKey === undefined ? undefined : "local:" + repositoryKey;
   const prefix = location === undefined ? "" : repositoryPrefix(location);
+  const checkoutBrowser = useMemo(() => {
+    if (location === undefined || destination?.environmentId === undefined || prefix === "") return undefined;
+    const rootPath = location.checkoutPath;
+    const checkoutDestination = { projectId: destination.projectId, environmentId: destination.environmentId };
+    return {
+      rootPath,
+      prefix,
+      folder: projectFolderHandle(sdk, location.hostId, rootPath,
+        (path) => gitRpc.call("project_directory", { ...checkoutDestination, path })),
+    };
+  }, [location, destination, prefix, sdk, gitRpc]);
   const toast = useWorkspaceToast(project !== null);
   const routeThread = project?.threadId;
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>(project?.view ?? "files");
   const [showMountsOnNarrowLayout, setShowMountsOnNarrowLayout] = useState(true);
   const [fileSide, setFileSide] = useState<"local" | "server">(() => project === null ? "server" : "local");
+  const localTree = useRef<HTMLDivElement>(null);
+  const serverTree = useRef<HTMLDivElement>(null);
+  const focusTree = useCallback((side: "local" | "server") => {
+    const tree = side === "local" ? localTree : serverTree;
+    if (tree.current === null) return false;
+    setFileSide(side);
+    tree.current.focus({ preventScroll: true });
+    if (document.activeElement !== tree.current) {
+      requestAnimationFrame(() => tree.current?.focus({ preventScroll: true }));
+    }
+    return true;
+  }, []);
+  const focusActiveFileTree = useCallback(() => {
+    if (!focusTree(fileSide)) focusTree("local");
+  }, [fileSide, focusTree]);
+  const filesWereVisible = useRef(false);
+  const lastFocusedFileTree = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const filesVisible = fileProject !== "" && workspaceView === "files";
+    const enteringFiles = filesVisible && !filesWereVisible.current;
+    filesWereVisible.current = filesVisible;
+    // Loading or switching repositories can replace the focused tree.
+    const treeReplaced = lastFocusedFileTree.current?.isConnected === false && document.activeElement === document.body;
+    if (filesVisible && (enteringFiles || treeReplaced)) focusActiveFileTree();
+  }, [fileProject, workspaceView, treeKey, focusActiveFileTree]);
   const [showFileSettings, setShowFileSettings] = useState(false);
   const [projectTool, setProjectTool] = useState<{ kind: "editor" | "terminal"; mount: string; path: string; name: string } | null>(null);
   const [bindings, setBindings] = useState(readProjectBindings);
@@ -147,16 +186,20 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
   const [comparisonRuleSaving, setComparisonRuleSaving] = useState(false);
   const savingComparisonRule = useRef(false);
   const [projectFolders, setProjectFolders] = useState(() => fileProject === "" ? {} : readWorkspaceFolders(fileProject));
-  const changeFolder = (key: string, path: string) => {
-    if (projectFolders[key] === path) return;
-    setProjectFolders((previous) => ({ ...previous, [key]: path }));
+  const [entryOnCheckoutOpen, setEntryOnCheckoutOpen] = useState<{ key: string; path: string }>();
+  useEffect(() => {
+    if (entryOnCheckoutOpen !== undefined && entryOnCheckoutOpen.key === repositoryKey) setEntryOnCheckoutOpen(undefined);
+  }, [entryOnCheckoutOpen, repositoryKey]);
+  const changeFolder = useCallback((key: string, path: string) => {
+    setProjectFolders((previous) => previous[key] === path ? previous : { ...previous, [key]: path });
     rememberWorkspaceFolder(fileProject, key, path);
-  };
+  }, [fileProject]);
   const [rootState, setRootState] = useState<{ key: string; folder: ProjectFolderHandle | null }>();
   const [directoryState, setDirectoryState] = useState<{ key: string; folder: LocalFolderHandle | null }>();
   const localRoot = rootState?.key === repositoryKey ? rootState?.folder ?? null : null;
-  const comparisonRoot = useMemo(() => localRoot ?? (location === undefined
-    ? null : projectFolderHandle(sdk, location.hostId, location.rootPath)), [sdk, localRoot, location]);
+  const comparisonRoot = useMemo(() => localRoot ?? (location === undefined || destination === undefined
+    ? null : projectFolderHandle(sdk, location.hostId, location.rootPath,
+      (path) => gitRpc.call("project_directory", { ...destination, path }))), [sdk, gitRpc, localRoot, location, destination]);
   const localDirectory = directoryState?.key === treeKey ? directoryState.folder : null;
   const setLocalRoot = useCallback((folder: ProjectFolderHandle | null) => {
     if (repositoryKey !== undefined) setRootState((previous) => folder === null && previous?.key !== repositoryKey ? previous : { key: repositoryKey, folder });
@@ -164,32 +207,43 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
   const setLocalDirectory = useCallback((folder: LocalFolderHandle | null) => {
     setDirectoryState((previous) => folder === null && previous?.key !== treeKey ? previous : { key: treeKey, folder });
   }, [treeKey]);
-  const [localPaths, setLocalPaths] = useState<readonly string[]>([]);
-  const [remotePaths, setRemotePaths] = useState<readonly string[]>([]);
+  const [localEntries, setLocalEntries] = useState<readonly VisibleComparisonEntry[]>([]);
+  const [remoteEntries, setRemoteEntries] = useState<readonly VisibleComparisonEntry[]>([]);
   const [comparisonTarget, setComparisonTarget] = useState<(FileComparisonTarget & { repositoryKey?: string }) | null>(null);
   const [confirmGitUpload, setConfirmGitUpload] = useState<{ mount: string; uploads: PreparedUpload[] }>();
   const [filesRefresh, setFilesRefresh] = useState(0);
+  const [remoteRefresh, setRemoteRefresh] = useState(0);
+  const [comparisonRefresh, setComparisonRefresh] = useState(0);
   const binding = fileProject === "" ? undefined : bindings[fileProject];
   const mapping = binding?.mappings.find((entry) => entry.id === binding.activeMapping);
-  const relativePath = (localFolderKey === undefined ? undefined : projectFolders[localFolderKey])
-    ?? (checkout && location?.rootPath === checkout.path && checkout.key === defaultCheckout?.key ? projectFolders.local : undefined) ?? "";
   const projectCwd = projectFolders.server ?? "";
   const getProjectCwd = useCallback(() => projectCwd, [projectCwd]);
   const checkoutMappings = useMemo(() => [...binding?.mappings ?? []].sort(
     (a, b) => Number(b.id === binding?.activeMapping) - Number(a.id === binding?.activeMapping),
   ), [binding]);
   const mappings = useMemo(() => mappingsInRepository(checkoutMappings, prefix), [checkoutMappings, prefix]);
+  const mappedLocalPath = mappings.find(({ id, localRoot }) => id === binding?.activeMapping && localRoot !== undefined)?.localRoot;
+  const relativePath = (localFolderKey === undefined ? undefined : projectFolders[localFolderKey])
+    ?? (checkout && location?.rootPath === checkout.path && checkout.key === defaultCheckout?.key ? projectFolders.local : undefined)
+    ?? mappedLocalPath ?? "";
   const mount = binding?.mount;
   const readRemoteFolder = useCallback((path: string) => rpc.call("fs_list", { mount: mount!, path: path || "." }), [rpc, mount]);
-  const { statuses, ready: canCheck, checkingAll, checkPath, checkAll } = useMappedComparison({
-    pluginId,
+  const { statuses, ready: canCheck, checkingAll, checkPath, checkPaths, checkAll } = useMappedComparison({
     mount: configs?.some((config) => config.name === mount && config.connected) ? mount : undefined,
     localRoot,
-    localPaths,
-    remotePaths,
+    localEntries,
+    remoteEntries,
     mappings,
     remoteRead: readRemoteFolder,
+    refreshVersion: filesRefresh + localRefresh + remoteRefresh + comparisonRefresh,
+    active: workspaceView === "files",
   });
+  useEffect(() => {
+    if (workspaceView !== "files" || !canCheck || !mappings.some((entry) => entry.localRoot !== undefined)) return;
+    const refresh = () => setComparisonRefresh((value) => value + 1);
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [workspaceView, canCheck, mappings]);
   const pendingFileCheck = useRef<{ key: string; path: string } | undefined>(undefined);
   useEffect(() => {
     const pending = pendingFileCheck.current;
@@ -233,7 +287,9 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     workspaceWrites.current.set(id, version);
     const result = await projectWorkspace(pluginId, id, workspace);
     if (result === null) throw new Error("The server did not save the workspace.");
-    if (workspaceWrites.current.get(id) === version) cacheWorkspace(id, result);
+    if (workspaceWrites.current.get(id) !== version) return;
+    cacheWorkspace(id, result);
+    return result;
   };
 
   const [selected, setSelected] = useState<string | null>(null);
@@ -462,7 +518,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
       | { kind?: unknown; name?: unknown; connected?: unknown; reason?: unknown }
       | null;
     if (change?.kind === "file") {
-      if (mapping !== undefined && change.name === binding?.mount) setFilesRefresh((value) => value + 1);
+      if (change.name === mount && typeof change.name === "string") setRemoteRefresh((value) => value + 1);
       return;
     }
     // An unexpected transport loss (Wi-Fi drop, keepalive timeout) arrives
@@ -769,36 +825,46 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
   }, [project?.view, routeThread]);
 
   const showWorkspaceView = (view: WorkspaceView) => {
+    if (view === "files" && workspaceView === "files") focusActiveFileTree();
     setWorkspaceView(view);
     const path = projectViewPath(fileProject, view);
     rememberWorkspaceSubPath(path);
     navigate.toPluginPanel(WORKSPACE_PATH, { subPath: path });
   };
 
+  const openMappedLocalFolder = (workspace: ProjectFolders) => {
+    if (localFolderKey === undefined) return;
+    const path = mappingsInRepository(workspace.mappings, prefix)
+      .find(({ id, localRoot }) => id === workspace.activeMapping && localRoot !== undefined)?.localRoot;
+    if (path !== undefined) changeFolder(localFolderKey, path);
+  };
+
   const saveMapping = async (mount: string, next: FolderMapping) => {
     const mappings = binding?.mappings ?? [];
-    await persistWorkspace(fileProject, {
+    const saved = await persistWorkspace(fileProject, {
       mount,
       activeMapping: next.id,
       mappings: mappings.some((entry) => entry.id === next.id)
         ? mappings.map((entry) => entry.id === next.id ? next : entry)
         : [...mappings, next],
     });
+    if (saved !== undefined) openMappedLocalFolder(saved);
     setFilesRefresh((value) => value + 1);
   };
 
   const chooseMapping = async (id: string) => {
     if (binding === undefined || id === binding.activeMapping) return;
     try {
-      await persistWorkspace(fileProject, { ...binding, activeMapping: id });
+      const saved = await persistWorkspace(fileProject, { ...binding, activeMapping: id });
+      if (saved !== undefined) openMappedLocalFolder(saved);
     } catch (cause) {
       toast.error(errorMessage(cause));
     }
   };
 
-  const updateComparisonRule = async (paths: string[], excluded: boolean) => {
+  const updateComparisonRule = async (side: "local" | "remote", paths: string[], excluded: boolean) => {
     if (binding === undefined || savingComparisonRule.current) return;
-    const changes = paths.map((path) => matchMapping(checkoutMappings, "local", joinRel(prefix, path)));
+    const changes = paths.map((path) => matchMapping(checkoutMappings, side, side === "local" ? joinRel(prefix, path) : path));
     if (!changes.some((change) => change !== undefined)) return;
     savingComparisonRule.current = true;
     setComparisonRuleSaving(true);
@@ -816,8 +882,16 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     }
   };
 
-  const navigateLocal = (next: string) => {
+  const navigateLocal = useCallback((next: string) => {
     if (localFolderKey !== undefined) changeFolder(localFolderKey, next);
+  }, [localFolderKey, changeFolder]);
+
+  const navigateCheckout = (path: string, selectPath?: string) => {
+    if (checkoutBrowser === undefined || location === undefined) return;
+    const checkoutKey = JSON.stringify([location.hostId, location.checkoutPath, location.checkoutPath]);
+    setEntryOnCheckoutOpen(selectPath === undefined ? undefined : { key: checkoutKey, path: selectPath });
+    changeFolder("local:" + checkoutKey, path);
+    repositories.selectRepository("");
   };
 
   const mappedServerPath = (path: string, available: readonly FolderMapping[] = mappings) => {
@@ -1474,10 +1548,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
           </div>
         ) : (
           <header aria-label="Current project" className="min-w-0 shrink-0 border-b border-border bg-card/40 px-2 py-1.5 @3xl:px-4 @3xl:py-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="min-w-0 truncate text-lg font-semibold" title={heading}>{heading ?? "Project workspace"}</h1>
-              <RepositorySelectors repositories={repositories} header />
-            </div>
+            <h1 className="min-w-0 truncate text-lg font-semibold" title={heading}>{heading ?? "Project workspace"}</h1>
             <nav aria-label="Workspace sections" className="mt-1 flex gap-1 overflow-x-auto p-1 @3xl:mt-2 @3xl:flex-wrap @3xl:p-0">
               {(Object.keys(workspaceViews) as WorkspaceView[]).map((view) => (
                 <Button key={view} variant={workspaceView === view ? "secondary" : "ghost"} aria-pressed={workspaceView === view} size="sm" className="h-9 shrink-0 px-2 text-xs @3xl:h-7 @3xl:px-3" onClick={(event) => {
@@ -1498,45 +1569,45 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
         <div className={cn("min-h-0 min-w-0 flex-1 flex-col", workspaceView === "files" ? "flex" : "hidden")}>
         <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border p-1 @2xl:hidden" role="group" aria-label="File browser">
           {(["local", "server"] as const).map((side) => (
-            <Button key={side} size="sm" variant={fileSide === side ? "secondary" : "ghost"} aria-pressed={fileSide === side} onClick={() => setFileSide(side)}>
+            <Button key={side} size="sm" className="h-6 px-2 pointer-coarse:h-9" variant={fileSide === side ? "secondary" : "ghost"} aria-pressed={fileSide === side} onClick={() => { if (!focusTree(side)) setFileSide(side); }}>
               {side === "local" ? "Local files" : "Server files"}
             </Button>
           ))}
-          {fileProject !== "" ? <Button size="sm" variant="ghost" className="ml-auto px-2" aria-expanded={showFileSettings} onClick={() => setShowFileSettings((visible) => !visible)}>
+          {fileProject !== "" ? <Button size="sm" variant="ghost" className="ml-auto h-6 px-2 pointer-coarse:h-9" aria-expanded={showFileSettings} onClick={() => setShowFileSettings((visible) => !visible)}>
             SSH &amp; mappings <Icon name="ChevronDown" aria-hidden="true" />
           </Button> : null}
         </div>
         <div className={cn("min-h-0 shrink-0 overflow-y-auto @2xl:block", showFileSettings ? "max-h-[40%] @2xl:max-h-none" : "hidden")}>
-        {fileProject !== "" && workspaceView === "files" ? <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
-          <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setConfigDialog(selectedConfig === null ? { mode: "add" } : { mode: "edit", config: selectedConfig })}>SSH connection</Button>
+        {fileProject !== "" && workspaceView === "files" ? <div className="flex flex-wrap items-center gap-1 border-b border-border px-2 py-1">
+          <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" onClick={() => setConfigDialog(selectedConfig === null ? { mode: "add" } : { mode: "edit", config: selectedConfig })}>SSH connection</Button>
           {binding !== undefined && binding.mappings.length > 0 ? (
             <label className="flex min-w-0 items-center gap-1.5 text-xs">
               Mapping
-              <select aria-label="Folder mapping" disabled={comparisonRuleSaving} value={mapping?.id ?? ""} onChange={(event) => void chooseMapping(event.target.value)} className="min-w-0 max-w-48 rounded-md border border-input bg-background px-2 py-1 text-xs">
+              <select aria-label="Folder mapping" disabled={comparisonRuleSaving} value={mapping?.id ?? ""} onChange={(event) => void chooseMapping(event.target.value)} className="h-6 min-w-0 max-w-48 rounded-md border border-input bg-background px-1.5 text-xs pointer-coarse:h-9">
                 {binding.mappings.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
               </select>
             </label>
           ) : null}
-          <Button variant="outline" size="sm" className="h-7 text-xs" disabled={selectedConfig === null || comparisonRuleSaving} onClick={() => setMappingDialog("add")}>Add mapping</Button>
-          {mapping === undefined ? null : <Button variant="ghost" size="sm" className="h-7 text-xs" disabled={comparisonRuleSaving} onClick={() => setMappingDialog("edit")}>Edit mapping</Button>}
+          <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={selectedConfig === null || comparisonRuleSaving} onClick={() => setMappingDialog("add")}>Add mapping</Button>
+          {mapping === undefined ? null : <Button variant="ghost" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={comparisonRuleSaving} onClick={() => setMappingDialog("edit")}>Edit mapping</Button>}
           {selectedConfig === null ? null : (
             <div className="flex items-center gap-2 text-xs text-muted-foreground">
               <span>{selectedConfig.host}</span>
-              <Button variant="ghost" size="sm" className="h-7 text-xs" disabled={busyName === selectedConfig.name} onClick={() => void (selectedConfig.connected ? disconnect(selectedConfig.name) : connect(selectedConfig.name))}>
+              <Button variant="ghost" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={busyName === selectedConfig.name} onClick={() => void (selectedConfig.connected ? disconnect(selectedConfig.name) : connect(selectedConfig.name))}>
                 {selectedConfig.connected ? "Disconnect" : "Connect"}
               </Button>
             </div>
           )}
           {mapping === undefined ? null : (
-            <Button variant="outline" size="sm" className="ml-auto h-7 text-xs" disabled={!canCheck || checkingAll || !mappings.some((entry) => entry.localRoot !== undefined)} onClick={checkAll}>
+            <Button variant="outline" size="sm" className="ml-auto h-6 px-2 text-xs pointer-coarse:h-9" disabled={!canCheck || checkingAll || !mappings.some((entry) => entry.localRoot !== undefined)} onClick={checkAll}>
               {checkingAll ? "Checking…" : "Check all"}
             </Button>
           )}
         </div> : null}
         {mapping !== undefined ? (
-          <div className="flex min-h-8 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border px-3 py-1 text-xs" aria-live="polite">
+          <div className="flex min-h-6 flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-border px-2 py-0.5 text-xs" aria-live="polite">
             <span className="break-all font-mono">{binding?.mount}:/{mapping.remoteRoot}</span>
-            {comparisonCounts.length === 0 ? <span className="text-muted-foreground">Check all mappings or select a status dot in either tree.</span> : (
+            {comparisonCounts.length === 0 ? <span className="text-muted-foreground">Visible files are checked by size. Check all to include subfolders.</span> : (
               (["changed", "local", "server", "same", "pending", "unknown", "excluded"] as const).map((status) => {
                 const count = comparisonCounts.filter((value) => value === status).length;
                 return count === 0 ? null : <span key={status}>{count} {comparisonLabels[status].toLowerCase()}</span>;
@@ -1575,24 +1646,43 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
             })}
           </div>
         ) : null}
-        <div className="grid min-h-0 min-w-0 flex-1 grid-rows-1 @2xl:grid-cols-2">
+        <div className="grid min-h-0 min-w-0 flex-1 grid-rows-1 @2xl:grid-cols-2" onFocus={(event) => {
+          if (event.target === localTree.current) {
+            lastFocusedFileTree.current = localTree.current;
+            setFileSide("local");
+          }
+          if (event.target === serverTree.current) {
+            lastFocusedFileTree.current = serverTree.current;
+            setFileSide("server");
+          }
+        }}>
           <div className={cn("min-h-0 min-w-0 @2xl:border-r @2xl:border-border", fileSide !== "local" && "hidden @2xl:block")}>
             <LocalBrowser
+              treeRef={localTree}
+              switchTree={(backward) => !backward && focusTree("server")}
               key={JSON.stringify([fileProject, treeKey])}
               projectId={fileProject || undefined}
               repository={location}
               gitDestination={destination}
               relativePath={fileProject === "" ? undefined : relativePath}
+              mappedPath={mappedLocalPath}
               onNavigate={navigateLocal}
+              checkoutBrowser={checkoutBrowser === undefined ? undefined : { ...checkoutBrowser, navigate: navigateCheckout }}
+              initialSelection={entryOnCheckoutOpen?.key === repositoryKey ? entryOnCheckoutOpen?.path : undefined}
               onProjectRootChange={setLocalRoot}
-              onVisiblePaths={fileProject === "" ? undefined : setLocalPaths}
+              onVisibleEntries={fileProject === "" ? undefined : setLocalEntries}
               mappings={mappings}
               statuses={statuses.local}
-              onCheckStatus={canCheck ? (path) => checkPath("local", path) : undefined}
+              onCheckStatuses={canCheck ? (paths) => checkPaths("local", paths) : undefined}
               comparisonRuleSaving={comparisonRuleSaving}
-              onSetComparisonExcluded={fileProject === "" ? undefined : updateComparisonRule}
+              onSetComparisonExcluded={fileProject === "" ? undefined : (paths, excluded) => void updateComparisonRule("local", paths, excluded)}
               onOpenFile={(file, path, view) => openLocalFile(path, file, view)}
               onOpenGit={fileProject === "" ? undefined : () => showWorkspaceView("git")}
+              renderRepositoryControls={fileProject === "" || workspaceView !== "files" ? undefined : (path, clearSelection, refresh) => (
+                <LocalRepositoryControls repositories={repositories} path={path} refresh={refresh}
+                  onSelectCurrent={() => { clearSelection(); navigateLocal(""); }}
+                  onBranchChanged={() => setFilesRefresh((value) => value + 1)} />
+              )}
               onDownload={fileProject === "" ? undefined : downloadLocalSelection}
               remoteConnected={selectedConfig?.connected === true}
               refreshVersion={localRefresh + filesRefresh}
@@ -1601,7 +1691,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
             />
           </div>
           <section aria-label="Server files" className={cn("min-h-0 min-w-0 flex-col", fileSide === "server" ? "flex" : "hidden @2xl:flex")}>
-            <h2 className="hidden shrink-0 border-b border-border/70 bg-card/30 px-3 py-2 text-xs font-medium @2xl:block">Server files</h2>
+            <h2 className="hidden shrink-0 border-b border-border/70 bg-card/30 px-2 py-1 text-xs font-medium @2xl:block" onClick={() => focusTree("server")}>Server files</h2>
             <div className={cn("min-h-0 flex-1", !selectedConfig?.connected && "overflow-y-auto")}>
               {selectedConfig === null || !selectedConfig.connected ? (
                 <EmptyState
@@ -1633,6 +1723,8 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
                 />
               ) : (
                 <RemoteBrowser
+                  treeRef={serverTree}
+                  switchTree={() => focusTree("local")}
                   // Remount on connect/disconnect so the tree starts fresh from
                   // the remembered directory.
                   key={JSON.stringify([selectedConfig.name, treeKey])}
@@ -1644,13 +1736,15 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
                     else changeFolder("server", cwd);
                   }}
                   mappings={mappings}
-                  onVisiblePaths={fileProject === "" ? undefined : setRemotePaths}
+                  onVisibleEntries={fileProject === "" ? undefined : setRemoteEntries}
+                  comparisonRuleSaving={comparisonRuleSaving}
+                  onSetComparisonExcluded={fileProject === "" ? undefined : (paths, excluded) => void updateComparisonRule("remote", paths, excluded)}
                   onCompare={fileProject === "" ? undefined : openServerComparison}
                   projectId={fileProject || undefined}
                   onProjectTool={fileProject === "" ? undefined : setProjectTool}
                   statuses={statuses.remote}
-                  onCheckStatus={canCheck ? (path) => checkPath("remote", path) : undefined}
-                  refreshVersion={filesRefresh}
+                  onCheckStatuses={canCheck ? (paths) => checkPaths("remote", paths) : undefined}
+                  refreshVersion={filesRefresh + remoteRefresh}
                   localDirectory={localDirectory}
                   mappedLocalRoot={fileProject === "" ? undefined : localRoot}
                   onLocalCopy={() => setLocalRefresh((value) => value + 1)}

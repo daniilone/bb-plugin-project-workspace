@@ -10,8 +10,8 @@ it("uses the project selection for context actions, confirmed folder transfers, 
   const rootPath = "/project";
   const hostId = "host";
   const gitDestination = { projectId: "proj", sourceId: "source" };
-  const directories = new Set([rootPath]);
-  const files = new Set<string>();
+  const directories = new Set([rootPath, rootPath + "/.config"]);
+  const files = new Set([rootPath + "/.gitignore", rootPath + "/.config/.settings"]);
   const mkdir = vi.fn(async ({ path }: { path: string }) => {
     directories.add(path);
     return { ok: true as const };
@@ -55,6 +55,19 @@ it("uses the project selection for context actions, confirmed folder transfers, 
   ) }, {}, {
     experimental_rpcContract: workspaceGitContract,
     rpc: {
+      project_directory: ({ path: relative }) => {
+        const path = relative === "" ? rootPath : rootPath + "/" + relative;
+        if (!directories.has(path)) throw new Error("ENOENT: " + path);
+        return {
+          directory: path,
+          entries: [...directories, ...files].flatMap((entry) => {
+            const index = entry.lastIndexOf("/");
+            return entry.slice(0, index) === path
+              ? [{ name: entry.slice(index + 1), kind: directories.has(entry) ? "directory" as const : "file" as const }]
+              : [];
+          }),
+        };
+      },
       project_copy: copy,
       git_tree: () => [],
       git_snapshot: () => ({
@@ -69,20 +82,15 @@ it("uses the project selection for context actions, confirmed folder transfers, 
       git_file_revision: neverCalled,
     },
     sdk: {
-      hosts: { directory: async ({ path = "" }) => ({
-        directory: path.replace(/\/$/, ""), parent: null, roots: [],
-        entries: [...directories, ...files].flatMap((entry) => {
-          const index = entry.lastIndexOf("/");
-          return entry.slice(0, index) === path.replace(/\/$/, "")
-            ? [{ name: entry.slice(index + 1), path: entry, kind: directories.has(entry) ? "directory" as const : "file" as const }]
-            : [];
-        }),
-      }) },
       files: { mkdir, write, move, remove },
     },
   });
   try {
     const browser = within(screen.getByRole("region", { name: "Local files" }));
+    expect(await browser.findByRole("button", { name: ".gitignore" })).toBeTruthy();
+    fireEvent.click(browser.getByRole("button", { name: "Expand .config" }));
+    expect(await browser.findByRole("button", { name: ".settings" })).toBeTruthy();
+    fireEvent.click(browser.getByRole("button", { name: "Collapse .config" }));
     const create = async (label: string, name: string) => {
       fireEvent.click(await browser.findByRole("button", { name: label }));
       const dialog = within(await screen.findByRole("dialog"));
@@ -123,13 +131,20 @@ it("uses the project selection for context actions, confirmed folder transfers, 
     expect(move).toHaveBeenCalledWith({ hostId, rootPath, sourcePath: "/project/a.txt", destinationPath: "/project/aa.txt" });
     move.mockClear();
 
-    fireEvent.click(browser.getByRole("checkbox", { name: "aa.txt" }));
+    const firstRow = browser.getByRole("button", { name: "aa.txt" }).closest("li")!;
+    expect(within(firstRow).getByRole("checkbox", { name: "Select aa.txt" }).classList.contains("sr-only")).toBe(true);
+    fireEvent.click(firstRow);
+    expect(firstRow.getAttribute("data-selected")).toBe("true");
     fireEvent.click(browser.getByRole("button", { name: "c.txt" }), { ctrlKey: true });
     expect(browser.getByText("2 selected")).toBeTruthy();
     fireEvent.click(browser.getByRole("button", { name: "c.txt" }), { ctrlKey: true });
     expect(browser.getByText("1 selected")).toBeTruthy();
     fireEvent.click(browser.getByRole("button", { name: "aa.txt" }), { shiftKey: true });
     expect(browser.getByText("3 selected")).toBeTruthy();
+    fireEvent.click(firstRow);
+    expect(browser.getByText("1 selected")).toBeTruthy();
+    expect(firstRow.getAttribute("data-selected")).toBe("true");
+    fireEvent.click(browser.getByRole("button", { name: "c.txt" }), { shiftKey: true });
     const multi = await context("b.txt");
     expect(multi.queryByRole("menuitem", { name: "View / Edit" })).toBeNull();
     expect(multi.queryByRole("menuitem", { name: "Rename" })).toBeNull();

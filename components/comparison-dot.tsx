@@ -1,10 +1,11 @@
 import { cn } from "@/lib/utils";
 import { comparisonColors, comparisonLabels, type ComparisonStatus } from "./compare-files";
 
-export function ComparisonDot({ name, status, onCheck }: {
+export function ComparisonDot({ name, status, onCheck, checkSelection }: {
   name: string;
   status?: ComparisonStatus;
   onCheck?: () => void;
+  checkSelection?: boolean;
 }) {
   if (status === undefined || status === "excluded") return null;
   const label = comparisonLabels[status];
@@ -13,10 +14,10 @@ export function ComparisonDot({ name, status, onCheck }: {
   return (
     <button
       type="button"
-      aria-label={`Check status for ${name}`}
-      title={`${label} · Check status`}
+      aria-label={checkSelection ? "Refresh selected statuses" : `Check status for ${name}`}
+      title={`${label} · ${checkSelection ? "Refresh selected statuses" : "Check status"}`}
       disabled={status === "pending"}
-      className="flex size-6 shrink-0 items-center justify-center rounded hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      className="flex size-5 shrink-0 items-center justify-center rounded hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:size-9"
       onClick={onCheck}
     >
       {dot}

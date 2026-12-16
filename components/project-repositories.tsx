@@ -216,9 +216,8 @@ export function useProjectRepositories(projectId: string | undefined) {
 
 export type ProjectRepositories = ReturnType<typeof useProjectRepositories>;
 
-export function RepositorySelectors({ repositories, header = false }: {
+export function RepositorySelectors({ repositories }: {
   repositories: ProjectRepositories;
-  header?: boolean;
 }) {
   const {
     checkout, checkouts, choices, selectedPath, selectCheckout, selectRepository,
@@ -226,7 +225,7 @@ export function RepositorySelectors({ repositories, header = false }: {
   } = repositories;
   return <>
     {checkouts.length > 0 && <label className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
-      {header ? "Project checkout" : "Checkout"}
+      Checkout
       <select className={selectClass} value={checkout?.key ?? ""} onChange={(event) => selectCheckout(event.target.value)}>
         {!checkout && <option value="" disabled>Select a checkout</option>}
         {checkouts.map(({ key, label, path, hostId }) =>
@@ -234,7 +233,7 @@ export function RepositorySelectors({ repositories, header = false }: {
       </select>
     </label>}
     {(choices.length > 0 || selectedPath !== undefined) && <label className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
-      {header ? "Project repository" : "Repository"}
+      Repository
       <select className={selectClass} value={selectedPath ?? ""} onChange={(event) => selectRepository(event.target.value)}>
         <option value="">Main repository</option>
         {selectedPath !== undefined && !choices.some(({ path }) => path === selectedPath) &&
@@ -249,7 +248,7 @@ export function RepositorySelectors({ repositories, header = false }: {
       <span role="alert" className="text-sm text-destructive">{error}</span>
       <Button size="sm" variant="ghost" onClick={reload}>Retry</Button>
     </div>}
-    {!header && !error && <Button size="sm" variant="ghost" onClick={reload}>Reload checkouts</Button>}
+    {!error && <Button size="sm" variant="ghost" onClick={reload}>Reload checkouts</Button>}
     {truncated && <span className="text-xs text-muted-foreground">BB found more repositories than can be listed here.</span>}
   </>;
 }

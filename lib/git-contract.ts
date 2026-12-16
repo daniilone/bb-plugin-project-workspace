@@ -105,7 +105,20 @@ const detailResult = z.object({
 const projectCopy = z.object({ from: path, to: path });
 const projectCopyResult = z.object({ ok: z.literal(true) });
 
+const directoryPath = z.object({ path: z.union([z.literal(""), path]) });
+const projectDirectory = z.object({
+  directory: path,
+  entries: z.array(z.object({
+    name: z.string(),
+    kind: z.enum(["directory", "file"]),
+    size: z.number().int().nonnegative().optional(),
+    gitRepository: z.boolean().optional(),
+  })),
+});
+export type ProjectDirectory = z.infer<typeof projectDirectory>;
+
 export const gitHostContract = defineRpcContract({
+  projectDirectory: { input: directoryPath.extend({ cwd: path }), output: projectDirectory },
   projectCopy: { input: projectCopy.extend({ cwd: path }), output: projectCopyResult },
   snapshot: { input: z.object({ cwd: path }), output: snapshot },
   tree: { input: z.object({ cwd: path }), output: tree },
@@ -116,6 +129,7 @@ export const gitHostContract = defineRpcContract({
 });
 
 export const workspaceGitContract = defineRpcContract({
+  project_directory: { input: destination.extend(directoryPath.shape), output: projectDirectory },
   project_copy: { input: destination.extend(projectCopy.shape), output: projectCopyResult },
   git_snapshot: { input: destination, output: snapshot },
   git_tree: { input: destination, output: tree },

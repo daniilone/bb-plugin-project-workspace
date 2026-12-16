@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode, type RefObject } from "react";
 import { useRpc, useSdk } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -20,18 +20,23 @@ import {
   type LocalFolderHandle,
   type LocalFileHandle,
 } from "./local-files";
-import { isWindowsProjectPath, openProjectFolder, projectFilePath, validProjectEntryName, type ProjectFolderHandle } from "./project-files";
+import { isWindowsProjectPath, projectFolderHandle, projectFilePath, validProjectEntryName, type ProjectFolderHandle } from "./project-files";
 import { workspaceGitContract, type GitDestination } from "../lib/git-contract";
 import { ComparisonDot } from "./comparison-dot";
 import { FileTypeIcon, LocalFileTypeIcon } from "./file-type-icon";
-import { comparisonLabels, isExcluded, matchMapping, type ComparisonStatus } from "./compare-files";
+import { comparisonLabels, isExcluded, matchMapping, type ComparisonStatus, type VisibleComparisonEntry } from "./compare-files";
 import type { FolderMapping } from "../contract";
+import { mappingRelative } from "./project-folders";
 import { cn } from "@/lib/utils";
 import { gitStatusColors, gitStatusLabels, useProjectGitTree } from "./git-file-data";
 import { ConfirmDialog } from "./confirm-dialog";
 import { ProjectFolderPicker } from "./project-folder-picker";
+import { FolderPathDialog } from "./folder-path-dialog";
+import { focusFileTree, navigateFileTree, revealTreeRow, useFileTreeRefreshShortcut } from "./file-tree-keyboard";
+import { FileTreeIcon, fileTreeColumns, fileTreeName, fileTreeRowStyle, fileTreeSlot } from "./file-tree-layout";
+import { createFileNameSearch, FileNameSearch, fileNamePattern, highlightFileName } from "./file-name-search";
 import { ProjectSelectionDiff } from "./project-selection-diff";
-import { baseName, errorMessage, joinRel, parentRel, segmentsRel } from "./utils";
+import { baseName, errorMessage, joinRel, parentRel, parsePathInput, segmentsRel } from "./utils";
 
 export type SelectedLocalFile = { handle: LocalFileHandle; path: string };
 
@@ -50,42 +55,54 @@ function selectionLabel(items: readonly SelectedProjectEntry[]) {
 const fileMenuItem = "cursor-pointer rounded-sm px-2 py-1.5 text-sm outline-none focus:bg-accent data-[disabled]:opacity-50";
 
 export function LocalBrowser({
+  treeRef,
+  switchTree,
   remoteConnected,
   refreshVersion,
   onDirectoryChange,
   onUpload,
   onDownload,
   onOpenGit,
+  renderRepositoryControls,
   projectId,
   repository,
   gitDestination,
   relativePath,
+  mappedPath,
   onNavigate,
-  onVisiblePaths,
+  checkoutBrowser,
+  initialSelection,
+  onVisibleEntries,
   onProjectRootChange,
   mappings = [],
   statuses,
-  onCheckStatus,
+  onCheckStatuses,
   comparisonRuleSaving,
   onSetComparisonExcluded,
   onOpenFile,
 }: {
+  treeRef?: RefObject<HTMLDivElement | null>;
+  switchTree?: (backward: boolean) => boolean;
   remoteConnected: boolean;
   refreshVersion: number;
   onDirectoryChange: (directory: LocalFolderHandle | null) => void;
   onUpload: (files: SelectedLocalFile[], emptyFolders?: string[]) => Promise<void>;
   onDownload?: (entries: SelectedProjectEntry[]) => Promise<void>;
   onOpenGit?: () => void;
+  renderRepositoryControls?: (path: string | undefined, clearSelection: () => void, refresh: number) => ReactNode;
   projectId?: string;
   repository?: { hostId: string; rootPath: string };
   gitDestination?: GitDestination;
   relativePath?: string;
+  mappedPath?: string;
   onNavigate?: (path: string) => void;
-  onVisiblePaths?: (paths: readonly string[]) => void;
+  checkoutBrowser?: { rootPath: string; prefix: string; folder: LocalFolderHandle; navigate: (path: string, selectPath?: string) => void };
+  initialSelection?: string;
+  onVisibleEntries?: (entries: readonly VisibleComparisonEntry[]) => void;
   onProjectRootChange?: (root: ProjectFolderHandle | null) => void;
   mappings?: readonly FolderMapping[];
   statuses?: ReadonlyMap<string, ComparisonStatus>;
-  onCheckStatus?: (path: string) => void;
+  onCheckStatuses?: (paths: readonly string[]) => void;
   comparisonRuleSaving?: boolean;
   onSetComparisonExcluded?: (paths: string[], excluded: boolean) => void;
   onOpenFile: (file: LocalFileHandle, path: string, view?: "local") => void;
@@ -100,9 +117,15 @@ export function LocalBrowser({
   const [projectRetry, setProjectRetry] = useState(0);
   const [saved, setSaved] = useState<LocalDirectory | null>(null);
   const [trail, setTrail] = useState<LocalFolderHandle[]>([]);
+  const [pathPickerOpen, setPathPickerOpen] = useState(false);
+  const [query, setQuery] = useState("");
   const [listing, setListing] = useState<{ folder: LocalFolderHandle; entries: LocalEntry[] } | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
+  const ownTree = useRef<HTMLDivElement>(null);
+  const tree = treeRef ?? ownTree;
+  const pendingParent = useRef<string | null>(initialSelection ?? null);
   const selectionAnchor = useRef<string | null>(null);
+  const activePath = useRef<string | null>(null);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const [childFolders, setChildFolders] = useState<Record<string, LocalEntry[]>>({});
   const openDirectories = useRef(new Map<string, LocalFolderHandle>());
@@ -123,10 +146,15 @@ export function LocalBrowser({
   const [mappedFolder, setMappedFolder] = useState<{ path: string; root: LocalFolderHandle; folder: LocalFolderHandle | null } | null>(null);
   const root = projectFiles ? projectRoot : trail[0] ?? null;
   const resolved = mappedFolder?.path === relativePath && mappedFolder?.root === root ? mappedFolder : null;
-  const folder = relativePath === undefined ? trail.at(-1) ?? null : resolved?.folder ?? null;
+  const folder = relativePath === undefined ? trail.at(-1) ?? null
+    : relativePath === "" ? root : resolved?.folder ?? null;
+  const selectionFolder = relativePath === undefined ? folder : root;
   const missing = resolved !== null && folder === null;
   const entries = listing?.folder === folder ? listing?.entries : undefined;
-  const localPath = segmentsRel(relativePath ?? "");
+  const localPath = relativePath === undefined ? trail.slice(1).map(({ name }) => name) : segmentsRel(relativePath);
+  const checkoutDepth = segmentsRel(checkoutBrowser?.prefix ?? "").length;
+  const breadcrumbs = [...segmentsRel(checkoutBrowser?.prefix ?? ""), ...localPath];
+  const pathPickerRoot = checkoutBrowser?.folder ?? root;
   const viewRoot = relativePath ?? "";
   const rows = useMemo(() => {
     const result: LocalTreeRow[] = [];
@@ -140,8 +168,11 @@ export function LocalBrowser({
     if (entries !== undefined) visit(entries, viewRoot, 0);
     return result;
   }, [entries, viewRoot, expanded, childFolders]);
+  const searchPattern = fileNamePattern(query);
   const selectedRows = rows.filter(({ path }) => selected.has(path));
   const contextRows = selected.has(contextPath ?? "") ? selectedRows : rows.filter(({ path }) => path === contextPath);
+  const refreshSelection = () => onCheckStatuses?.(selectedRows.map(({ path }) => path));
+  const refreshShortcut = useFileTreeRefreshShortcut(tree, refreshSelection);
   const gitInfo = useProjectGitTree(root === null ? undefined : gitDestination, manualRefresh + refreshVersion + mutationRefresh);
 
   const { hostId, rootPath } = repository ?? {};
@@ -150,19 +181,22 @@ export function LocalBrowser({
   const comparable = (path: string) => windows ? path.toLowerCase() : path;
   const validName = validProjectEntryName(newName, windows);
   useEffect(() => {
-    if (hostId === undefined || rootPath === undefined) return;
+    if (hostId === undefined || rootPath === undefined || gitDestination === undefined) return;
     const controller = new AbortController();
     setOpening(true);
     setError(null);
-    void openProjectFolder(sdk, hostId, rootPath, controller.signal).then((folder) => {
-      if (!controller.signal.aborted) setProjectRoot(folder);
+    const readDirectory = (path: string) => rpc.call("project_directory", { ...gitDestination, path });
+    void readDirectory("").then((initial) => {
+      if (!controller.signal.aborted) {
+        setProjectRoot(projectFolderHandle(sdk, hostId, initial.directory, readDirectory, initial));
+      }
     }).catch((cause) => {
       if (!controller.signal.aborted) setError(errorMessage(cause));
     }).finally(() => {
       if (!controller.signal.aborted) setOpening(false);
     });
     return () => controller.abort();
-  }, [sdk, hostId, rootPath, projectRetry]);
+  }, [sdk, rpc, hostId, rootPath, gitDestination, projectRetry]);
 
   useEffect(() => {
     if (!supported) return;
@@ -185,24 +219,29 @@ export function LocalBrowser({
 
   useEffect(() => {
     if (relativePath === undefined || root === null) return;
-    let active = true;
-    setSelected(new Set());
     setError(null);
+    if (relativePath === "") return;
+    let active = true;
+    const openRootOnFailure = relativePath === mappedPath ? onNavigate : undefined;
     void lookupLocalDirectory(root, relativePath).then((next) => {
-      if (active) setMappedFolder({ path: relativePath, root, folder: next });
+      if (!active) return;
+      if (next === null && openRootOnFailure !== undefined) openRootOnFailure("");
+      else setMappedFolder({ path: relativePath, root, folder: next });
     }).catch((cause) => {
-      if (active) {
+      if (!active) return;
+      if (openRootOnFailure !== undefined) openRootOnFailure("");
+      else {
         setMappedFolder(null);
         setError(errorMessage(cause));
       }
     });
     return () => { active = false; };
-  }, [root, relativePath, manualRefresh, refreshVersion]);
+  }, [root, relativePath, mappedPath, onNavigate, manualRefresh, refreshVersion]);
 
   useEffect(() => {
-    if (onVisiblePaths === undefined) return;
-    onVisiblePaths(rows.map(({ path }) => path));
-  }, [rows, onVisiblePaths]);
+    if (onVisibleEntries === undefined) return;
+    onVisibleEntries(rows.map(({ path, entry }) => ({ path, file: entry.kind === "file" })));
+  }, [rows, onVisibleEntries]);
 
   useEffect(() => {
     onProjectRootChange?.(projectRoot);
@@ -215,8 +254,18 @@ export function LocalBrowser({
     setChildFolders({});
     setSelected(new Set());
     selectionAnchor.current = null;
+    activePath.current = null;
     setContextPath(null);
-  }, [folder]);
+  }, [selectionFolder, relativePath]);
+
+  useEffect(() => {
+    if (entries === undefined) return;
+    const listedPaths = new Set(rows.map(({ path }) => path));
+    setSelected((previous) => {
+      const present = [...previous].filter((path) => listedPaths.has(path));
+      return present.length === previous.size ? previous : new Set(present);
+    });
+  }, [entries, rows]);
 
   useEffect(() => {
     let active = true;
@@ -258,6 +307,57 @@ export function LocalBrowser({
     setError(null);
   };
 
+  const goToCrumb = (index: number) => {
+    if (checkoutBrowser !== undefined && index < checkoutDepth) {
+      checkoutBrowser.navigate(breadcrumbs.slice(0, index).join("/"));
+    } else if (relativePath === undefined) {
+      navigate(trail.slice(0, index + 1));
+    } else {
+      onNavigate?.(breadcrumbs.slice(checkoutDepth, index).join("/"));
+    }
+  };
+
+  const readPathFolders = useCallback(async (path: string) => {
+    const directory = pathPickerRoot === null ? null : await lookupLocalDirectory(pathPickerRoot, path);
+    if (directory === null) throw new Error("This folder is unavailable.");
+    const entries = await listLocalDirectory(directory);
+    return { folders: entries.flatMap(({ kind, handle }) => kind === "directory" ? [handle.name] : []) };
+  }, [pathPickerRoot]);
+
+  const choosePath = async (path: string) => {
+    if (checkoutBrowser !== undefined) {
+      const prefix = checkoutBrowser.prefix;
+      const withinRepository = mappingRelative(windows ? prefix.toLowerCase() : prefix, windows ? path.toLowerCase() : path) !== null;
+      if (withinRepository) onNavigate?.(segmentsRel(path).slice(checkoutDepth).join("/"));
+      else checkoutBrowser.navigate(path);
+    } else if (relativePath !== undefined) {
+      onNavigate?.(path);
+    } else if (root !== null) {
+      const next = [root];
+      let directory = root;
+      for (const segment of segmentsRel(path)) {
+        directory = await directory.getDirectoryHandle(segment);
+        next.push(directory);
+      }
+      navigate(next);
+    }
+    setPathPickerOpen(false);
+  };
+
+  const parseLocalPath = (value: string) => {
+    const base = checkoutBrowser?.rootPath ?? rootPath ?? "/";
+    if (!windows) return parsePathInput(value, base);
+    const path = value.trim().replaceAll("\\", "/");
+    const normalizedRoot = base.replaceAll("\\", "/").replace(/\/+$/, "");
+    const folded = path.toLowerCase();
+    const foldedRoot = normalizedRoot.toLowerCase();
+    if (folded === foldedRoot || folded.startsWith(foldedRoot + "/")) {
+      return parsePathInput(path.slice(normalizedRoot.length), "/");
+    }
+    if (/^[a-z]:|^\/\//i.test(path)) throw new Error("Choose a folder inside the project root.");
+    return parsePathInput(path, "/");
+  };
+
   const openFolder = async (restore: boolean) => {
     setOpening(true);
     setError(null);
@@ -288,6 +388,7 @@ export function LocalBrowser({
       setExpanded((previous) => { const next = new Set(previous); next.delete(path); return next; });
       setSelected((previous) => new Set([...previous].filter((selectedPath) => !selectedPath.startsWith(path + "/"))));
       if (selectionAnchor.current?.startsWith(path + "/")) selectionAnchor.current = path;
+      if (activePath.current?.startsWith(path + "/")) activePath.current = path;
       return;
     }
     openDirectories.current.set(path, handle);
@@ -313,11 +414,12 @@ export function LocalBrowser({
     });
   };
 
-  const selectRow = (path: string, keys: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }, toggle = false) => {
-    const additive = keys.ctrlKey || keys.metaKey;
-    const start = rows.findIndex((row) => row.path === selectionAnchor.current);
-    const end = rows.findIndex((row) => row.path === path);
-    if (keys.shiftKey && start >= 0 && end >= 0) {
+  const selectRow = (path: string, keys?: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }, toggle = false) => {
+    activePath.current = path;
+    const additive = keys?.ctrlKey || keys?.metaKey;
+    const start = keys?.shiftKey ? rows.findIndex((row) => row.path === selectionAnchor.current) : -1;
+    const end = start >= 0 ? rows.findIndex((row) => row.path === path) : -1;
+    if (start >= 0 && end >= 0) {
       const range = rows.slice(Math.min(start, end), Math.max(start, end) + 1).map((row) => row.path);
       setSelected((previous) => new Set(additive ? [...previous, ...range] : range));
       return;
@@ -332,9 +434,40 @@ export function LocalBrowser({
     });
   };
 
+  const search = createFileNameSearch({
+    rows, name: ({ entry }) => entry.handle.name, query, setQuery, activePath, tree,
+    select: ({ path }) => selectRow(path),
+  });
+
+  useEffect(() => {
+    const path = pendingParent.current;
+    if (path === null || !rows.some((row) => row.path === path)) return;
+    pendingParent.current = null;
+    selectionAnchor.current = path;
+    activePath.current = path;
+    setSelected(new Set([path]));
+    revealTreeRow(tree.current, path);
+  }, [tree, rows]);
+
+  const revealParent = () => {
+    if (relativePath !== undefined && relativePath !== "" && onNavigate !== undefined) {
+      pendingParent.current = relativePath;
+      setQuery("");
+      onNavigate(parentRel(relativePath));
+    } else if (relativePath === "" && checkoutBrowser !== undefined) {
+      setQuery("");
+      checkoutBrowser.navigate(parentRel(checkoutBrowser.prefix), checkoutBrowser.prefix);
+    } else if (relativePath === undefined && trail.length > 1) {
+      pendingParent.current = trail.at(-1)!.name;
+      setQuery("");
+      navigate(trail.slice(0, -1));
+    }
+  };
+
   const prepareContext = (path: string) => {
     if (!selected.has(path)) {
       selectionAnchor.current = path;
+      activePath.current = path;
       setSelected(new Set([path]));
     }
     setContextPath(path);
@@ -569,6 +702,9 @@ export function LocalBrowser({
         }) },
       { label: "Upload to server", disabled: !remoteConnected, run: () => void runOperation(() => sendSelected(items)) },
     ];
+    if (onCheckStatuses !== undefined && items.some(({ path }) => statuses?.has(path) && statuses.get(path) !== "excluded")) {
+      server.unshift({ label: "Refresh comparison status", run: () => onCheckStatuses(items.map(({ path }) => path)) });
+    }
     for (const excluded of [false, true]) {
       const paths = mapped.filter((entry) => entry.excluded !== excluded).map(({ item }) => item.path);
       server.push({
@@ -603,55 +739,94 @@ export function LocalBrowser({
 
   const activeMenu = menuGroups(contextRows);
   const transferDestination = transfer?.destination;
+  const contextFilePath = rootPath === undefined ? undefined : projectFilePath(rootPath,
+    activePath.current !== null && selected.has(activePath.current) ? activePath.current : viewRoot);
 
   return (
-    <section aria-label="Local files" className="flex h-full min-h-0 min-w-0 flex-col bg-background">
-      <div className="border-b border-border/70 bg-card/30 px-3 py-1.5">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <h2 className="mr-auto text-xs font-medium">Local files</h2>
+    <section aria-label="Local files" {...refreshShortcut} onClickCapture={(event) => focusFileTree(event, tree.current)} className="@container flex h-full min-h-0 min-w-0 flex-col bg-background">
+      <div className="shrink-0 space-y-1 border-b border-border/70 bg-card/30 p-1">
+        <div className="flex flex-wrap items-center gap-1 px-1">
+          <div className="mr-auto flex min-w-0 flex-wrap items-center gap-1.5">
+            <h2 className="shrink-0 text-xs font-medium">Local files</h2>
+            {renderRepositoryControls?.(contextFilePath, () => {
+              activePath.current = null;
+              selectionAnchor.current = null;
+              setSelected(new Set());
+            }, refreshVersion + manualRefresh + mutationRefresh)}
+          </div>
           {canManage && folder !== null ? (
             <>
-              <Button variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={operationBusy} onClick={() => startCreate("file")}>New file</Button>
-              <Button variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={operationBusy} onClick={() => startCreate("folder")}>New folder</Button>
+              <Button variant="outline" size="sm" className="h-5.5 px-1.5 text-xs pointer-coarse:h-9" disabled={operationBusy} onClick={() => startCreate("file")}>New file</Button>
+              <Button variant="outline" size="sm" className="h-5.5 px-1.5 text-xs pointer-coarse:h-9" disabled={operationBusy} onClick={() => startCreate("folder")}>New folder</Button>
             </>
           ) : null}
           {supported ? (
-            <Button variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={opening} onClick={() => void openFolder(false)}>
+            <Button variant="outline" size="sm" className="h-5.5 px-1.5 text-xs pointer-coarse:h-9" disabled={opening} onClick={() => void openFolder(false)}>
               Choose folder
             </Button>
           ) : null}
           {root !== null ? (
-            <Button variant="ghost" size="icon" className="size-7" aria-label="Reload local files" title="Reload local files" onClick={() => setManualRefresh((value) => value + 1)}>
+            <Button variant="ghost" size="icon" className="size-5.5 pointer-coarse:size-9" aria-label="Reload local files" title="Reload local files" onClick={() => setManualRefresh((value) => value + 1)}>
               <Icon name="RotateCcw" className="size-3.5" />
             </Button>
           ) : null}
         </div>
-        {root !== null && relativePath !== undefined ? (
-          <nav aria-label="Local path" className="mt-1 flex items-center gap-1 overflow-x-auto">
-            {[root.name, ...localPath].map((part, index) => {
-              const path = localPath.slice(0, index).join("/");
-              return (
-                <Button key={index} variant="ghost" size="sm" className={cn("h-6 px-1 text-xs", dropPath === path && "bg-accent ring-1 ring-ring")}
-                  aria-current={index === localPath.length ? "location" : undefined} onClick={() => onNavigate?.(path)}
-                  {...(canManage ? dropTarget(path) : {})}>
-                  {index > 0 ? <Icon name="ChevronRight" className="size-3" /> : null}
-                  {part}
+        {root !== null && (
+          <div className="flex items-center gap-1">
+            <div className="flex min-w-0 flex-1 items-center gap-1">
+              <nav aria-label="Local path" className="flex h-6 min-w-0 flex-1 items-center overflow-hidden rounded-md border border-input/80 bg-background/60 px-0.5 pointer-coarse:h-9">
+                <Button variant="ghost" size="sm" className={cn("h-5 shrink-0 gap-0.5 px-1 text-xs pointer-coarse:h-8", dropPath === "" && "bg-accent ring-1 ring-ring")}
+                  aria-label="Local root" aria-current={breadcrumbs.length === 0 ? "location" : undefined} title={checkoutBrowser?.rootPath ?? rootPath ?? root.name}
+                  onClick={() => goToCrumb(0)} {...(canManage && checkoutDepth === 0 ? dropTarget("") : {})}>
+                  <Icon name="FolderOpen" className="size-3.5" />
+                  <span>Root</span>
                 </Button>
-              );
-            })}
-          </nav>
-        ) : trail.length > 0 ? (
-          <nav aria-label="Local path" className="mt-1 flex items-center gap-1 overflow-x-auto">
-            {trail.map((part, index) => (
-              <Button key={index} variant="ghost" size="sm" className="h-6 px-1 text-xs" aria-current={part === folder ? "location" : undefined} onClick={() => navigate(trail.slice(0, index + 1))}>
-                {index > 0 ? <Icon name="ChevronRight" className="size-3" /> : null}
-                {part.name}
+                {breadcrumbs.length > 1 && (
+                  <Button type="button" variant="ghost" size="icon" className="size-5 shrink-0 pointer-coarse:size-8 @lg:hidden"
+                    aria-label="Go to parent folder" title={breadcrumbs.slice(0, -1).join("/")} onClick={() => goToCrumb(breadcrumbs.length - 1)}>
+                    <Icon name="ArrowUp" aria-hidden="true" />
+                  </Button>
+                )}
+                {breadcrumbs.map((part, index) => {
+                  const path = breadcrumbs.slice(0, index + 1).join("/");
+                  const dropFolder = index + 1 < checkoutDepth ? undefined : breadcrumbs.slice(checkoutDepth, index + 1).join("/");
+                  const current = index === breadcrumbs.length - 1;
+                  return (
+                    <span key={path} className={cn("min-w-0 items-center", current ? "flex" : "hidden @lg:flex")}>
+                      <Icon name="ChevronRight" className="hidden size-3 shrink-0 text-muted-foreground @lg:block" />
+                      <Button variant="ghost" size="sm" className={cn("h-5 min-w-0 gap-0.5 px-1 text-xs pointer-coarse:h-8", dropPath === dropFolder && "bg-accent ring-1 ring-ring")}
+                        aria-current={current ? "location" : undefined} title={path}
+                        onClick={() => current ? setPathPickerOpen(true) : goToCrumb(index + 1)}
+                        {...(canManage && dropFolder !== undefined ? dropTarget(dropFolder) : {})}>
+                        <span className="max-w-32 truncate">{part}</span>
+                      </Button>
+                    </span>
+                  );
+                })}
+              </nav>
+              <Button type="button" variant="ghost" size="icon" className="size-6 shrink-0 pointer-coarse:size-9" aria-label="Choose local path"
+                title="Go to local folder" aria-haspopup="dialog" onClick={() => setPathPickerOpen(true)}>
+                <Icon name="FolderOpen" aria-hidden="true" />
               </Button>
-            ))}
-          </nav>
-        ) : null}
+            </div>
+            <FileNameSearch {...search} switchTree={switchTree} />
+          </div>
+        )}
       </div>
-      <div className={cn("min-h-0 flex-1 overflow-auto p-2", dropPath === viewRoot && "ring-1 ring-inset ring-ring")}
+      {pathPickerRoot !== null && pathPickerOpen && (
+        <FolderPathDialog side="local" initialPath={breadcrumbs.join("/")}
+          rootName={`${pathPickerRoot.name} (root)`} parsePath={parseLocalPath} readFolders={readPathFolders}
+          onClose={() => setPathPickerOpen(false)} onChoose={choosePath} />
+      )}
+      <div ref={tree} tabIndex={0} role="group" aria-label="Local file tree"
+        onKeyDown={(event) => navigateFileTree(event, {
+          rows, currentPath: activePath.current, expanded,
+          isFolder: ({ entry }) => entry.kind === "directory",
+          toggleFolder: ({ path, entry }) => { if (entry.kind === "directory") void expandDirectory(path, entry.handle); },
+          select: ({ path }, keys) => selectRow(path, keys),
+          revealParent, switchTree, search,
+        })}
+        className={cn("min-h-0 flex-1 overflow-auto p-1 focus:outline-none focus:ring-1 focus:ring-inset focus:ring-blue-500/50", dropPath === viewRoot && "ring-1 ring-inset ring-ring")}
         onDragOver={(event) => {
           if (!(event.target as Element).closest("[data-local-path]")) dropTarget(viewRoot).onDragOver(event);
         }}
@@ -685,7 +860,7 @@ export function LocalBrowser({
         ) : entries !== undefined ? (
           <ContextMenu>
           <ContextMenuTrigger asChild disabled={!canManage}>
-          <ul className="divide-y divide-border/60 rounded-lg border border-border/80 bg-card" onContextMenuCapture={(event) => {
+          <ul className={cn(fileTreeColumns, "overflow-x-auto divide-y divide-border/60 rounded-lg border border-border/80 bg-card")} onContextMenuCapture={(event) => {
             const path = (event.target as Element).closest<HTMLElement>("[data-local-path]")?.dataset.localPath;
             if (path === undefined || !canManage) {
               setContextPath(null);
@@ -697,23 +872,26 @@ export function LocalBrowser({
             {rows.map((row) => {
               const { entry, path, depth } = row;
               const name = entry.handle.name;
+              const highlightedName = highlightFileName(name, searchPattern);
               const match = matchMapping(mappings, "local", path);
               const mapped = match !== undefined;
               const status = statuses?.get(path);
+              const checkSelection = selected.has(path) && selectedRows.length > 1;
               const git = gitInfo(path);
               const gitTitle = git === undefined ? undefined : `Git: ${gitStatusLabels[git]}`;
               return (
-                <li key={path} data-local-path={path} data-selected={selected.has(path) || undefined}
+                <li key={path} data-tree-path={path} data-local-path={path} data-selected={selected.has(path) || undefined}
                   draggable={canManage && !operationBusy}
                   onClickCapture={(event) => {
-                    if (!canManage || !event.currentTarget.contains(event.target as Node) || !(event.shiftKey || event.ctrlKey || event.metaKey)) return;
+                    if (!event.currentTarget.contains(event.target as Node) || !(event.shiftKey || event.ctrlKey || event.metaKey)) return;
                     event.preventDefault();
                     event.stopPropagation();
                     selectRow(path, event);
                   }}
                   onClick={(event) => {
                     const target = event.target as Element;
-                    if (canManage && event.currentTarget.contains(target) && !target.closest("button,input")) selectRow(path, event);
+                    const control = target.closest("button,input");
+                    if (event.currentTarget.contains(target) && (control === null || control.hasAttribute("data-select-row"))) selectRow(path, event);
                   }}
                   onDragStart={(event) => {
                     if (!canManage || operationBusy) return;
@@ -724,46 +902,43 @@ export function LocalBrowser({
                   }}
                   onDragEnd={() => { dragging.current = null; setDropPath(null); }}
                   {...(canManage && entry.kind === "directory" ? dropTarget(path) : {})} data-mapped={mapped || undefined} title={status === "excluded" ? comparisonLabels.excluded : undefined} className={cn(
-                  "flex items-center gap-2 py-1.5 pr-2 text-sm hover:bg-accent/40",
+                  "relative flex min-h-[22px] items-center gap-1 pr-1 text-xs leading-4 hover:bg-accent/40 pointer-coarse:min-h-10 pointer-coarse:text-sm",
                   remoteConnected && relativePath !== undefined && !mapped && "bg-orange-500/5 hover:bg-orange-500/10",
                   remoteConnected && status === "excluded" && "bg-violet-500/10 hover:bg-violet-500/15",
-                  selected.has(path) && "outline outline-1 -outline-offset-1 outline-ring",
+                  "data-[selected=true]:bg-blue-500/15 data-[selected=true]:hover:bg-blue-500/20",
                   dropPath === path && "bg-accent ring-1 ring-inset ring-ring",
-                )} style={{ paddingInlineStart: `min(${8 + depth * 15}px, 24%)` }}>
-                  {canManage || entry.kind === "file" ? (
-                    <input type="checkbox" aria-label={name} title={`Select ${name}`} checked={selected.has(path)}
-                      onClick={(event) => { if (!(event.shiftKey || event.ctrlKey || event.metaKey) || !canManage) selectRow(path, event, true); }}
-                      onChange={() => { /* Click and keyboard activation share the selection handler. */ }} />
-                  ) : null}
+                )} style={fileTreeRowStyle(depth)}>
+                  <input type="checkbox" className="peer sr-only" aria-label={`Select ${name}`} checked={selected.has(path)}
+                    onClick={(event) => { if (!(event.shiftKey || event.ctrlKey || event.metaKey)) selectRow(path, event, true); }}
+                    onChange={() => { /* Click and keyboard activation share the selection handler. */ }} />
                   {entry.kind === "directory" ? (
                     <>
-                      <button type="button" aria-label={`${expanded.has(path) ? "Collapse" : "Expand"} ${name}`} aria-expanded={expanded.has(path)} className="shrink-0 rounded p-0.5 hover:bg-accent max-md:grid max-md:size-8 max-md:place-items-center" onClick={() => void expandDirectory(path, entry.handle)}>
-                        <Icon name="ChevronRight" className={cn("size-4", expanded.has(path) && "rotate-90")} />
+                      <button type="button" data-select-row aria-label={`${expanded.has(path) ? "Collapse" : "Expand"} ${name}`} aria-expanded={expanded.has(path)} className={cn(fileTreeSlot, "grid h-(--file-tree-slot) place-items-center rounded border-0 p-0 hover:bg-accent")} onClick={() => void expandDirectory(path, entry.handle)}>
+                        <Icon name="ChevronRight" className={cn("size-3.5", expanded.has(path) && "rotate-90")} />
                       </button>
-                      <button type="button" data-git-status={git} title={gitTitle} className="flex min-w-0 items-center gap-2 text-left" onClick={() => {
-                        if (relativePath === undefined) {
-                          navigate([...trail, entry.handle]);
-                        } else onNavigate?.(path);
-                      }}>
-                        <FileTypeIcon kind="dir" name={name} />
-                        <span className={cn("truncate", git && gitStatusColors[git])}>{name}</span>
+                      <button type="button" data-select-row data-git-status={git} title={gitTitle} aria-label={name} className={cn(fileTreeName, "rounded-sm text-left peer-focus-visible:ring-1 peer-focus-visible:ring-ring pointer-coarse:min-h-9")}
+                        aria-expanded={expanded.has(path)} onClick={() => void expandDirectory(path, entry.handle)}>
+                        <FileTreeIcon><FileTypeIcon kind="dir" name={name} gitRepository={entry.handle.gitRepository} /></FileTreeIcon>
+                        <span className={cn("truncate", git && gitStatusColors[git])}>{highlightedName}</span>
                       </button>
                     </>
                   ) : (
                     <>
-                      <button type="button" data-git-status={git} title={gitTitle} className={cn("flex min-w-0 items-center gap-2 rounded-sm text-left hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                      <span aria-hidden="true" className={fileTreeSlot} />
+                      <button type="button" data-select-row data-git-status={git} title={gitTitle} aria-label={name} className={cn(fileTreeName, "rounded-sm text-left hover:underline peer-focus-visible:ring-1 peer-focus-visible:ring-ring pointer-coarse:min-h-9 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                         git && gitStatusColors[git],
                       )} onClick={() => onOpenFile(entry.handle, path)}>
-                        <LocalFileTypeIcon file={entry.handle} />
-                        <span className="truncate">{name}</span>
+                        <FileTreeIcon><LocalFileTypeIcon file={entry.handle} /></FileTreeIcon>
+                        <span className="truncate">{highlightedName}</span>
                       </button>
                     </>
                   )}
-                  <ComparisonDot name={name} status={status} onCheck={match?.mapping.localRoot !== undefined && onCheckStatus !== undefined ? () => onCheckStatus(path) : undefined} />
+                  <ComparisonDot name={name} status={status} checkSelection={checkSelection}
+                    onCheck={onCheckStatuses === undefined ? undefined : checkSelection ? refreshSelection : () => onCheckStatuses([path])} />
                   {canManage ? (
                     <DropdownMenu.Root onOpenChange={(open) => { if (open) prepareContext(path); }}>
                       <DropdownMenu.Trigger asChild>
-                        <Button variant="ghost" size="icon" className="ml-auto size-7 shrink-0" aria-label={`Actions for ${name}`} disabled={operationBusy}>
+                        <Button variant="ghost" size="icon" className="ml-auto size-5 shrink-0 pointer-coarse:size-9" aria-label={`Actions for ${name}`} disabled={operationBusy}>
                           <Icon name="MoreHorizontal" className="size-4" />
                         </Button>
                       </DropdownMenu.Trigger>
@@ -807,15 +982,15 @@ export function LocalBrowser({
           </ContextMenu>
         ) : null}
       </div>
-      {folder !== null ? (
-        <div className="flex items-center justify-between gap-2 border-t border-border/70 px-3 py-1.5">
+      {folder !== null && selectedRows.length > 0 ? (
+        <div className="flex shrink-0 items-center justify-between gap-1 border-t border-border/70 px-2 py-0.5">
           <span className="shrink-0 text-xs text-muted-foreground" aria-live="polite">{selectedRows.length} selected</span>
           <div className="flex flex-wrap justify-end gap-1">
-            {canManage && selectedRows.length > 0 ? <>
-              <Button variant="outline" size="sm" className="h-7 text-xs" disabled={operationBusy} onClick={() => startTransfer("move", selectedRows)}>Move</Button>
-              <Button variant="outline" size="sm" className="h-7 text-xs" disabled={operationBusy} onClick={() => startTransfer("copy", selectedRows)}>Copy</Button>
+            {canManage ? <>
+              <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={operationBusy} onClick={() => startTransfer("move", selectedRows)}>Move</Button>
+              <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={operationBusy} onClick={() => startTransfer("copy", selectedRows)}>Copy</Button>
             </> : null}
-            <Button variant="outline" size="sm" className="h-7 text-xs" disabled={!remoteConnected || selectedRows.length === 0 || operationBusy}
+            <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={!remoteConnected || operationBusy}
               onClick={() => void runOperation(() => sendSelected(selectedRows))}>
               Upload to server
             </Button>

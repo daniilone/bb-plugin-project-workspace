@@ -109,22 +109,17 @@ bb project-workspace import -               # read the JSON from stdin
   Downloads use numbered names when the original name is already taken.
 
 - Open **SSH connections** in the sidebar, click **Connect** on a mount, and browse the
-  remote tree with breadcrumbs: the **>** chevron expands/collapses a folder
-  in place, clicking the folder row navigates into it, and files open in an
-  editor tab. Click the **Name** / **Size** / **Last modified** headers to
+  remote tree. Click the folder name or its chevron to expand or collapse it.
+  Click a file to open it in an editor tab. Click **Name**, **Size**, or **Last modified** to
   sort the listing. Connected mounts appear as tabs at the top of the browser
   so you can jump from server to server; the mounts panel (list) can be hidden
   with the
   panel button, resized by dragging its edge, and reopened from the `Mounts`
   button in the browser area.
-- The address bar doubles as breadcrumb and path input: click it (or the
-  empty space after the crumbs) and it becomes a text field, Explorer-style.
-  Type a root-relative path (`src/app`) or the full remote path
-  (`/srv/app/src/app`, `~/code/src/app`) — the mount root prefix is stripped
-  automatically. Duplicate slashes and `.` segments collapse; `..`, `\`, and
-  NUL bytes are refused before any RPC. **Enter** (or **Go**) jumps there,
-  **Escape** or clicking away cancels. The bar mirrors the current directory
-  whenever you navigate by crumb or row.
+- The folder button beside the breadcrumbs opens a path dialog. Select a folder
+  in the tree or enter a root-relative path (`src/app`) or a full remote path
+  (`/srv/app/src/app`, `~/code/src/app`). The dialog strips the mount root
+  prefix automatically and validates the folder before **Go** changes the listing.
 - The plug button on a mount row (or `bb project-workspace test <name>`) verifies the
   connection end-to-end: SSH auth, SFTP channel, and root resolution — the
   connection is closed again unless it was already open.
@@ -139,10 +134,7 @@ bb project-workspace import -               # read the JSON from stdin
   **Ctrl/Cmd+F** (or **Ctrl/Cmd+H**) and provides match case, whole word,
   regex, next/previous, replace, and replace all.
 - **New file** and **New folder** live in the right-click context menu (on a
-  row or on empty space); rename and delete stay as row actions. The filter
-  box hides files and folders whose name doesn't contain the typed text;
-  inside an expanded folder, a matching item keeps its ancestor folder visible
-  so the hit is reachable.
+  row or on empty space). Rename and delete stay as row actions.
 - **Download file** / **Download folder** are in the same right-click menu
   (right-click a row for that item, or empty space for the current folder).
   A confirmation dialog appears first, then the download streams over the
@@ -295,21 +287,45 @@ BB stores connection assignments and mapping paths on its server. For older
 mappings that were created by choosing a folder in the browser, set the path
 relative to the project’s source folder in **Edit mapping**.
 
-Browse the selected repository and the SSH root independently. Use the
-chevrons to expand folders in either tree. The server lists folders before
+Selecting or saving a mapping opens its local folder in the selected
+repository. The local root button and path navigation work with any mapping
+selected. From a nested repository, the root button returns to the checkout
+root and the path picker can open folders elsewhere in that checkout.
+The local and server panels remember their folders independently.
+The repository and branch controls beside **Local files** show the Git context
+of the selected row, or of the current folder when nothing is selected.
+The branch menu lists local branches in that repository.
+Click a folder name or its chevron to expand or collapse it. Use the folder button beside the
+current path to type a new path or choose one in the folder tree.
+Opening **Files** focuses the last active tree, starting with the local tree.
+Click inside a listing to focus it. **Tab** switches between the local and
+server trees. Type in the focused tree to search the current listing and
+expanded folders. Search also matches names typed in the other English or
+Russian keyboard layout. Matching text is highlighted in each name and the full
+listing stays visible. Search starts at the selected row. **Up** and **Down**
+move to the previous or next match from the current row, wrapping at the ends.
+Without a search, the arrows move through all rows. **Escape**, **Left**, **Right**,
+and **Enter** clear the search.
+**Right** opens a collapsed folder or moves to the next row.
+**Left** collapses an open folder or selects the parent. Hold **Shift** while
+moving between rows to select the visible range. **Enter** activates the current
+entry.
+The server lists folders before
 files in every sort order. Rows outside the mappings have a faint orange
-tint. The dot beside
-each mapped name indicates identical content (green), differences (yellow),
-or an entry found on only one side (red). A grey dot indicates a pending or
-unverified comparison. Click the dot to check a file or folder, or use
-**Check all** to compare the project's mapped folders. Opening a mapped file
-checks that file. **Exclude from comparison** in the mapping accepts
+tint. Visible mapped files are checked automatically by their exact size in
+bytes. Green means the sizes match, yellow means a difference was found, and
+red marks an entry found on only one side. A grey dot indicates a pending or
+unverified comparison. Click a status dot to refresh that row or its selection.
+You can also press and release **Right Ctrl** in the focused tree or choose
+**Refresh comparison status** from a selected row's context menu. Use
+**Check all** to include the contents of mapped folders. Open a mapped file
+to see its content diff. **Exclude from comparison** in the mapping accepts
 one relative path per line. An excluded folder also excludes its contents.
-Both trees show excluded rows with a faint violet background and skip them
-when computing folder comparisons. In the local tree, right-click a mapped
-file or folder to exclude it or include it again. Including a file inside an
-excluded folder creates an exception for that file. The mapping editor
-shows such exceptions with a leading `!`.
+Both trees show excluded rows with a faint violet background. The comparison
+index skips excluded entries and checks any explicitly included descendants.
+Right-click a mapped file or folder in either tree to exclude it or include it
+again. Including an entry inside an excluded folder creates an exception for
+that path. The mapping editor shows such exceptions with a leading `!`.
 
 On the local side, Git changes appear in the filename color. Blue marks
 changed tracked files, red marks untracked files, and orange marks ignored
@@ -322,9 +338,9 @@ Use **Download to project** or **Upload to server** in the file view to copy
 to the exact mapped path. BB asks before replacing an existing file.
 An upload is staged on the server before it replaces an existing file.
 Text preview, editing and line diffs support files up to 4 MiB.
-The project file list follows BB’s directory browser filters. Project reads and
-comparisons use BB’s file API, and downloads into the project are limited to
-25 MiB per file.
+Size checks use directory metadata. The file view reads project contents
+through BB’s file API, and downloads into the project are limited to 25 MiB
+per file.
 
 ## Constraints
 

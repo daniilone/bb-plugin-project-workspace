@@ -852,28 +852,27 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
     },
     fs_mkdir: async ({ mount, path, recursive }) => {
       await guardPaths(mount, [path]);
-      return withMount(mount, async (session, root) => {
+      await withMount(mount, async (session, root) => {
         const absolute = resolveRemote(root, path);
         if (recursive) {
           await ensureRemoteDir(session, absolute);
           if ((await session.stat(absolute)).kind !== "dir") throw new Error("The server destination is not a folder.");
         } else await session.mkdir(absolute);
-        return { created: true };
       });
+      bb.realtime.publish(SSHF_CHANGED, { kind: "file", name: mount });
+      return { created: true };
     },
     fs_delete: async ({ mount, path }) => {
       await guardPaths(mount, [path]);
-      return withMount(mount, async (session, root) => {
-        await session.delete(resolveRemote(root, path));
-        return { removed: true };
-      });
+      await withMount(mount, (session, root) => session.delete(resolveRemote(root, path)));
+      bb.realtime.publish(SSHF_CHANGED, { kind: "file", name: mount });
+      return { removed: true };
     },
     fs_rename: async ({ mount, from, to }) => {
       await guardPaths(mount, [from, to]);
-      return withMount(mount, async (session, root) => {
-        await session.rename(resolveRemote(root, from), resolveRemote(root, to));
-        return { renamed: true };
-      });
+      await withMount(mount, (session, root) => session.rename(resolveRemote(root, from), resolveRemote(root, to)));
+      bb.realtime.publish(SSHF_CHANGED, { kind: "file", name: mount });
+      return { renamed: true };
     },
     fs_write: async ({ mount, path, content }) => {
       await guardPaths(mount, [path]);
@@ -1255,6 +1254,7 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
             const { size } = await withMount(positionals.name, (session, root) =>
               session.writeFile(resolveRemote(root, positionals.path), buffer),
             );
+            bb.realtime.publish(SSHF_CHANGED, { kind: "file", name: positionals.name });
             return { exitCode: 0, stdout: `Wrote ${size} bytes to ${positionals.path}` };
           } catch (error) {
             throw cliError(error);
@@ -1273,6 +1273,7 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
             await withMount(positionals.name, (session, root) =>
               session.mkdir(resolveRemote(root, positionals.path)),
             );
+            bb.realtime.publish(SSHF_CHANGED, { kind: "file", name: positionals.name });
             return { exitCode: 0, stdout: `Created ${positionals.path}` };
           } catch (error) {
             throw cliError(error);
@@ -1291,6 +1292,7 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
             await withMount(positionals.name, (session, root) =>
               session.delete(resolveRemote(root, positionals.path)),
             );
+            bb.realtime.publish(SSHF_CHANGED, { kind: "file", name: positionals.name });
             return { exitCode: 0, stdout: `Deleted ${positionals.path}` };
           } catch (error) {
             throw cliError(error);
@@ -1313,6 +1315,7 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
                 resolveRemote(root, positionals.to),
               ),
             );
+            bb.realtime.publish(SSHF_CHANGED, { kind: "file", name: positionals.name });
             return { exitCode: 0, stdout: `Moved ${positionals.from} → ${positionals.to}` };
           } catch (error) {
             throw cliError(error);

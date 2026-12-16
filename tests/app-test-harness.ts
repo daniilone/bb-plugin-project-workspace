@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, vi } from "vitest";
-import { cleanup, fireEvent, screen } from "@testing-library/react";
+import { afterEach, beforeEach, expect, vi } from "vitest";
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { loadPluginApp } from "@get-bb/plugin-sdk/testing/app";
 import type * as SdkApp from "@get-bb/plugin-sdk/app";
 import { resetDraftStore } from "../components/draft-store";
@@ -103,6 +103,15 @@ const expandAllGroups = async () => {
   }
 };
 
+async function goToFolder(browser: Pick<typeof screen, "getByRole">, side: "local" | "server", path: string) {
+  const title = side === "local" ? "Go to local folder" : "Go to server folder";
+  fireEvent.click(browser.getByRole("button", { name: side === "local" ? "Choose local path" : "Edit path" }));
+  const dialog = within(await screen.findByRole("dialog", { name: title }));
+  fireEvent.change(dialog.getByRole("textbox", { name: "Go to path" }), { target: { value: path } });
+  fireEvent.click(dialog.getByRole("button", { name: "Go" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: title })).toBeNull());
+}
+
 const PROD_VIEW = {
   name: "prod",
   host: "example.com",
@@ -112,4 +121,4 @@ const PROD_VIEW = {
   hasPassword: false,
 };
 
-export { app, copyToClipboardMock, expandAllGroups, neverCalled, PROD_VIEW, saveFileMock, toastMock };
+export { app, copyToClipboardMock, expandAllGroups, goToFolder, neverCalled, PROD_VIEW, saveFileMock, toastMock };
