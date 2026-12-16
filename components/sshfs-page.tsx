@@ -27,10 +27,10 @@ import { parseWorkspaceRoute, projectViewPath, workspaceViews, type WorkspaceVie
 import { PROJECT_PICKER_PATH, readWorkspaceFolders, rememberWorkspaceFolder, rememberWorkspaceSubPath } from "./workspace-state";
 import { RemoteFileEditor } from "./file-editor";
 import { SshTerminal } from "./ssh-terminal";
-import type { LocalFileHandle, LocalFolderHandle } from "./local-files";
-import { LocalBrowser, type SelectedLocalFile } from "./local-browser";
+import { copyRemoteToLocal, downloadUrl, lookupLocalDirectory, type LocalFileHandle, type LocalFolderHandle } from "./local-files";
+import { LocalBrowser, type SelectedLocalFile, type SelectedProjectEntry } from "./local-browser";
 import { FileComparisonDialog, type FileComparisonTarget } from "./file-comparison";
-import { openProjectFile, projectFolderHandle, type ProjectFolderHandle } from "./project-files";
+import { isWindowsProjectPath, openProjectFile, projectFolderHandle, validProjectEntryName, type ProjectFolderHandle } from "./project-files";
 import { comparisonLabels, mappingsInRepository, matchMapping, setComparisonExcluded, useMappedComparison, type RemoteListing } from "./compare-files";
 import { FolderMappingDialog, mappingPath, mappingRelative, projectWorkspace, readProjectBindings, storeProjectBindings, type FolderMapping } from "./project-folders";
 import { RemoteBrowser } from "./remote-browser";
@@ -796,18 +796,17 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     }
   };
 
-  const updateComparisonRule = async (path: string, excluded: boolean) => {
+  const updateComparisonRule = async (paths: string[], excluded: boolean) => {
     if (binding === undefined || savingComparisonRule.current) return;
-    const match = matchMapping(checkoutMappings, "local", joinRel(prefix, path));
-    if (match === undefined) return;
+    const changes = paths.map((path) => matchMapping(checkoutMappings, "local", joinRel(prefix, path)));
+    if (!changes.some((change) => change !== undefined)) return;
     savingComparisonRule.current = true;
     setComparisonRuleSaving(true);
     try {
       await persistWorkspace(fileProject, {
         ...binding,
-        mappings: binding.mappings.map((entry) => entry.id === match.mapping.id
-          ? setComparisonExcluded(entry, match.relative, excluded)
-          : entry),
+        mappings: binding.mappings.map((entry) => changes.reduce((mapping, change) =>
+          change?.mapping.id === mapping.id ? setComparisonExcluded(mapping, change.relative, excluded) : mapping, entry)),
       });
     } catch (cause) {
       toast.error(errorMessage(cause));
@@ -826,7 +825,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     return match === undefined ? undefined : mappingPath(match.mapping.remoteRoot, match.relative);
   };
 
-  const openLocalFile = (path: string, browserFile?: LocalFileHandle) => {
+  const openLocalFile = (path: string, browserFile?: LocalFileHandle, view?: "local") => {
     const file = comparisonRoot?.fileAt(path) ?? browserFile;
     if (file === undefined) return;
     const serverPath = mappedServerPath(path);
@@ -844,7 +843,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
       localRoot: comparisonRoot,
       relative: serverPath === undefined ? undefined : path,
       server,
-      initialView: server === undefined ? "local" : "diff",
+      initialView: view ?? (server === undefined ? "local" : "diff"),
     });
   };
 
@@ -882,19 +881,85 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     toast.success(`Queued ${uploads.length} ${uploads.length === 1 ? "file" : "files"} for the server`);
   };
 
-  const uploadLocalFiles = async (selection: SelectedLocalFile[]) => {
-    if (!selectedConfig?.connected) return;
+  const downloadLocalSelection = async (selection: SelectedProjectEntry[]) => {
+    if (!selectedConfig?.connected || comparisonRoot === null || location === undefined) throw new Error("The project or its SSH connection is unavailable.");
+    const root = comparisonRoot;
+    const windows = isWindowsProjectPath(location.rootPath);
+    const mountName = selectedConfig.name;
+
+    const downloadFile = async (local: string, remote: string) => {
+      const directory = await lookupLocalDirectory(root, parentRel(local), true);
+      if (directory === null) throw new Error(`The local folder for ${local} is unavailable.`);
+      const name = baseName(local);
+      let mode: "replace" | "create" = "replace";
+      try {
+        await directory.getFileHandle(name);
+      } catch (cause) {
+        if (!(cause instanceof DOMException) || cause.name !== "NotFoundError") throw cause;
+        mode = "create";
+      }
+      await copyRemoteToLocal(directory, name, downloadUrl(pluginId, mountName, remote), mode);
+    };
+
+    const downloadFolder = async (local: string, remote: string, mappingId: string): Promise<void> => {
+      const listing = await rpc.call("fs_list", { mount: mountName, path: remote || "." });
+      if (listing.truncated) throw new Error(`Server listing is incomplete for ${remote || "/"}.`);
+      if (await lookupLocalDirectory(root, local, true) === null) throw new Error(`Folder unavailable: ${local}`);
+      const entries = listing.entries.filter(({ kind }) => kind === "file" || kind === "dir");
+      const names = new Set(entries.map(({ name }) => windows ? name.toLowerCase() : name));
+      if (names.size !== entries.length || entries.some(({ name }) => !validProjectEntryName(name, windows))) {
+        throw new Error("The server folder contains names that conflict or are invalid on this machine.");
+      }
+      for (const entry of entries) {
+        const localChild = joinRel(local, entry.name);
+        if (matchMapping(mappings, "local", localChild)?.mapping.id !== mappingId) continue;
+        const remoteChild = joinRel(remote, entry.name);
+        if (entry.kind === "dir") await downloadFolder(localChild, remoteChild, mappingId);
+        else if (entry.kind === "file") await downloadFile(localChild, remoteChild);
+      }
+    };
+
+    const failures: string[] = [];
+    for (const { path, entry } of selection) {
+      try {
+        const match = matchMapping(mappings, "local", path);
+        if (match === undefined) throw new Error("Map this item to a server folder first.");
+        const remote = mappingPath(match.mapping.remoteRoot, match.relative);
+        if (entry.kind === "directory") await downloadFolder(path, remote, match.mapping.id);
+        else await downloadFile(path, remote);
+        checkPath("local", path);
+      } catch (cause) {
+        failures.push(path + ": " + errorMessage(cause));
+      }
+    }
+    if (failures.length > 0) throw new Error(failures.join(" • "));
+  };
+
+  const uploadLocalFiles = async (selection: SelectedLocalFile[], emptyFolders: string[] = []) => {
+    if (!selectedConfig?.connected) throw new Error("Connect the SSH connection before uploading.");
     const mountName = selectedConfig.name;
     const fallback = fileProject === "" ? getMountCwd(mountName) : getProjectCwd();
-    const uploads = await Promise.all(selection.map(async ({ handle, path }) => {
-      const mapped = mappedServerPath(path);
+    for (const path of emptyFolders) {
+      const match = matchMapping(mappings, "local", path);
+      const target = match === undefined ? joinRel(fallback, path) : mappingPath(match.mapping.remoteRoot, match.relative);
+      if (target !== "") await rpc.call("fs_mkdir", { mount: mountName, path: target, recursive: true });
+    }
+    if (selection.length === 0) {
+      if (emptyFolders.length > 0) toast.success("Created the selected folders on the server");
+      return;
+    }
+    if (fileProject !== "" && location !== undefined) {
+      await uploadProjectFiles(location, selection.map(({ path }) => path));
+      return;
+    }
+    const uploads = await Promise.all(selection.map(async ({ handle }) => {
       const file = await handle.getFile();
-      return { path: joinRel(mapped === undefined ? fallback : parentRel(mapped), file.name), file };
+      return { path: joinRel(fallback, file.name), file };
     }));
     queueLocalUploads(mountName, uploads);
   };
 
-  const uploadGitFiles = async (location: GitFileLocation, paths: string[]) => {
+  const uploadProjectFiles = async (location: GitFileLocation, paths: string[]) => {
     if (!selectedConfig?.connected) throw new Error("Connect the project's SSH connection before uploading.");
     const mountName = selectedConfig.name;
     const prefix = repositoryPrefix(location);
@@ -1426,7 +1491,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
         {workspaceView === "threads" && fileProject !== "" ? <ProjectThreads key={`${fileProject}:${routeThread ?? ""}`} projectId={fileProject} initialThread={routeThread} /> : null}
         {workspaceView === "agents" && fileProject !== "" ? <ProjectAgents key={fileProject} projectId={fileProject} /> : null}
         {workspaceView === "ai-usage" && fileProject !== "" ? <ProjectAiUsagePage key={fileProject} projectId={fileProject} /> : null}
-        {workspaceView === "git" && fileProject !== "" ? <ProjectGit repositories={repositories} onOpenFile={openLocalFile} onUpload={selectedConfig?.connected ? uploadGitFiles : undefined}
+        {workspaceView === "git" && fileProject !== "" ? <ProjectGit repositories={repositories} onOpenFile={openLocalFile} onUpload={selectedConfig?.connected ? uploadProjectFiles : undefined}
           onSshTerminal={selectedConfig?.connected && mapping !== undefined ? () => setProjectTool({
             kind: "terminal", mount: selectedConfig.name, path: mapping.remoteRoot || ".", name: "Git terminal",
           }) : undefined} /> : null}
@@ -1513,7 +1578,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
         <div className="grid min-h-0 min-w-0 flex-1 grid-rows-1 @2xl:grid-cols-2">
           <div className={cn("min-h-0 min-w-0 @2xl:border-r @2xl:border-border", fileSide !== "local" && "hidden @2xl:block")}>
             <LocalBrowser
-              key={treeKey}
+              key={JSON.stringify([fileProject, treeKey])}
               projectId={fileProject || undefined}
               repository={location}
               gitDestination={destination}
@@ -1526,7 +1591,9 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
               onCheckStatus={canCheck ? (path) => checkPath("local", path) : undefined}
               comparisonRuleSaving={comparisonRuleSaving}
               onSetComparisonExcluded={fileProject === "" ? undefined : updateComparisonRule}
-              onOpenFile={(file, path) => openLocalFile(path, file)}
+              onOpenFile={(file, path, view) => openLocalFile(path, file, view)}
+              onOpenGit={fileProject === "" ? undefined : () => showWorkspaceView("git")}
+              onDownload={fileProject === "" ? undefined : downloadLocalSelection}
               remoteConnected={selectedConfig?.connected === true}
               refreshVersion={localRefresh + filesRefresh}
               onDirectoryChange={setLocalDirectory}

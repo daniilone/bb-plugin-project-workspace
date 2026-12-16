@@ -2,10 +2,10 @@ export const WORKSPACE_PATH = "workspace";
 
 export const workspaceViews = {
   threads: "Threads",
-  agents: "Orchestrator",
   files: "Files",
   git: "Git",
   "ai-usage": "AI Usage",
+  agents: "Orchestrator",
 } as const;
 export type WorkspaceView = keyof typeof workspaceViews;
 

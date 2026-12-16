@@ -6,6 +6,7 @@ import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
 import { gitCommandArgs } from "./lib/git-actions";
 import { gitHostContract, type GitAction, type GitDetail, type GitDetailResult, type GitDiff, type GitFile, type GitSnapshot, type GitFileRevision, type GitTreeStatus } from "./lib/git-contract";
+import { copyProjectEntry } from "./lib/project-copy";
 import { splitGitPatch } from "./lib/git-patch";
 import { parseGitBlame, treeStatus } from "./lib/git-file";
 
@@ -275,6 +276,10 @@ async function gitAction(cwd: string, action: GitAction, signal: AbortSignal) {
 export default experimental_defineHostEntry({
   contract: gitHostContract,
   handlers: {
+    async projectCopy({ cwd, from, to }, { signal }) {
+      await copyProjectEntry(cwd, from, to, signal);
+      return { ok: true as const };
+    },
     async snapshot({ cwd }, { signal }) {
       if (!await repositoryRoot(cwd, signal)) {
         return { initialized: false, ...parseGitStatus(""), operation: null, remotes: [] };

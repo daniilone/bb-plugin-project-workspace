@@ -131,11 +131,20 @@ it("opens the shared dialogue from a worker thread and loads older messages", as
 it("shows profile and agent badges and connects children at each visible level", async () => {
   const projectId = "proj_badges";
   const readModel = vi.fn(() => "last-codex-model");
+  const readCatalog = vi.fn(async () => ({
+    models: [
+      { model: "lead-model", displayName: "Lead Model", supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
+    ],
+    selectedOnlyModels: [
+      { model: "coordinator-model", displayName: "Coordinator Model", supportedReasoningEfforts: [{ reasoningEffort: "xhigh", label: "Extra High" }] },
+    ],
+    providers: [{ id: "codex", reasoningLevels: [{ id: "high", label: "High" }] }],
+  }) as never);
   const badges: Record<string, ThreadBadges> = {
-    thr_root: { profile: { kind: "orchestrator", name: "Доставка", detail: "coordinator-model", color: "#fafafa" } },
+    thr_root: { profile: { kind: "orchestrator", name: "Доставка", detail: "coordinator-model", providerId: "other-provider", reasoningLevel: "xhigh", color: "#fafafa" } },
     thr_team: {
       profile: { kind: "team", name: "Разработка", detail: "Руководитель", color: "#115599" },
-      agent: { name: "Руководитель", team: "Разработка", role: "Team lead", model: "lead-model" },
+      agent: { name: "Руководитель", team: "Разработка", role: "Team lead", model: "lead-model", reasoningLevel: "high" },
     },
     thr_agent: {
       topic: "Проверить экспорт",
@@ -154,8 +163,12 @@ it("shows profile and agent badges and connects children at each visible level",
         return Object.fromEntries(keys.map((id) => [id, badges[id] ?? null]));
       },
     },
+    sdk: { providers: { models: readCatalog } },
     sidebarThreads: { threads: [
-      thread("thr_root", projectId, "Coordinator thread"),
+      {
+        ...thread("thr_root", projectId, "Coordinator thread"),
+        environment: { id: "env_runtime", name: null, branchName: null, path: null, isWorktree: null, providerId: null, workspaceDisplayKind: null },
+      },
       {
         ...thread("thr_team", projectId, "Team thread"),
         parentThreadId: "thr_root", status: "active", runtimeStatus: "active", indicator: "runtime",
@@ -210,19 +223,20 @@ it("shows profile and agent badges and connects children at each visible level",
     expect(readModel).not.toHaveBeenCalled();
 
     const tooltips = [
-      { icon: badge(root, "orchestrator"), fields: [["Coordinator", "Доставка"], ["Model", "coordinator-model"]] },
-      { icon: badge(team, "team"), fields: [["Team", "Разработка"], ["Team lead", "Руководитель"], ["Model", "lead-model"]] },
+      { icon: badge(root, "orchestrator"), fields: [["Coordinator", "Доставка"], ["Model", "Coordinator Model Extra High"]] },
+      { icon: badge(team, "team"), fields: [["Team", "Разработка"], ["Team lead", "Руководитель"], ["Model", "Lead Model High"]] },
       { icon: badge(agent, "agent"), fields: [["Worker", "Проверка"], ["Team", "Разработка"], ["Role", "Worker"], ["Model", "review-model"]] },
     ];
     for (const { icon, fields } of tooltips) {
       fireEvent.pointerMove(icon!, { pointerType: "mouse" });
       const tooltip = await screen.findByRole("tooltip");
+      await waitFor(() => expect(Array.from(tooltip.querySelectorAll("strong"), (value) => value.textContent)).toEqual(fields.map(([, value]) => value)));
       const values = Array.from(tooltip.querySelectorAll("strong"));
-      expect(values.map((value) => value.textContent)).toEqual(fields.map(([, value]) => value));
       expect(values.map((value) => value.parentElement?.textContent)).toEqual(fields.map(([label, value]) => `${label}: ${value}`));
       fireEvent.keyDown(document, { key: "Escape" });
     }
 
+    expect(readCatalog).toHaveBeenCalledWith(expect.objectContaining({ environmentId: "env_runtime", providerId: "other-provider", selectedModel: "coordinator-model" }));
     fireEvent.focus(plain);
     await waitFor(() => expect(plain.getAttribute("aria-description")).toContain("Last used model last-codex-model"));
     expect(readModel).toHaveBeenCalledWith({ projectId, threadId: "thr_plain" });

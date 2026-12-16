@@ -75,12 +75,13 @@ export type ThreadAgentSummary = z.infer<typeof bindingSummary>;
 
 const threadBadges = z.object({
   topic: z.string().optional(),
-  profile: z.object({ kind: z.enum(["orchestrator", "team"]), name: z.string(), detail: z.string(), color: badgeColor }).optional(),
+  profile: z.object({ kind: z.enum(["orchestrator", "team"]), name: z.string(), detail: z.string(), providerId: z.string().optional(), reasoningLevel: z.string().optional(), color: badgeColor }).optional(),
   agent: z.object({
     name: z.string(),
     team: z.string(),
     role: z.enum(["Team lead", "Worker"]),
     model: z.string().nullable(),
+    reasoningLevel: z.string().optional(),
     color: badgeColor,
   }).optional(),
 }).nullable();

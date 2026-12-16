@@ -850,10 +850,14 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
         };
       });
     },
-    fs_mkdir: async ({ mount, path }) => {
+    fs_mkdir: async ({ mount, path, recursive }) => {
       await guardPaths(mount, [path]);
       return withMount(mount, async (session, root) => {
-        await session.mkdir(resolveRemote(root, path));
+        const absolute = resolveRemote(root, path);
+        if (recursive) {
+          await ensureRemoteDir(session, absolute);
+          if ((await session.stat(absolute)).kind !== "dir") throw new Error("The server destination is not a folder.");
+        } else await session.mkdir(absolute);
         return { created: true };
       });
     },

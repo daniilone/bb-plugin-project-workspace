@@ -140,6 +140,7 @@ describe("Project Workspace Git working files", () => {
         fs_list: listServer, fs_read: readServer, fs_write: neverCalled, fs_mkdir: neverCalled, fs_delete: neverCalled, fs_rename: neverCalled,
         terminal_open: neverCalled, terminal_write: neverCalled, terminal_resize: neverCalled, terminal_close: neverCalled,
         tmux_list: neverCalled, tmux_create: neverCalled, tmux_reconnect: neverCalled, tmux_delete: neverCalled,
+        project_copy: neverCalled,
         git_snapshot: ({ sourceId }) => ({
           initialized: true, branch: sourceId === alternate.id ? "feature" : "main", head: "a".repeat(40),
           upstream: null, ahead: 0, behind: 0, operation: null, remotes: [],
@@ -500,6 +501,7 @@ describe("Project Workspace checkout and repository selection", () => {
         fs_list: listServer, fs_read: readServer, fs_write: neverCalled, fs_mkdir: neverCalled, fs_delete: neverCalled, fs_rename: neverCalled,
         terminal_open: neverCalled, terminal_write: neverCalled, terminal_resize: neverCalled, terminal_close: neverCalled,
         tmux_list: neverCalled, tmux_create: neverCalled, tmux_reconnect: neverCalled, tmux_delete: neverCalled,
+        project_copy: neverCalled,
         git_snapshot: snapshot, git_tree: tree, git_detail: neverCalled, git_action: neverCalled, git_diff: neverCalled,
         git_file_revision: revision,
       },
@@ -1052,6 +1054,7 @@ describe("SSH connections page", () => {
     const slot = renderSlot<{ projectId: string }, typeof workspaceGitContract>({ component: StandaloneProjectGit }, { projectId: "proj_main" }, {
       experimental_rpcContract: workspaceGitContract,
       rpc: {
+        project_copy: neverCalled,
         git_snapshot: () => ({
           initialized: true, branch: "main", head: "a".repeat(40), upstream: "origin/main", ahead: 1, behind: 0,
           operation: null, remotes: ["origin"], fileCount: 1,
@@ -1105,6 +1108,7 @@ describe("SSH connections page", () => {
     }, { subPath: "" }, {
       experimental_rpcContract: workspaceGitContract,
       rpc: {
+        project_copy: neverCalled,
         git_snapshot: neverCalled, git_action: neverCalled, git_diff: neverCalled, git_detail: neverCalled,
         git_tree: () => [{ path: "src/file.txt", status: "modified" }],
         git_file_revision: () => ({

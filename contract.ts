@@ -319,7 +319,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({ size: z.number().int().min(0), mtimeMs: z.number().int().min(0).nullable() }),
   },
   fs_mkdir: {
-    input: z.object({ mount: mountNameSchema, path: z.string().min(1).max(4096) }),
+    input: z.object({ mount: mountNameSchema, path: z.string().min(1).max(4096), recursive: z.boolean().optional() }),
     output: z.object({ created: z.boolean() }),
   },
   fs_delete: {

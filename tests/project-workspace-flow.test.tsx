@@ -405,6 +405,25 @@ describe("Project Workspace end to end", () => {
     expect(await screen.findByRole("dialog", { name: "src/site/remote.txt" })).toBeTruthy();
     await waitFor(() => expect(fetchTransfer.mock.calls.filter(([url]) => url.includes("fingerprint=true"))).toHaveLength(checksBeforeServerOpen + 1));
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    const localRemote = local.getByRole("checkbox", { name: "remote.txt" });
+    if (!(localRemote as HTMLInputElement).checked) fireEvent.click(localRemote);
+    fireEvent.click(local.getByRole("button", { name: "draft.txt" }), { ctrlKey: true });
+    fireEvent.contextMenu(local.getByRole("button", { name: "remote.txt" }));
+    const downloads = writeProjectFile.mock.calls.length;
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Download from server" }));
+    const downloadSelection = within(await screen.findByRole("dialog", { name: "Download from server?" }));
+    expect(writeProjectFile.mock.calls).toHaveLength(downloads);
+    fireEvent.click(downloadSelection.getByRole("button", { name: "Download" }));
+    await waitFor(() => expect(writeProjectFile.mock.calls).toHaveLength(downloads + 2));
+    expect(projectFiles.get("/workspace/main/src/site/draft.txt")).toBe("from server");
+
+    fireEvent.contextMenu(local.getByRole("button", { name: "remote.txt" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Upload to server" }));
+    const uploadSelection = within(await screen.findByRole("dialog", { name: "Replace server files?" }));
+    expect(uploadSelection.getByText("prod:/docs/remote.txt")).toBeTruthy();
+    expect(uploadSelection.getByText("prod:/docs/draft.txt")).toBeTruthy();
+    fireEvent.click(uploadSelection.getByRole("button", { name: "Cancel" }));
+
     fireEvent.click(local.getByRole("button", { name: "sub" }));
     expect(await local.findByText("Empty folder")).toBeTruthy();
     expect(server.getByTitle("Compare remote.txt")).toBeTruthy();

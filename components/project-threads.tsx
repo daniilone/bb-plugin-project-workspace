@@ -128,17 +128,54 @@ function ThreadRow({ thread, depth, hasChildren, hiddenChildren, badges, provide
     enabled: !badgeName && (badgeOpen || rowFocused),
   });
   const providerName = provider?.displayName ?? thread.providerId;
+  const model = profile?.kind === "orchestrator" ? profile.detail : agent?.model;
+  const reasoningLevel = profile?.kind === "orchestrator" ? profile.reasoningLevel : agent?.reasoningLevel;
+  const sdk = useSdk();
+  const projectId = thread.projectId;
+  const environmentId = thread.environment?.id;
+  const modelProviderId = profile?.providerId ?? thread.providerId;
+  const catalogKey = JSON.stringify([projectId, environmentId, modelProviderId, model]);
+  const [catalog, setCatalog] = useState<{
+    key: string;
+    result: Awaited<ReturnType<typeof sdk.providers.models>>;
+  }>();
+  const showBadgeDetails = badgeOpen || rowFocused;
+  useEffect(() => {
+    if (!model || !showBadgeDetails || catalog?.key === catalogKey) return;
+    const controller = new AbortController();
+    void sdk.providers.models({
+      ...(environmentId ? { environmentId } : { projectId }),
+      providerId: modelProviderId,
+      selectedModel: model,
+      preferCached: true,
+      signal: controller.signal,
+    }).then((result) => {
+      if (!controller.signal.aborted) setCatalog({ key: catalogKey, result });
+    }).catch(() => {
+      // The configured identifiers remain available when the catalog cannot be loaded.
+    });
+    return () => controller.abort();
+  }, [sdk, showBadgeDetails, catalog?.key, catalogKey, environmentId, projectId, modelProviderId, model]);
+
+  const modelCatalog = catalog?.key === catalogKey ? catalog.result : undefined;
+  const catalogModel = modelCatalog?.models.find((item) => item.model === model)
+    ?? modelCatalog?.selectedOnlyModels.find((item) => item.model === model);
+  const effort = reasoningLevel || catalogModel?.defaultReasoningEffort;
+  const effortLabel = catalogModel?.supportedReasoningEfforts.find((item) => item.reasoningEffort === effort)?.label
+    ?? modelCatalog?.providers.find((item) => item.id === modelProviderId)?.reasoningLevels?.find((item) => item.id === effort)?.label
+    ?? effort;
+  const modelLabel = [catalogModel?.displayName || model, effortLabel].filter(Boolean).join(" ") || "Unavailable";
   const badgeFields: [label: string, value: string][] = [];
   if (profile?.kind === "orchestrator") {
-    badgeFields.push(["Coordinator", profile.name], ["Model", profile.detail]);
+    badgeFields.push(["Coordinator", profile.name], ["Model", modelLabel]);
   } else if (badgeKind === "team" && badgeName) {
     const lead = agent?.role === "Team lead" && agent.team === badgeName ? agent : undefined;
     badgeFields.push(
       ["Team", badgeName], ["Team lead", lead?.name ?? profile?.detail ?? "Unavailable"],
-      ["Model", agent?.model ?? "Unavailable"],
+      ["Model", modelLabel],
     );
   } else if (agent) {
-    badgeFields.push(["Worker", agent.name], ["Team", agent.team], ["Role", agent.role], ["Model", agent.model ?? "Unavailable"]);
+    badgeFields.push(["Worker", agent.name], ["Team", agent.team], ["Role", agent.role], ["Model", modelLabel]);
   }
   const lastModelDetail = !badgeName && lastModel ? "Last used model " + lastModel : undefined;
   const statusLabel = thread.isArchived ? "Archived" : status.label;
@@ -174,7 +211,7 @@ function ThreadRow({ thread, depth, hasChildren, hiddenChildren, badges, provide
         >
           <Tooltip.Provider delayDuration={0}>
             {badgeName ? (
-              <ThreadBadgeTooltip content={badgeFields.map(([label, value]) => (
+              <ThreadBadgeTooltip onOpenChange={setBadgeOpen} content={badgeFields.map(([label, value]) => (
                 <div key={label}>{label}: <strong>{value}</strong></div>
               ))}>
                 <span className="size-5 shrink-0">

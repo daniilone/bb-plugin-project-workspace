@@ -32,6 +32,10 @@ export function registerWorkspaceGit(bb: BbPluginApi) {
   const pendingWrites = new Set<string>();
 
   bb.rpc.register(workspaceGitContract, {
+    project_copy: async (input, { experimental_signal: signal }) => {
+      const { cwd, hostId } = await resolveDestination(input, signal);
+      return getHost().call("projectCopy", { cwd, from: input.from, to: input.to }, { hostId, signal, timeoutMs: 100_000 });
+    },
     git_snapshot: async (input, { experimental_signal: signal }) => {
       const { cwd, hostId } = await resolveDestination(input, signal);
       return getHost().call("snapshot", { cwd }, { hostId, signal });

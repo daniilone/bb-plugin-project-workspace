@@ -102,7 +102,11 @@ const detailResult = z.object({
   text: z.string().optional(),
 });
 
+const projectCopy = z.object({ from: path, to: path });
+const projectCopyResult = z.object({ ok: z.literal(true) });
+
 export const gitHostContract = defineRpcContract({
+  projectCopy: { input: projectCopy.extend({ cwd: path }), output: projectCopyResult },
   snapshot: { input: z.object({ cwd: path }), output: snapshot },
   tree: { input: z.object({ cwd: path }), output: tree },
   fileRevision: { input: z.object({ cwd: path, path }), output: fileRevision },
@@ -112,6 +116,7 @@ export const gitHostContract = defineRpcContract({
 });
 
 export const workspaceGitContract = defineRpcContract({
+  project_copy: { input: destination.extend(projectCopy.shape), output: projectCopyResult },
   git_snapshot: { input: destination, output: snapshot },
   git_tree: { input: destination, output: tree },
   git_file_revision: { input: destination.extend({ path }), output: fileRevision },

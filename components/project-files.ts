@@ -10,8 +10,17 @@ export interface ProjectFolderHandle extends LocalFolderHandle {
   fileAt(relativePath: string): LocalFileHandle;
 }
 
+export function isWindowsProjectPath(rootPath: string): boolean {
+  return /^[a-z]:|^\\\\/i.test(rootPath);
+}
+
+export function validProjectEntryName(name: string, windows: boolean): boolean {
+  return name.trim() !== "" && name !== "." && name !== ".." && !/[/\0]/.test(name) &&
+    !(windows && (/[<>:"\\|?*\x00-\x1f]|[ .]$/.test(name) || /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(name)));
+}
+
 export function projectFilePath(rootPath: string, relativePath: string): string {
-  const windows = /^[a-z]:|^\\\\/i.test(rootPath);
+  const windows = isWindowsProjectPath(rootPath);
   const separator = windows ? "\\" : "/";
   const root = windows ? rootPath.replaceAll("/", separator) : rootPath;
   return (root.endsWith(separator) ? root : root + separator) + relativePath.replaceAll("/", separator);
