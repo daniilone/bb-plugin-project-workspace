@@ -32,6 +32,7 @@ describe("Project Workspace end to end", () => {
       async *values(): AsyncGenerator<typeof localFile | { name: string; kind: string }> { yield localFile; },
       getFileHandle,
     }));
+    const writeServer = vi.fn(({ content }: { content: string }) => ({ size: content.length, mtimeMs: null }));
     const mappedFilePath = "/workspace/main/src/site/remote.txt";
     const projectFiles = new Map([
       ["/workspace/main/outside-mapping.txt", ""],
@@ -193,7 +194,7 @@ describe("Project Workspace end to end", () => {
             };
           },
           fs_read: ({ path }) => ({ path, content: "from server", size: 11, mtimeMs: null, isBinary: false }),
-          fs_write: neverCalled,
+          fs_write: writeServer,
           fs_mkdir: neverCalled,
           fs_delete: neverCalled,
           fs_rename: neverCalled,
@@ -575,14 +576,13 @@ describe("Project Workspace end to end", () => {
     expect(diff.textContent).toContain("-from local!!");
     expect(diff.textContent).toContain("+from server");
     fireEvent.click(screen.getByRole("button", { name: "Local" }));
-    expect((await screen.findByTestId("bb-source-code")).textContent).toContain("from local!!");
-    fireEvent.click(screen.getByRole("button", { name: "Edit local file" }));
+    expect((await screen.findByLabelText("Edit local src/site/remote.txt")).textContent).toContain("from local!!");
     const localEditor = EditorView.findFromDOM(document.querySelector(".cm-editor") as HTMLElement)!;
     act(() => localEditor.dispatch({ changes: { from: 0, to: localEditor.state.doc.length, insert: "edited locally" } }));
-    fireEvent.click(screen.getByRole("button", { name: "Save local file" }));
+    fireEvent.keyDown(localEditor.contentDOM, { key: "s", ctrlKey: true });
     await waitFor(() => expect(projectFiles.get(mappedFilePath)).toBe("edited locally"));
 
-    const toolbar = within(screen.getByRole("dialog", { name: "src/site/remote.txt" }));
+    const toolbar = within(screen.getByRole("tabpanel", { name: "src/site/remote.txt" }));
     fireEvent.click(toolbar.getByRole("button", { name: "Upload to server" }));
     fireEvent.click(await screen.findByRole("button", { name: "Replace file" }));
     await waitFor(() => expect(fetchTransfer).toHaveBeenCalledWith(
@@ -599,14 +599,41 @@ describe("Project Workspace end to end", () => {
     }));
 
     fireEvent.click(screen.getByRole("button", { name: "Server" }));
-    expect((await screen.findByTestId("bb-source-code")).textContent).toContain("from server");
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
-    const synced = (await local.findByRole("button", { name: "remote.txt" })).closest("li")!;
-    expect((await within(synced).findByRole("img", { name: "Same size" })).classList.contains("bg-emerald-500")).toBe(true);
+    expect((await screen.findByLabelText("Edit server src/site/remote.txt")).textContent).toContain("from server");
+    const browser = within(screen.getByRole("group", { name: "File browser" }));
+    expect(browser.getByRole("button", { name: "Server files" }).getAttribute("aria-pressed")).toBe("true");
+    const serverEditor = EditorView.findFromDOM(toolbar.getByLabelText("Edit server src/site/remote.txt"))!;
+    act(() => serverEditor.dispatch({ changes: { from: 0, to: serverEditor.state.doc.length, insert: "server update" } }));
+    fireEvent.keyDown(serverEditor.contentDOM, { key: "f", ctrlKey: true });
+    expect(toolbar.getByRole("textbox", { name: "Find" })).toBeTruthy();
+
+    fireEvent.click(browser.getByRole("button", { name: "Local files" }));
+    fireEvent.click(local.getByRole("button", { name: "draft.txt" }));
+    const tabs = within(screen.getByRole("tablist", { name: "Open files" }));
+    expect(tabs.getAllByRole("tab")).toHaveLength(2);
+    fireEvent.click(tabs.getByRole("tab", { name: /^remote.txt/ }));
+    expect(browser.getByRole("button", { name: "Server files" }).getAttribute("aria-pressed")).toBe("true");
+    expect(serverEditor.state.doc.toString()).toBe("server update");
+    fireEvent.keyDown(serverEditor.contentDOM, { key: "s", ctrlKey: true });
+    let confirmation = within(await screen.findByRole("dialog", { name: "Save changes to the server?" }));
+    expect(writeServer).not.toHaveBeenCalled();
+    fireEvent.click(confirmation.getByRole("button", { name: "Cancel" }));
+    expect(writeServer).not.toHaveBeenCalled();
+    fireEvent.keyDown(serverEditor.contentDOM, { key: "s", ctrlKey: true });
+    confirmation = within(await screen.findByRole("dialog", { name: "Save changes to the server?" }));
+    fireEvent.click(confirmation.getByRole("button", { name: "Save to server" }));
+    await waitFor(() => expect(writeServer).toHaveBeenCalledWith({ mount: "prod", path: "docs/remote.txt", content: "server update" }));
+    await waitFor(() => expect(toolbar.getByRole<HTMLButtonElement>("button", { name: "Save server file" }).disabled).toBe(true));
+    fireEvent.click(screen.getByRole("button", { name: "Close draft.txt" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close remote.txt" }));
+    await waitFor(() => {
+      const synced = local.getByRole("button", { name: "remote.txt" }).closest("li")!;
+      expect(within(synced).getByRole("img", { name: "Same size" }).classList.contains("bg-emerald-500")).toBe(true);
+    });
     fireEvent.click(server.getByTitle("Compare remote.txt"));
-    expect(await screen.findByRole("dialog", { name: "src/site/remote.txt" })).toBeTruthy();
+    expect(await screen.findByRole("tabpanel", { name: "src/site/remote.txt" })).toBeTruthy();
     expect(fetchTransfer.mock.calls.some(([url]) => url.includes("fingerprint=true"))).toBe(false);
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close remote.txt" }));
     const localRemote = local.getByRole("button", { name: "remote.txt" }).closest("li")!;
     if (localRemote.dataset.selected !== "true") fireEvent.click(localRemote);
     fireEvent.click(local.getByRole("button", { name: "draft.txt" }), { ctrlKey: true });
@@ -692,8 +719,15 @@ describe("Project Workspace end to end", () => {
     fireEvent.click(screen.getByRole("button", { name: "Files" }));
     slot.lifecycle.rerender(<WorkspacePage subPath="project/proj_main" />);
     expect(await screen.findByTitle("Compare server-only.txt")).toBeTruthy();
-    const sshConnection = screen.getByRole("button", { name: "SSH connection" });
-    expect(sshConnection.parentElement?.contains(screen.getByRole("button", { name: "Add mapping" }))).toBe(true);
+    const serverHeader = screen.getByRole("heading", { name: "Server files" }).closest("header")!;
+    const serverSettings = within(within(serverHeader).getByRole("group", { name: "Server file settings" }));
+    const connection = within(serverSettings.getByRole("group", { name: "Connection" }));
+    expect(connection.getByRole("button", { name: "SSH connection" })).toBeTruthy();
+    expect(connection.getByRole("button", { name: "Disconnect" })).toBeTruthy();
+    const mappingSettings = within(serverSettings.getByRole("group", { name: "Mappings" }));
+    expect(mappingSettings.getByRole("combobox", { name: "Folder mapping" })).toBeTruthy();
+    expect(mappingSettings.getByRole("button", { name: "Add mapping" })).toBeTruthy();
+    expect(mappingSettings.getByRole("button", { name: "Edit mapping" })).toBeTruthy();
 
     expect(screen.queryByRole("navigation", { name: "Open projects" })).toBeNull();
     const sidebarSlot = renderSlot({ component: WorkspaceSidebar }, { subPath: "project/proj_main" }, options);

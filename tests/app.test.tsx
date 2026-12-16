@@ -181,13 +181,13 @@ describe("Project Workspace Git working files", () => {
 
       const menu = await openMenu("Unstaged", modified);
       fireEvent.click(menu.getByRole("menuitem", { name: "Open working file" }));
-      const dialog = within(await screen.findByRole("dialog", { name: modified }));
+      const dialog = within(await screen.findByRole("tabpanel", { name: modified }));
       expect(dialog.getByText("prod:/deploy/live/docs/modified.txt")).toBeTruthy();
       expect(dialog.getByRole("button", { name: "Differences" }).getAttribute("aria-pressed")).toBe("true");
       fireEvent.click(dialog.getByRole("button", { name: "Local" }));
       expect(await dialog.findByText(workingText)).toBeTruthy();
       fireEvent.click(dialog.getByRole("button", { name: "Server" }));
-      expect(await dialog.findByText("Server version")).toBeTruthy();
+      expect(await dialog.findByLabelText(`Edit server ${modified}`)).toBeTruthy();
       expect(readCheckout).toHaveBeenCalledWith(expect.objectContaining({
         hostId: "host_feature", rootPath: "/checkout/feature", path: "/checkout/feature/" + modified,
       }));
@@ -733,7 +733,7 @@ describe("Project Workspace checkout and repository selection", () => {
     { name: "nested repository with a checkout-wide mapping", nested: true, localRoot: "", remoteRoot: "deploy", serverPath: "deploy/packages/plugin/src/app.ts" },
     { name: "nested repository with a specific mapping and pending directory root", nested: true, localRoot: nestedPrefix, remoteRoot: "plugin-deploy", serverPath: "plugin-deploy/src/app.ts", delayRoot: true },
     { name: "nested repository outside the mapping", nested: true, localRoot: "other", remoteRoot: "deploy", serverPath: undefined },
-  ])("opens equivalent Git and Files dialogs for a $name", async ({ nested, localRoot, remoteRoot, serverPath, delayRoot }) => {
+  ])("opens equivalent Git and Files editor tabs for a $name", async ({ nested, localRoot, remoteRoot, serverPath, delayRoot }) => {
     const { slot, switchTab, directory, tree, read, write, readServer, contents, sha256, uploads, downloads, revision, releaseRoot } =
       renderWorkspace({ localRoot, remoteRoot, delayRoot });
     try {
@@ -773,7 +773,7 @@ describe("Project Workspace checkout and repository selection", () => {
           fireEvent.click(localFile);
         }
 
-        const dialogElement = await screen.findByRole("dialog", { name: file });
+        const dialogElement = await screen.findByRole("tabpanel", { name: file });
         const dialog = within(dialogElement);
         const button = (name: string) => dialog.getByRole<HTMLButtonElement>("button", { name });
         expect(button(serverPath === undefined ? "Local" : "Differences").getAttribute("aria-pressed")).toBe("true");
@@ -784,7 +784,7 @@ describe("Project Workspace checkout and repository selection", () => {
           expect(differences.textContent).toContain("-" + originalText.trim());
           expect(differences.textContent).toContain("+" + serverText.trim());
           fireEvent.click(button("Server"));
-          expect((await dialog.findByTestId("bb-source-code")).textContent).toContain(serverText.trim());
+          expect((await dialog.findByLabelText(`Edit server ${file}`)).textContent).toContain(serverText.trim());
           expect(readServer).toHaveBeenCalledWith({ mount: "prod", path: serverPath });
         } else {
           for (const name of ["Differences", "Server", "Upload to server", "Download to project"]) {
@@ -802,8 +802,6 @@ describe("Project Workspace checkout and repository selection", () => {
         fireEvent.click(button("Local"));
         const localEditor = () => EditorView.findFromDOM(dialogElement.querySelector<HTMLElement>(".cm-editor")!)!;
         await waitFor(() => expect(localEditor().state.doc.toString()).toBe(originalText));
-        await dialog.findByLabelText(`View local ${file}`);
-        fireEvent.click(button("Edit local file"));
         await dialog.findByLabelText(`Edit local ${file}`);
         const editor = localEditor();
         act(() => editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: edited } }));
@@ -849,7 +847,6 @@ describe("Project Workspace checkout and repository selection", () => {
         fireEvent.click(button("Reload file"));
         await waitFor(() => expect(localEditor().state.doc.toString()).toBe(reloaded));
         if (delayRoot && tab === "Git") {
-          fireEvent.click(button("Edit local file"));
           await dialog.findByLabelText(`Edit local ${file}`);
           const view = localEditor();
           act(() => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: edited } }));
@@ -861,9 +858,10 @@ describe("Project Workspace checkout and repository selection", () => {
           expect(revision).toHaveBeenCalledTimes(revisionCalls);
           act(() => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: reloaded } }));
         }
-        fireEvent.click(button("Close"));
+        fireEvent.click(screen.getByRole("button", { name: "Close app.ts" }));
 
         if (tab === "Git" && serverPath !== undefined) {
+          switchTab("Git");
           contents.set(location.path, originalText);
           fireEvent.contextMenu(row());
           fireEvent.click(await screen.findByRole("menuitem", { name: "Upload to server" }));
@@ -1795,7 +1793,7 @@ describe("SSH connections page", () => {
         entries: [{ name: "a.txt", kind: "file", size: 1, mtimeMs: 1, mode: 0o100644 }] as FsEntry[],
         truncated: false,
       }),
-      fs_read: neverCalled,
+      fs_read: ({ path }: { path: string }) => ({ path, content: "original", size: 8, mtimeMs: 1, isBinary: false }),
       fs_write: neverCalled,
       fs_mkdir: neverCalled,
       fs_delete: neverCalled,
@@ -1821,7 +1819,8 @@ describe("SSH connections page", () => {
     fireEvent.click(screen.getByRole("button", { name: "a.txt" }));
     await slot.findByText(/unsaved draft/);
     fireEvent.click(screen.getByRole("button", { name: "Keep draft" }));
-    await waitFor(() => expect(slot.inspection.experimental_panelCalls).toHaveLength(1));
+    expect((await screen.findByLabelText("Edit server a.txt")).textContent).toBe("edited");
+    expect(slot.inspection.experimental_panelCalls).toHaveLength(0);
     expect(getDirtyDraft("prod", "a.txt")?.content).toBe("edited");
     slot.lifecycle.unmount();
 
@@ -1836,7 +1835,8 @@ describe("SSH connections page", () => {
     fireEvent.click(screen.getByRole("button", { name: "a.txt" }));
     await second.findByText(/unsaved draft/);
     fireEvent.click(screen.getByRole("button", { name: "Discard" }));
-    await waitFor(() => expect(getDirtyDraft("prod", "a.txt")).toBeUndefined());
+    expect((await screen.findByLabelText("Edit server a.txt")).textContent).toBe("original");
+    expect(getDirtyDraft("prod", "a.txt")).toBeUndefined();
     second.lifecycle.unmount();
   });
 

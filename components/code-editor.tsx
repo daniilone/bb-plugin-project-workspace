@@ -18,6 +18,7 @@ import { openSearchPanel } from "@codemirror/search";
 import { Compartment, EditorState, Prec, type Extension } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { tags, type Tag } from "@lezer/highlight";
+import { Button } from "./ui/button";
 import type { PluginCodeThemeData } from "@get-bb/plugin-sdk/app";
 
 interface EditorColors {
@@ -339,6 +340,7 @@ export interface RemoteCodeEditorProps {
   theme: PluginCodeThemeData | null;
   themeMode: "light" | "dark";
   readOnly?: boolean;
+  showSearchButton?: boolean;
   extensions?: Extension;
   onLineChange?: (line: number) => void;
   reveal?: { line: number };
@@ -353,6 +355,7 @@ export function RemoteCodeEditor({
   theme,
   themeMode,
   readOnly = false,
+  showSearchButton = false,
   extensions,
   onLineChange,
   reveal,
@@ -408,6 +411,7 @@ export function RemoteCodeEditor({
                   return true;
                 },
               },
+              { key: "Mod-f", preventDefault: true, run: openSearchPanel },
               { key: "Mod-h", preventDefault: true, run: openSearchPanel },
             ]),
           ),
@@ -491,10 +495,19 @@ export function RemoteCodeEditor({
   }, [reveal]);
 
   return (
-    <div
-      ref={hostRef}
-      className="h-full w-full overflow-hidden bg-background"
-      data-bb-sshfs-code-editor=""
-    />
+    <div className="flex h-full min-h-0 flex-col">
+      {showSearchButton && (
+        <div className="flex shrink-0 justify-end border-b border-border px-2">
+          <Button type="button" variant="ghost" size="sm" className="h-7" title="Find in file (Ctrl+F)" onClick={() => {
+            if (viewRef.current !== null) openSearchPanel(viewRef.current);
+          }}>Find in file</Button>
+        </div>
+      )}
+      <div
+        ref={hostRef}
+        className="min-h-0 w-full flex-1 overflow-hidden bg-background"
+        data-bb-sshfs-code-editor=""
+      />
+    </div>
   );
 }

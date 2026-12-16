@@ -143,6 +143,8 @@ export function RemoteBrowser({
   onCompare,
   projectId,
   onProjectTool,
+  onOpenEditor,
+  isEditorOpen,
   refreshVersion,
 }: {
   treeRef?: RefObject<HTMLDivElement | null>;
@@ -165,7 +167,9 @@ export function RemoteBrowser({
   onSetComparisonExcluded?: (paths: string[], excluded: boolean) => void;
   onCompare?: (path: string, entry: FsEntry) => boolean;
   projectId?: string;
-  onProjectTool?: (target: { kind: "editor" | "terminal"; mount: string; path: string; name: string }) => void;
+  isEditorOpen?: (mount: string, path: string) => boolean;
+  onOpenEditor?: (target: { mount: string; path: string; name: string }) => void;
+  onProjectTool?: (target: { kind: "terminal"; mount: string; path: string; name: string }) => void;
   refreshVersion?: number;
 }) {
   const toast = useWorkspaceToast(projectId !== undefined);
@@ -385,8 +389,8 @@ export function RemoteBrowser({
   }, [cwd, load]);
 
   const openTab = (mount: string, path: string, name: string) => {
-    if (onProjectTool) {
-      onProjectTool({ kind: "editor", mount, path, name });
+    if (onOpenEditor) {
+      onOpenEditor({ mount, path, name });
       return;
     }
     panel.openTab({
@@ -413,7 +417,7 @@ export function RemoteBrowser({
   const openFile = (path: string, name: string) => {
     // Reopening a file that still has an unsaved draft asks what to do with
     // it instead of silently restoring or silently discarding it.
-    if (getDirtyDraft(mount, path) !== undefined) {
+    if (!isEditorOpen?.(mount, path) && getDirtyDraft(mount, path) !== undefined) {
       setPendingOpen({ mount, path, name });
       return;
     }

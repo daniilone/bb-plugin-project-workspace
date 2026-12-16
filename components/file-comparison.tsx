@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { experimental_Diff as Diff, experimental_SourceCode as SourceCode, experimental_useCodeTheme, experimental_usePluginId, useRpc } from "@get-bb/plugin-sdk/app";
 import { structuredPatch, formatPatch } from "diff";
 import { useWorkspaceToast } from "./workspace-toast";
@@ -11,6 +11,7 @@ import { errorMessage, parentRel } from "./utils";
 import { copyRemoteToLocal, downloadUrl, lookupLocalDirectory, type LocalFolderHandle, type LocalFileHandle } from "./local-files";
 import { uploadFile } from "./upload";
 import { RemoteCodeEditor } from "./code-editor";
+import { clearDirtyDraft, getDirtyDraft } from "./draft-store";
 import { ConfirmDialog } from "./confirm-dialog";
 import { useProjectGitFile, type ProjectGitFile } from "./git-file-data";
 import { GitFileDiff, GitFileEditor } from "./git-file-view";
@@ -71,28 +72,41 @@ function Preview({ file, path }: { file: FilePreview; path: string }) {
   return <p className="p-4 text-sm text-muted-foreground" role="status">{message}</p>;
 }
 
-function ComparableFile({ target, onDirty, onFilesChanged }: {
+export type ComparableFileView = FileComparisonTarget["initialView"] | "git";
+
+export function ComparableFile({ target, onDirty, onFilesChanged, inlineView }: {
   target: FileComparisonTarget;
   onDirty: (dirty: boolean) => void;
   onFilesChanged: () => void;
+  inlineView?: { view: ComparableFileView; select: (view: ComparableFileView) => void };
 }) {
   const toast = useWorkspaceToast(true);
   const rpc = useRpc<typeof rpcContract>();
   const pluginId = experimental_usePluginId();
   const codeTheme = experimental_useCodeTheme();
   const compact = useIsCompactViewport();
-  const [view, setView] = useState<FileComparisonTarget["initialView"] | "git">(target.initialView);
+  const [dialogView, setDialogView] = useState<ComparableFileView>(target.initialView);
+  const view = inlineView?.view ?? dialogView;
+  const setView = inlineView?.select ?? setDialogView;
   const [local, setLocal] = useState<FilePreview>({ kind: "loading" });
   const [remote, setRemote] = useState<FilePreview>({ kind: "loading" });
   const [refresh, setRefresh] = useState(0);
   const gitResult = useProjectGitFile(target.git, refresh);
   const revision = gitResult?.revision;
   const [draft, setDraft] = useState<string | null>(null);
+  const [serverDraft, setServerDraft] = useState<string | null>(() =>
+    inlineView !== undefined && target.server !== undefined
+      ? getDirtyDraft(target.server.mount, target.server.path)?.content ?? null
+      : null);
   const [busy, setBusy] = useState(false);
-  const [confirm, setConfirm] = useState<"upload" | "download" | "reload" | null>(null);
+  const [confirm, setConfirm] = useState<"upload" | "download" | "reload" | "save-server" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const dirty = draft !== null && local.kind === "text" && draft !== local.text;
-  useEffect(() => { onDirty(dirty); return () => onDirty(false); }, [dirty, onDirty]);
+  const serverDirty = serverDraft !== null && remote.kind === "text" && serverDraft !== remote.text;
+  const hasChanges = dirty || serverDirty;
+  const onDirtyRef = useRef(onDirty);
+  onDirtyRef.current = onDirty;
+  useEffect(() => { onDirtyRef.current(hasChanges); }, [hasChanges]);
 
   useEffect(() => {
     let active = true;
@@ -116,6 +130,8 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
   const path = target.git?.path ?? target.relative ?? target.name;
   const reload = () => {
     setDraft(null);
+    setServerDraft(null);
+    if (inlineView !== undefined && target.server !== undefined) clearDirtyDraft(target.server.mount, target.server.path);
     setActionError(null);
     setLocal({ kind: "loading" });
     setRemote({ kind: "loading" });
@@ -149,6 +165,27 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
     } finally {
       setBusy(false);
     }
+  };
+
+  const saveServer = async () => {
+    if (!serverDirty || serverDraft === null || target.server === undefined || busy) return;
+    setBusy(true);
+    setActionError(null);
+    try {
+      await rpc.call("fs_write", { ...target.server, content: serverDraft });
+      setRemote({ kind: "text", text: serverDraft });
+      clearDirtyDraft(target.server.mount, target.server.path);
+      onFilesChanged();
+      toast.success(`Saved ${path} to the server`);
+    } catch (cause) {
+      setActionError(errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const requestServerSave = () => {
+    if (serverDirty && !busy) setConfirm("save-server");
   };
 
   const exists = (file: FilePreview) => file.kind === "text" || file.kind === "binary" || file.kind === "large";
@@ -194,16 +231,24 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
   }, [local, remote, path]);
 
   const editor = local.kind === "text" ? {
-    value: draft ?? local.text, path, ariaLabel: `${draft === null ? "View" : "Edit"} local ${path}`,
-    theme: codeTheme.theme, themeMode: codeTheme.mode, readOnly: draft === null, onChange: setDraft, onSave: () => void saveLocal(),
+    value: draft ?? local.text, path, ariaLabel: `${inlineView === undefined && draft === null ? "View" : "Edit"} local ${path}`,
+    theme: codeTheme.theme, themeMode: codeTheme.mode, readOnly: busy || (inlineView === undefined && draft === null), showSearchButton: inlineView !== undefined, onChange: setDraft, onSave: () => void saveLocal(),
   } : null;
   const showGit = target.git !== undefined && revision?.kind !== "outside";
 
   return (
     <>
+      {inlineView !== undefined && target.server !== undefined && (
+        <div className="shrink-0 truncate border-b border-border px-3 py-1 font-mono text-xs"
+          title={`${target.server.mount}:/${target.server.path}`}>
+          {`${target.server.mount}:/${target.server.path}`}
+        </div>
+      )}
       <div className="flex flex-wrap items-center gap-1 border-b border-border px-3 py-2" aria-label="File view">
         {([["local", "Local"], ["diff", "Differences"], ["server", "Server"]] as const)
-          .filter(([id]) => id === "local" || target.relative !== undefined || target.server !== undefined)
+          .filter(([id]) => target.relative !== undefined || (id === "local"
+            ? target.localFile !== undefined || inlineView === undefined
+            : target.server !== undefined && (id === "server" || inlineView === undefined)))
           .map(([id, title]) => (
           <Button key={id} variant={view === id ? "secondary" : "ghost"} size="sm" aria-pressed={view === id} onClick={() => setView(id)}>
             {title}
@@ -211,23 +256,26 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
         ))}
         {showGit ? <Button variant={view === "git" ? "secondary" : "ghost"} size="sm" aria-pressed={view === "git"} onClick={() => setView("git")}>Git diff</Button> : null}
         {local.kind === "text" && view === "local" ? (
-          draft === null ? <Button variant="outline" size="sm" onClick={() => setDraft(local.text)}>Edit local file</Button> : (
+          draft === null && inlineView === undefined ? <Button variant="outline" size="sm" onClick={() => setDraft(local.text)}>Edit local file</Button> : (
             <Button size="sm" disabled={!dirty || busy} onClick={() => void saveLocal()}>Save local file</Button>
           )
         ) : null}
-        {(target.relative !== undefined || target.server !== undefined) && (
-          <Button variant="outline" size="sm" disabled={!canUpload || dirty || busy} onClick={() => exists(remote) ? setConfirm("upload") : void transfer("upload", false)}>Upload to server</Button>
+        {inlineView !== undefined && view === "server" && remote.kind === "text" && (
+          <Button size="sm" disabled={!serverDirty || busy} onClick={requestServerSave}>Save server file</Button>
+        )}
+        {(target.relative !== undefined || (target.server !== undefined && inlineView === undefined)) && (
+          <Button variant="outline" size="sm" disabled={!canUpload || hasChanges || busy} onClick={() => exists(remote) ? setConfirm("upload") : void transfer("upload", false)}>Upload to server</Button>
         )}
         {target.relative !== undefined && (
-          <Button variant="outline" size="sm" disabled={!canDownload || dirty || busy} onClick={() => exists(local) ? setConfirm("download") : void transfer("download", false)}>Download to project</Button>
+          <Button variant="outline" size="sm" disabled={!canDownload || hasChanges || busy} onClick={() => exists(local) ? setConfirm("download") : void transfer("download", false)}>Download to project</Button>
         )}
-        <Button className="ml-auto" variant="outline" size="sm" disabled={busy} onClick={() => dirty ? setConfirm("reload") : reload()}>Reload file</Button>
+        <Button className="ml-auto" variant="outline" size="sm" disabled={busy} onClick={() => hasChanges ? setConfirm("reload") : reload()}>Reload file</Button>
       </div>
       {actionError === null ? null : <p role="alert" className="border-b border-border px-3 py-2 text-sm text-destructive">{actionError}</p>}
       <div className="min-h-0 flex-1 overflow-auto">
         {view === "local" ? editor !== null && revision?.kind === "text" ? (
           <GitFileEditor revision={revision} {...editor} />
-        ) : editor !== null && draft !== null ? (
+        ) : editor !== null && (inlineView !== undefined || draft !== null) ? (
           <RemoteCodeEditor {...editor} />
         ) : <Preview file={local} path={path} /> : view === "git" ? revision?.kind === "text" && editor !== null ? (
           <GitFileDiff path={path} value={editor.value} revision={revision} dirty={dirty} />
@@ -240,7 +288,20 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
               local.kind === "error" ? local.message : "The Git text diff is unavailable for this file."
             )}
           </p>
-        ) : view === "server" ? <Preview file={remote} path={path} /> : patch?.text ? (
+        ) : view === "server" ? inlineView !== undefined && remote.kind === "text" ? (
+          <RemoteCodeEditor
+            key="server"
+            value={serverDraft ?? remote.text}
+            path={target.server?.path ?? path}
+            ariaLabel={`Edit server ${path}`}
+            theme={codeTheme.theme}
+            themeMode={codeTheme.mode}
+            readOnly={busy}
+            showSearchButton
+            onChange={setServerDraft}
+            onSave={requestServerSave}
+          />
+        ) : <Preview file={remote} path={path} /> : patch?.text ? (
           <>
             <div className="grid grid-cols-1 gap-1 border-b border-border bg-muted px-4 py-2 text-xs font-medium md:grid-cols-2">
               <span>{compact ? "− Local" : "Local"}</span><span>{compact ? "+ Server" : "Server"}</span>
@@ -266,11 +327,15 @@ function ComparableFile({ target, onDirty, onFilesChanged }: {
       </div>
       <ConfirmDialog
         open={confirm !== null}
-        title={confirm === "reload" ? "Discard unsaved local changes?" : confirm === "upload" ? "Replace server file?" : "Replace local file?"}
-        description={confirm === "reload" ? undefined : path}
-        confirmLabel={confirm === "reload" ? "Discard changes" : "Replace file"}
+        title={confirm === "reload" ? (serverDirty ? "Discard unsaved changes?" : "Discard unsaved local changes?")
+          : confirm === "save-server" ? "Save changes to the server?"
+          : confirm === "upload" ? "Replace server file?" : "Replace local file?"}
+        description={confirm === "save-server" && target.server ? `${target.server.mount}:/${target.server.path}` : confirm === "reload" ? undefined : path}
+        confirmLabel={confirm === "reload" ? "Discard changes" : confirm === "save-server" ? "Save to server" : "Replace file"}
+        confirmVariant={confirm === "save-server" ? "default" : "destructive"}
         onConfirm={() => {
           if (confirm === "reload") reload();
+          else if (confirm === "save-server") void saveServer();
           else if (confirm !== null) void transfer(confirm, true);
         }}
         onClose={() => setConfirm(null)}
@@ -297,7 +362,7 @@ export function FileComparisonDialog({ target, onClose, onFilesChanged }: {
         {target === null ? null : <ComparableFile key={target.git?.path ?? target.relative ?? target.name} target={target} onDirty={setDirty} onFilesChanged={onFilesChanged} />}
       </DialogContent>
     </Dialog>
-    <ConfirmDialog open={discard} title="Discard unsaved local changes?" confirmLabel="Discard changes" onConfirm={onClose} onClose={() => setDiscard(false)} />
+    <ConfirmDialog open={discard} title="Discard unsaved local changes?" confirmLabel="Discard changes" onConfirm={() => { setDirty(false); onClose(); }} onClose={() => setDiscard(false)} />
     </>
   );
 }

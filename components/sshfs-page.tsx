@@ -27,11 +27,11 @@ import { useProjectRepositories } from "./project-repositories";
 import { LocalRepositoryControls } from "./local-repository-controls";
 import { parseWorkspaceRoute, projectViewPath, workspaceViews, type WorkspaceView, WORKSPACE_PATH } from "./workspace-route";
 import { PROJECT_PICKER_PATH, readWorkspaceFolders, rememberWorkspaceFolder, rememberWorkspaceSubPath } from "./workspace-state";
-import { RemoteFileEditor } from "./file-editor";
 import { SshTerminal } from "./ssh-terminal";
 import { copyRemoteToLocal, downloadUrl, lookupLocalDirectory, type LocalFileHandle, type LocalFolderHandle } from "./local-files";
 import { LocalBrowser, type SelectedLocalFile, type SelectedProjectEntry } from "./local-browser";
-import { FileComparisonDialog, type FileComparisonTarget } from "./file-comparison";
+import { clearDirtyDraft } from "./draft-store";
+import { ComparableFile, type FileComparisonTarget, type ComparableFileView } from "./file-comparison";
 import { isWindowsProjectPath, openProjectFile, projectFolderHandle, validProjectEntryName, type ProjectFolderHandle } from "./project-files";
 import { comparisonLabels, mappingsInRepository, matchMapping, setComparisonExcluded, useMappedComparison, type RemoteListing, type VisibleComparisonEntry } from "./compare-files";
 import { FolderMappingDialog, mappingPath, mappingRelative, projectWorkspace, readProjectBindings, storeProjectBindings, type FolderMapping } from "./project-folders";
@@ -89,6 +89,15 @@ function useConfigs() {
  * Group configs for the sidebar, keeping each group's connections in config
  * order. Configs saved before grouping existed fall back to DEFAULT_GROUP.
  */
+type OpenFileTarget = FileComparisonTarget & { repositoryKey?: string };
+type OpenFileTab = {
+  id: string;
+  project: string;
+  target: OpenFileTarget;
+  view: ComparableFileView;
+  dirty: boolean;
+};
+
 export function groupConfigs(
   configs: ConfigView[],
 ): Array<{ name: string; configs: ConfigView[] }> {
@@ -178,8 +187,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     const treeReplaced = lastFocusedFileTree.current?.isConnected === false && document.activeElement === document.body;
     if (filesVisible && (enteringFiles || treeReplaced)) focusActiveFileTree();
   }, [fileProject, workspaceView, treeKey, focusActiveFileTree]);
-  const [showFileSettings, setShowFileSettings] = useState(false);
-  const [projectTool, setProjectTool] = useState<{ kind: "editor" | "terminal"; mount: string; path: string; name: string } | null>(null);
+  const [projectTool, setProjectTool] = useState<{ kind: "terminal"; mount: string; path: string; name: string } | null>(null);
   const [bindings, setBindings] = useState(readProjectBindings);
   const workspaceWrites = useRef(new Map<string, number>());
   const [mappingDialog, setMappingDialog] = useState<"add" | "edit" | null>(null);
@@ -209,7 +217,11 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
   }, [treeKey]);
   const [localEntries, setLocalEntries] = useState<readonly VisibleComparisonEntry[]>([]);
   const [remoteEntries, setRemoteEntries] = useState<readonly VisibleComparisonEntry[]>([]);
-  const [comparisonTarget, setComparisonTarget] = useState<(FileComparisonTarget & { repositoryKey?: string }) | null>(null);
+  const [fileTabs, setFileTabs] = useState<OpenFileTab[]>([]);
+  const [activeFileId, setActiveFileId] = useState<string>();
+  const [discardFileId, setDiscardFileId] = useState<string>();
+  const projectTabs = fileTabs.filter((tab) => tab.project === fileProject);
+  const activeFile = projectTabs.find((tab) => tab.id === activeFileId) ?? projectTabs.at(-1);
   const [confirmGitUpload, setConfirmGitUpload] = useState<{ mount: string; uploads: PreparedUpload[] }>();
   const [filesRefresh, setFilesRefresh] = useState(0);
   const [remoteRefresh, setRemoteRefresh] = useState(0);
@@ -899,6 +911,36 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     return match === undefined ? undefined : mappingPath(match.mapping.remoteRoot, match.relative);
   };
 
+  const openFileTab = (target: OpenFileTarget, path: string) => {
+    const id = JSON.stringify([fileProject, target.repositoryKey, target.server ?? path]);
+    setFileTabs((tabs) => tabs.some((tab) => tab.id === id)
+      ? tabs.map((tab) => tab.id === id ? { ...tab, view: target.initialView } : tab)
+      : [...tabs, { id, project: fileProject, target, view: target.initialView, dirty: false }]);
+    setActiveFileId(id);
+    if (target.initialView !== "diff") setFileSide(target.initialView);
+    if (workspaceView !== "files") showWorkspaceView("files");
+  };
+
+  const selectFileTab = (tab: OpenFileTab, view = tab.view) => {
+    setActiveFileId(tab.id);
+    if (view === "server" || view === "local") setFileSide(view);
+    if (view !== tab.view) {
+      setFileTabs((tabs) => tabs.map((entry) => entry.id === tab.id ? { ...entry, view } : entry));
+    }
+  };
+
+  const closeFileTab = (id: string) => {
+    const server = projectTabs.find((tab) => tab.id === id)?.target.server;
+    if (server !== undefined) clearDirtyDraft(server.mount, server.path);
+    if (activeFile?.id === id) {
+      const index = projectTabs.findIndex((tab) => tab.id === id);
+      const next = projectTabs[index + 1] ?? projectTabs[index - 1];
+      if (next === undefined) setActiveFileId(undefined);
+      else selectFileTab(next);
+    }
+    setFileTabs((tabs) => tabs.filter((tab) => tab.id !== id));
+  };
+
   const openLocalFile = (path: string, browserFile?: LocalFileHandle, view?: "local") => {
     const file = comparisonRoot?.fileAt(path) ?? browserFile;
     if (file === undefined) return;
@@ -909,7 +951,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     if (server !== undefined && !canCheck && repositoryKey !== undefined) {
       pendingFileCheck.current = { key: repositoryKey, path };
     } else checkPath("local", path);
-    setComparisonTarget({
+    openFileTab({
       name: file.name,
       localFile: file,
       repositoryKey,
@@ -918,24 +960,24 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
       relative: serverPath === undefined ? undefined : path,
       server,
       initialView: view ?? (server === undefined ? "local" : "diff"),
-    });
+    }, path);
   };
 
-  const openServerComparison = (path: string, entry: FsEntry): boolean => {
+  const openServerComparison = (path: string, entry: Pick<FsEntry, "name" | "kind">, view?: "server"): boolean => {
     if (selectedConfig === null) return false;
     const match = matchMapping(mappings, "remote", path);
     if (match === undefined) return false;
     if (entry.kind === "file") checkPath("remote", path);
     const localPath = match.mapping.localRoot === undefined ? undefined : mappingPath(match.mapping.localRoot, match.relative);
-    setComparisonTarget({
+    openFileTab({
       name: entry.name,
       repositoryKey,
       git: destination === undefined || localPath === undefined ? undefined : { ...destination, path: localPath },
-      localRoot: localPath === undefined ? null : localRoot,
+      localRoot: localPath === undefined ? null : comparisonRoot,
       relative: localPath,
       server: { mount: selectedConfig.name, path },
-      initialView: localRoot === null || localPath === undefined ? "server" : "diff",
-    });
+      initialView: view ?? (comparisonRoot === null || localPath === undefined ? "server" : "diff"),
+    }, path);
     return true;
   };
 
@@ -1567,45 +1609,15 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
             kind: "terminal", mount: selectedConfig.name, path: mapping.remoteRoot || ".", name: "Git terminal",
           }) : undefined} /> : null}
         <div className={cn("min-h-0 min-w-0 flex-1 flex-col", workspaceView === "files" ? "flex" : "hidden")}>
-        <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border p-1 @2xl:hidden" role="group" aria-label="File browser">
+        <div className={cn("flex shrink-0 flex-wrap items-center gap-1 border-b border-border p-1", activeFile === undefined && "@2xl:hidden")} role="group" aria-label="File browser">
           {(["local", "server"] as const).map((side) => (
             <Button key={side} size="sm" className="h-6 px-2 pointer-coarse:h-9" variant={fileSide === side ? "secondary" : "ghost"} aria-pressed={fileSide === side} onClick={() => { if (!focusTree(side)) setFileSide(side); }}>
               {side === "local" ? "Local files" : "Server files"}
             </Button>
           ))}
-          {fileProject !== "" ? <Button size="sm" variant="ghost" className="ml-auto h-6 px-2 pointer-coarse:h-9" aria-expanded={showFileSettings} onClick={() => setShowFileSettings((visible) => !visible)}>
-            SSH &amp; mappings <Icon name="ChevronDown" aria-hidden="true" />
-          </Button> : null}
         </div>
-        <div className={cn("min-h-0 shrink-0 overflow-y-auto @2xl:block", showFileSettings ? "max-h-[40%] @2xl:max-h-none" : "hidden")}>
-        {fileProject !== "" && workspaceView === "files" ? <div className="flex flex-wrap items-center gap-1 border-b border-border px-2 py-1">
-          <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" onClick={() => setConfigDialog(selectedConfig === null ? { mode: "add" } : { mode: "edit", config: selectedConfig })}>SSH connection</Button>
-          {binding !== undefined && binding.mappings.length > 0 ? (
-            <label className="flex min-w-0 items-center gap-1.5 text-xs">
-              Mapping
-              <select aria-label="Folder mapping" disabled={comparisonRuleSaving} value={mapping?.id ?? ""} onChange={(event) => void chooseMapping(event.target.value)} className="h-6 min-w-0 max-w-48 rounded-md border border-input bg-background px-1.5 text-xs pointer-coarse:h-9">
-                {binding.mappings.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
-              </select>
-            </label>
-          ) : null}
-          <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={selectedConfig === null || comparisonRuleSaving} onClick={() => setMappingDialog("add")}>Add mapping</Button>
-          {mapping === undefined ? null : <Button variant="ghost" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={comparisonRuleSaving} onClick={() => setMappingDialog("edit")}>Edit mapping</Button>}
-          {selectedConfig === null ? null : (
-            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <span>{selectedConfig.host}</span>
-              <Button variant="ghost" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={busyName === selectedConfig.name} onClick={() => void (selectedConfig.connected ? disconnect(selectedConfig.name) : connect(selectedConfig.name))}>
-                {selectedConfig.connected ? "Disconnect" : "Connect"}
-              </Button>
-            </div>
-          )}
-          {mapping === undefined ? null : (
-            <Button variant="outline" size="sm" className="ml-auto h-6 px-2 text-xs pointer-coarse:h-9" disabled={!canCheck || checkingAll || !mappings.some((entry) => entry.localRoot !== undefined)} onClick={checkAll}>
-              {checkingAll ? "Checking…" : "Check all"}
-            </Button>
-          )}
-        </div> : null}
         {mapping !== undefined ? (
-          <div className="flex min-h-6 flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-border px-2 py-0.5 text-xs" aria-live="polite">
+          <div className="flex min-h-6 shrink-0 flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-border px-2 py-0.5 text-xs" aria-live="polite">
             <span className="break-all font-mono">{binding?.mount}:/{mapping.remoteRoot}</span>
             {comparisonCounts.length === 0 ? <span className="text-muted-foreground">Visible files are checked by size. Check all to include subfolders.</span> : (
               (["changed", "local", "server", "same", "pending", "unknown", "excluded"] as const).map((status) => {
@@ -1613,9 +1625,11 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
                 return count === 0 ? null : <span key={status}>{count} {comparisonLabels[status].toLowerCase()}</span>;
               })
             )}
+            <Button variant="outline" size="sm" className="ml-auto h-6 px-2 text-xs pointer-coarse:h-9" disabled={!canCheck || checkingAll || !mappings.some((entry) => entry.localRoot !== undefined)} onClick={checkAll}>
+              {checkingAll ? "Checking…" : "Check all"}
+            </Button>
           </div>
         ) : null}
-        </div>
         {fileProject === "" && connectedTabs.length > 0 ? (
           <div
             className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border/70 bg-muted/30 px-2 pt-1.5"
@@ -1646,7 +1660,9 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
             })}
           </div>
         ) : null}
-        <div className="grid min-h-0 min-w-0 flex-1 grid-rows-1 @2xl:grid-cols-2" onFocus={(event) => {
+        <div className={cn("grid min-h-0 min-w-0 flex-1", activeFile === undefined
+          ? "grid-rows-1 @2xl:grid-cols-2"
+          : "grid-rows-[minmax(0,3fr)_minmax(0,7fr)] @2xl:grid-cols-[minmax(0,3fr)_minmax(0,7fr)] @2xl:grid-rows-1")} onFocus={(event) => {
           if (event.target === localTree.current) {
             lastFocusedFileTree.current = localTree.current;
             setFileSide("local");
@@ -1656,7 +1672,8 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
             setFileSide("server");
           }
         }}>
-          <div className={cn("min-h-0 min-w-0 @2xl:border-r @2xl:border-border", fileSide !== "local" && "hidden @2xl:block")}>
+          <div className={cn("min-h-0 min-w-0 @2xl:border-r @2xl:border-border", fileSide !== "local" &&
+            (activeFile === undefined ? "hidden @2xl:block" : "hidden"))}>
             <LocalBrowser
               treeRef={localTree}
               switchTree={(backward) => !backward && focusTree("server")}
@@ -1690,8 +1707,38 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
               onUpload={uploadLocalFiles}
             />
           </div>
-          <section aria-label="Server files" className={cn("min-h-0 min-w-0 flex-col", fileSide === "server" ? "flex" : "hidden @2xl:flex")}>
-            <h2 className="hidden shrink-0 border-b border-border/70 bg-card/30 px-2 py-1 text-xs font-medium @2xl:block" onClick={() => focusTree("server")}>Server files</h2>
+          <section aria-label="Server files" className={cn("min-h-0 min-w-0 flex-col", fileSide === "server" ? "flex" : activeFile === undefined ? "hidden @2xl:flex" : "hidden")}>
+            <header className={cn("shrink-0 items-center gap-2 border-b border-border/70 bg-card/30 px-2 text-xs",
+              fileProject !== "" ? "flex" : activeFile === undefined ? "hidden py-1 @2xl:flex" : "hidden")}>
+              <h2 className="shrink-0 whitespace-nowrap font-medium" onClick={() => focusTree("server")}>Server files</h2>
+              {fileProject !== "" && workspaceView === "files" && (
+                <div role="group" aria-label="Server file settings" className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto py-1">
+                  <div role="group" aria-label="Connection" className="flex shrink-0 items-center gap-1">
+                    <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" onClick={() => setConfigDialog(selectedConfig === null ? { mode: "add" } : { mode: "edit", config: selectedConfig })}>SSH connection</Button>
+                    {selectedConfig !== null && (
+                      <>
+                        <span className="max-w-32 truncate text-muted-foreground" title={selectedConfig.host}>{selectedConfig.host}</span>
+                        <Button variant="ghost" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={busyName === selectedConfig.name} onClick={() => void (selectedConfig.connected ? disconnect(selectedConfig.name) : connect(selectedConfig.name))}>
+                          {selectedConfig.connected ? "Disconnect" : "Connect"}
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                  <div role="group" aria-label="Mappings" className="flex shrink-0 items-center gap-1 border-l border-border pl-2">
+                    {binding !== undefined && binding.mappings.length > 0 && (
+                      <label className="flex items-center gap-1.5">
+                        Mapping
+                        <select aria-label="Folder mapping" disabled={comparisonRuleSaving} value={mapping?.id ?? ""} onChange={(event) => void chooseMapping(event.target.value)} className="h-6 min-w-0 max-w-32 rounded-md border border-input bg-background px-1.5 text-xs pointer-coarse:h-9">
+                          {binding.mappings.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+                        </select>
+                      </label>
+                    )}
+                    <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={selectedConfig === null || comparisonRuleSaving} onClick={() => setMappingDialog("add")}>Add mapping</Button>
+                    {mapping !== undefined && <Button variant="ghost" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={comparisonRuleSaving} onClick={() => setMappingDialog("edit")}>Edit mapping</Button>}
+                  </div>
+                </div>
+              )}
+            </header>
             <div className={cn("min-h-0 flex-1", !selectedConfig?.connected && "overflow-y-auto")}>
               {selectedConfig === null || !selectedConfig.connected ? (
                 <EmptyState
@@ -1741,6 +1788,11 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
                   onSetComparisonExcluded={fileProject === "" ? undefined : (paths, excluded) => void updateComparisonRule("remote", paths, excluded)}
                   onCompare={fileProject === "" ? undefined : openServerComparison}
                   projectId={fileProject || undefined}
+                  isEditorOpen={(mount, path) => projectTabs.some(({ target }) => target.server?.mount === mount && target.server.path === path)}
+                  onOpenEditor={({ mount, path, name }) => {
+                    if (mount === selectedConfig.name && openServerComparison(path, { name, kind: "file" }, "server")) return;
+                    openFileTab({ name, repositoryKey, server: { mount, path }, initialView: "server" }, path);
+                  }}
                   onProjectTool={fileProject === "" ? undefined : setProjectTool}
                   statuses={statuses.remote}
                   onCheckStatuses={canCheck ? (paths) => checkPaths("remote", paths) : undefined}
@@ -1752,6 +1804,41 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
               )}
             </div>
           </section>
+          {activeFile !== undefined && (
+            <section aria-label="File editor" className="flex min-h-0 min-w-0 flex-col border-t border-border @2xl:border-l @2xl:border-t-0">
+              <div role="tablist" aria-label="Open files" className="flex shrink-0 overflow-x-auto border-b border-border bg-muted/30">
+                {projectTabs.map((tab) => {
+                  const path = tab.target.git?.path ?? tab.target.relative ?? tab.target.server?.path ?? tab.target.name;
+                  return (
+                    <div key={tab.id} className={cn("flex min-w-0 shrink-0 items-center border-r border-border", tab.id === activeFile.id && "bg-background")}>
+                      <Button type="button" role="tab" aria-selected={tab.id === activeFile.id} variant="ghost" size="sm"
+                        title={path} className="max-w-48 rounded-none" onClick={() => selectFileTab(tab)}>
+                        <span className="truncate">{tab.target.name}</span>
+                        {tab.dirty && <span aria-label="Unsaved changes" className="size-1.5 shrink-0 rounded-full bg-amber-500" />}
+                      </Button>
+                      <Button type="button" aria-label={`Close ${tab.target.name}`} variant="ghost" size="icon" className="mr-1 size-6"
+                        onClick={() => tab.dirty ? setDiscardFileId(tab.id) : closeFileTab(tab.id)}>
+                        <span aria-hidden="true">&times;</span>
+                      </Button>
+                    </div>
+                  );
+                })}
+              </div>
+              {projectTabs.map((tab) => (
+                <div key={tab.id} role="tabpanel" aria-label={tab.target.git?.path ?? tab.target.relative ?? tab.target.name}
+                  hidden={tab.id !== activeFile.id} className={cn("min-h-0 flex-1 flex-col", tab.id === activeFile.id && "flex")}>
+                  <ComparableFile target={tab.target} inlineView={{ view: tab.view, select: (view) => selectFileTab(tab, view) }}
+                    onDirty={(dirty) => setFileTabs((tabs) => tabs.some((entry) => entry.id === tab.id && entry.dirty !== dirty)
+                      ? tabs.map((entry) => entry.id === tab.id ? { ...entry, dirty } : entry) : tabs)}
+                    onFilesChanged={() => {
+                      setFilesRefresh((value) => value + 1);
+                      if (tab.target.server !== undefined && tab.target.repositoryKey === repositoryKey &&
+                          tab.target.server.mount === selectedConfig?.name) checkPath("remote", tab.target.server.path);
+                    }} />
+                </div>
+              ))}
+            </section>
+          )}
         </div>
         </div>
         {fileProject !== "" && <div className={cn("shrink-0", workspaceView !== "files" && workspaceView !== "git" && "hidden")}>
@@ -1768,10 +1855,9 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
         onClose={() => setMappingDialog(null)}
         onSave={saveMapping}
       />
-      <FileComparisonDialog target={comparisonTarget} onClose={() => setComparisonTarget(null)} onFilesChanged={() => {
-        setFilesRefresh((value) => value + 1);
-        if (comparisonTarget?.server !== undefined && comparisonTarget.repositoryKey === repositoryKey) checkPath("remote", comparisonTarget.server.path);
-      }} />
+      <ConfirmDialog open={discardFileId !== undefined} title="Discard unsaved changes?" confirmLabel="Discard changes"
+        onConfirm={() => { if (discardFileId !== undefined) closeFileTab(discardFileId); }}
+        onClose={() => setDiscardFileId(undefined)} />
       <ConfirmDialog open={confirmGitUpload !== undefined}
         title={replacedPaths.length === 1 ? "Replace server file?" : "Replace server files?"}
         description={<span className="block max-h-48 overflow-auto break-all">
@@ -1789,8 +1875,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
             <DialogDescription className="break-all">{projectTool?.mount}:/{projectTool?.path}</DialogDescription>
           </DialogHeader>
           <div className="min-h-0 flex-1">
-            {projectTool?.kind === "editor" ? <RemoteFileEditor subPath="" params={projectTool} /> :
-              projectTool?.kind === "terminal" ? <SshTerminal params={projectTool} /> : null}
+            {projectTool !== null && <SshTerminal params={projectTool} />}
           </div>
         </DialogContent>
       </Dialog>
