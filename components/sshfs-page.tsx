@@ -15,7 +15,8 @@ import {
 import { useWorkspaceToast } from "./workspace-toast";
 import type { rpcContract } from "../server";
 import type { workspaceGitContract } from "../lib/git-contract";
-import { type ConfigView, type FsEntry, type ProjectFolders, type SshFsConfig, type TmuxSession, DEFAULT_GROUP, SSHF_CHANGED } from "../contract";
+import type { LocalWatchSignal } from "../lib/comparison-index-contract";
+import { type ConfigView, type FsEntry, type ProjectFolders, type SshFsConfig, type TmuxSession, DEFAULT_GROUP, SSHF_CHANGED, LOCAL_FS_CHANGED } from "../contract";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
@@ -225,7 +226,6 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
   const [confirmGitUpload, setConfirmGitUpload] = useState<{ mount: string; uploads: PreparedUpload[] }>();
   const [filesRefresh, setFilesRefresh] = useState(0);
   const [remoteRefresh, setRemoteRefresh] = useState(0);
-  const [comparisonRefresh, setComparisonRefresh] = useState(0);
   const binding = fileProject === "" ? undefined : bindings[fileProject];
   const mapping = binding?.mappings.find((entry) => entry.id === binding.activeMapping);
   const projectCwd = projectFolders.server ?? "";
@@ -239,23 +239,67 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     ?? (checkout && location?.rootPath === checkout.path && checkout.key === defaultCheckout?.key ? projectFolders.local : undefined)
     ?? mappedLocalPath ?? "";
   const mount = binding?.mount;
+  const [backgroundSync, setBackgroundSync] = useState(false);
+  useEffect(() => {
+    setBackgroundSync(false);
+  }, [fileProject, mount]);
   const readRemoteFolder = useCallback((path: string) => rpc.call("fs_list", { mount: mount!, path: path || "." }), [rpc, mount]);
-  const { statuses, ready: canCheck, checkingAll, checkPath, checkPaths, checkAll } = useMappedComparison({
-    mount: configs?.some((config) => config.name === mount && config.connected) ? mount : undefined,
+  const indexLocal = useCallback((mapping: FolderMapping) => gitRpc.call("project_index", { ...destination!, path: mapping.localRoot || "", excludes: mapping.comparisonExcludes, includes: mapping.comparisonIncludes }), [gitRpc, destination]);
+  const indexRemote = useCallback((mapping: FolderMapping, force?: boolean) => rpc.call("fs_index", { mount: mount!, path: mapping.remoteRoot || ".", excludes: mapping.comparisonExcludes, includes: mapping.comparisonIncludes, force }), [rpc, mount]);
+  const { statuses, ready: canCheck, checkingAll, indexing, checkPath, checkPaths, checkAll, refreshAll, refreshPaths } = useMappedComparison({
+    mount: configs?.some((config) => config.name === mount && (config.connected || config.connectionState === "reconnecting")) ? mount : undefined,
     localRoot,
     localEntries,
     remoteEntries,
     mappings,
     remoteRead: readRemoteFolder,
-    refreshVersion: filesRefresh + localRefresh + remoteRefresh + comparisonRefresh,
+    refreshVersion: 0,
+    indexLocal: backgroundSync && destination && location ? indexLocal : undefined,
+    indexRemote: backgroundSync && destination && location ? indexRemote : undefined,
     active: workspaceView === "files",
   });
+  const comparisonActions = useRef({ refreshAll, refreshPaths });
+  comparisonActions.current = { refreshAll, refreshPaths };
   useEffect(() => {
-    if (workspaceView !== "files" || !canCheck || !mappings.some((entry) => entry.localRoot !== undefined)) return;
-    const refresh = () => setComparisonRefresh((value) => value + 1);
+    if (!backgroundSync || workspaceView !== "files" || !canCheck || !mappings.some((entry) => entry.localRoot !== undefined)) return;
+    let last = 0;
+    const refresh = () => { if (Date.now() - last >= 5000) { last = Date.now(); comparisonActions.current.refreshAll(true); } };
     window.addEventListener("focus", refresh);
     return () => window.removeEventListener("focus", refresh);
-  }, [workspaceView, canCheck, mappings]);
+  }, [backgroundSync, workspaceView, canCheck, mappings]);
+  useEffect(() => {
+    if (!backgroundSync || workspaceView !== "files" || !mount || !configs?.some((config) => config.name === mount && config.connected)) return;
+    const timer = setInterval(() => { if (document.visibilityState === "visible") comparisonActions.current.refreshAll(true); }, 60_000);
+    return () => clearInterval(timer);
+  }, [backgroundSync, workspaceView, mount, configs]);
+  const watchIds = useRef(new Set<string>());
+  useEffect(() => {
+    if (!backgroundSync || !destination || !location || !mapping || mappedLocalPath === undefined) return;
+    let stopped = false;
+    let id: string | undefined;
+    const start = async () => {
+      try {
+        const result = await gitRpc.call("project_watch_start", { ...destination, path: mappedLocalPath || "", ...(id ? { watchId: id } : {}) });
+        if (stopped) { void gitRpc.call("project_watch_stop", { ...destination, watchId: result.watchId }); return; }
+        if (id) watchIds.current.delete(id);
+        id = result.watchId; watchIds.current.add(id);
+      } catch { /* Index refresh remains available without a watcher. */ }
+    };
+    void start();
+    const timer = setInterval(() => void start(), 180_000);
+    return () => { stopped = true; clearInterval(timer); if (id) { watchIds.current.delete(id); void gitRpc.call("project_watch_stop", { ...destination, watchId: id }).catch(() => {}); } };
+  }, [backgroundSync, destination, location, mapping, mappedLocalPath, gitRpc]);
+  useRealtime(LOCAL_FS_CHANGED, (event) => {
+    if (!backgroundSync) return;
+    const payload = event as LocalWatchSignal;
+    if (!payload) return;
+    if (!watchIds.current.has(payload.watchId) || (payload.hostId && payload.hostId !== location?.hostId)) return;
+    if (payload.kind === "changed" && payload.paths?.length) {
+      const paths = payload.paths.map((path) => joinRel(payload.root === "." ? "" : payload.root, path));
+      comparisonActions.current.refreshPaths("local", paths);
+      if (paths.some((path) => parentRel(path) === relativePath)) setLocalRefresh((value) => value + 1);
+    } else comparisonActions.current.refreshAll(true);
+  });
   const pendingFileCheck = useRef<{ key: string; path: string } | undefined>(undefined);
   useEffect(() => {
     const pending = pendingFileCheck.current;
@@ -525,13 +569,24 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
   }, [collapsedGroups]);
 
   // Any change (this page, the CLI, another window) refreshes the list and settings.
+  const reconnecting = useRef(new Set<string>());
   useRealtime(SSHF_CHANGED, (payload) => {
     const change = payload as
-      | { kind?: unknown; name?: unknown; connected?: unknown; reason?: unknown }
+      | { kind?: unknown; name?: unknown; connected?: unknown; connectionState?: unknown; reason?: unknown; paths?: string[] }
       | null;
     if (change?.kind === "file") {
-      if (change.name === mount && typeof change.name === "string") setRemoteRefresh((value) => value + 1);
+      if (change.name === mount && typeof change.name === "string") {
+        if (backgroundSync) {
+          if (change.paths?.length) comparisonActions.current.refreshPaths("remote", change.paths);
+          else comparisonActions.current.refreshAll(true);
+        }
+        setRemoteRefresh((value) => value + 1);
+      }
       return;
+    }
+    if (change?.kind === "state" && typeof change.name === "string") {
+      if (change.connectionState === "reconnecting") reconnecting.current.add(change.name);
+      if (change.connectionState === "connected" && reconnecting.current.delete(change.name) && change.name === mount && backgroundSync) comparisonActions.current.refreshAll(true);
     }
     // An unexpected transport loss (Wi-Fi drop, keepalive timeout) arrives
     // with reason "lost"; manual disconnects publish connected:false without
@@ -543,7 +598,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
       (fileProject === "" || change.name === binding?.mount) &&
       typeof change.name === "string"
     ) {
-      const willRecover = rememberSeconds > 0;
+      const willRecover = change.connectionState === "reconnecting" || rememberSeconds > 0;
       if (willRecover) recoveringMounts.current.add(change.name);
       toast.info(
         willRecover
@@ -587,7 +642,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
   // mount pruned here is never silently reconnected.
   useEffect(() => {
     if (configs === null) return;
-    expireStaleSessions(configs, rememberSeconds);
+    expireStaleSessions(configs.map((config) => ({ ...config, connected: config.connected || config.connectionState === "reconnecting" })), rememberSeconds);
   }, [configs, rememberSeconds]);
 
   // Auto-reconnect mounts that were connected recently (session not ended)
@@ -597,7 +652,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     const cutoff = Date.now() - rememberSeconds * 1000;
     for (const config of configs) {
       if (fileProject !== "" && config.name !== binding?.mount) continue;
-      if (config.connected || autoReconnectAttempts.current.has(config.name)) continue;
+      if (config.connected || (config.connectionState !== undefined && config.connectionState !== "disconnected") || autoReconnectAttempts.current.has(config.name)) continue;
       const session = getMountSession(config.name);
       if (session === undefined || session.lastConnectedAt === null) continue;
       if (session.lastConnectedAt < cutoff) continue;
@@ -649,7 +704,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     selectedSession?.lastConnectedAt != null &&
     selectedSession.lastConnectedAt >= Date.now() - rememberSeconds * 1000;
   const workspaceConfigs = fileProject === "" ? configs : configs?.filter((config) => config.name === binding?.mount) ?? null;
-  const connectedTabs = configs === null ? [] : configs.filter((config) => config.connected);
+  const connectedTabs = configs === null ? [] : configs.filter((config) => config.connected || config.connectionState === "reconnecting");
 
   // Load tmux sessions for the selected connected mount.
   useEffect(() => {
@@ -1625,9 +1680,23 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
                 return count === 0 ? null : <span key={status}>{count} {comparisonLabels[status].toLowerCase()}</span>;
               })
             )}
-            <Button variant="outline" size="sm" className="ml-auto h-6 px-2 text-xs pointer-coarse:h-9" disabled={!canCheck || checkingAll || !mappings.some((entry) => entry.localRoot !== undefined)} onClick={checkAll}>
-              {checkingAll ? "Checking…" : "Check all"}
-            </Button>
+            <div className="ml-auto flex items-center gap-1">
+              <Button
+                variant={backgroundSync ? "secondary" : "outline"}
+                size="sm"
+                className="h-6 gap-1.5 px-2 text-xs pointer-coarse:h-9"
+                aria-pressed={backgroundSync}
+                disabled={!backgroundSync && (!canCheck || !mappings.some((entry) => entry.localRoot !== undefined))}
+                onClick={() => setBackgroundSync((value) => !value)}
+                title={backgroundSync ? "Stop background sync" : "Start background sync"}
+              >
+                <span className={cn("size-1.5 rounded-full", backgroundSync ? (indexing ? "animate-pulse bg-amber-500" : "bg-emerald-500") : "bg-muted-foreground/50")} aria-hidden="true" />
+                Background sync
+              </Button>
+              <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={!canCheck || checkingAll || !mappings.some((entry) => entry.localRoot !== undefined)} onClick={checkAll}>
+                {checkingAll ? "Checking…" : "Check all"}
+              </Button>
+            </div>
           </div>
         ) : null}
         {fileProject === "" && connectedTabs.length > 0 ? (
@@ -1740,7 +1809,8 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
               )}
             </header>
             <div className={cn("min-h-0 flex-1", !selectedConfig?.connected && "overflow-y-auto")}>
-              {selectedConfig === null || !selectedConfig.connected ? (
+              {selectedConfig?.connectionState === "reconnecting" && <div role="status" className="px-3 py-1 text-xs text-muted-foreground">Reconnecting to {selectedConfig.name}…</div>}
+              {selectedConfig === null || (!selectedConfig.connected && selectedConfig.connectionState !== "reconnecting") ? (
                 <EmptyState
                   icon="FolderOpen"
                   title={
@@ -2127,7 +2197,7 @@ function UploadStatusRow({ job }: { job: UploadView }) {
 }
 
 function stripConnected(config: ConfigView): SshFsConfig {
-  const { connected: _connected, hasPassword: _hasPassword, ...rest } = config;
+  const { connected: _connected, connectionState: _connectionState, hasPassword: _hasPassword, ...rest } = config;
   return rest;
 }
 

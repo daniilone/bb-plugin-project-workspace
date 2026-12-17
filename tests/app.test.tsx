@@ -137,10 +137,12 @@ describe("Project Workspace Git working files", () => {
         configs_save: neverCalled, configs_import: neverCalled, configs_export: neverCalled, secrets_set: neverCalled,
         settings_get: () => ({ sessionRememberSeconds: 600, enableTmux: false, confirmDelete: true }),
         mounts_connect: neverCalled, mounts_disconnect: neverCalled, mounts_test: neverCalled,
-        fs_list: listServer, fs_read: readServer, fs_write: neverCalled, fs_mkdir: neverCalled, fs_delete: neverCalled, fs_rename: neverCalled,
+        fs_index: () => { throw new Error("unexpected fs_index"); },
+      fs_list: listServer, fs_read: readServer, fs_write: neverCalled, fs_mkdir: neverCalled, fs_delete: neverCalled, fs_rename: neverCalled,
         terminal_open: neverCalled, terminal_write: neverCalled, terminal_resize: neverCalled, terminal_close: neverCalled,
         tmux_list: neverCalled, tmux_create: neverCalled, tmux_reconnect: neverCalled, tmux_delete: neverCalled,
-        project_directory: neverCalled,
+        project_index: () => { throw new Error("unexpected project_index"); }, project_watch_start: () => { throw new Error("unexpected project_watch_start"); }, project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
+      project_directory: neverCalled,
         project_copy: neverCalled,
         git_snapshot: ({ sourceId }) => ({
           initialized: true, branch: sourceId === alternate.id ? "feature" : "main", head: "a".repeat(40),
@@ -513,10 +515,12 @@ describe("Project Workspace checkout and repository selection", () => {
         configs_save: neverCalled, configs_import: neverCalled, configs_export: neverCalled, secrets_set: neverCalled,
         settings_get: () => ({ sessionRememberSeconds: 600, enableTmux: false, confirmDelete: true }),
         mounts_connect: neverCalled, mounts_disconnect: neverCalled, mounts_test: neverCalled,
-        fs_list: listServer, fs_read: readServer, fs_write: neverCalled, fs_mkdir: neverCalled, fs_delete: neverCalled, fs_rename: neverCalled,
+        fs_index: () => { throw new Error("unexpected fs_index"); },
+      fs_list: listServer, fs_read: readServer, fs_write: neverCalled, fs_mkdir: neverCalled, fs_delete: neverCalled, fs_rename: neverCalled,
         terminal_open: neverCalled, terminal_write: neverCalled, terminal_resize: neverCalled, terminal_close: neverCalled,
         tmux_list: neverCalled, tmux_create: neverCalled, tmux_reconnect: neverCalled, tmux_delete: neverCalled,
-        project_directory: ({ sourceId, repository, path }) => {
+        project_index: () => { throw new Error("unexpected project_index"); }, project_watch_start: () => { throw new Error("unexpected project_watch_start"); }, project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
+      project_directory: ({ sourceId, repository, path }) => {
           const checkout = sourceId === source.id ? source : sourceId === otherSource.id ? otherSource : worktree;
           const root = repository ?? checkout.path;
           return directory({ hostId: checkout.hostId, path: path === "" ? root : root + "/" + path });
@@ -765,12 +769,12 @@ describe("Project Workspace checkout and repository selection", () => {
         } else {
           releaseRoot();
           switchTab("Files");
-          fireEvent.click(await local().findByRole("button", { name: "src" }));
+          fireEvent.doubleClick(await local().findByRole("button", { name: "src" }));
           const localFile = await local().findByRole("button", { name: "app.ts" });
           await waitFor(() => expect(localFile.closest("[data-git-status]")?.getAttribute("data-git-status")).toBe("modified"));
           expect(tree).toHaveBeenCalledWith(destination);
           expect(localFile.closest("li")?.hasAttribute("data-mapped")).toBe(serverPath !== undefined);
-          fireEvent.click(localFile);
+          fireEvent.doubleClick(localFile);
         }
 
         const dialogElement = await screen.findByRole("tabpanel", { name: file });
@@ -1177,7 +1181,8 @@ describe("SSH connections page", () => {
     const slot = renderSlot<{ projectId: string }, typeof workspaceGitContract>({ component: StandaloneProjectGit }, { projectId: "proj_main" }, {
       experimental_rpcContract: workspaceGitContract,
       rpc: {
-        project_directory: neverCalled,
+        project_index: () => { throw new Error("unexpected project_index"); }, project_watch_start: () => { throw new Error("unexpected project_watch_start"); }, project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
+      project_directory: neverCalled,
         project_copy: neverCalled,
         git_snapshot: () => ({
           initialized: true, branch: "main", head: "a".repeat(40), upstream: "origin/main", ahead: 1, behind: 0,
@@ -1232,7 +1237,8 @@ describe("SSH connections page", () => {
     }, { subPath: "" }, {
       experimental_rpcContract: workspaceGitContract,
       rpc: {
-        project_directory: () => ({
+        project_index: () => { throw new Error("unexpected project_index"); }, project_watch_start: () => { throw new Error("unexpected project_watch_start"); }, project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
+      project_directory: () => ({
           directory: "/checkout", entries: [{ name: "src", kind: "directory" }],
         }),
         project_copy: neverCalled,
@@ -1286,6 +1292,7 @@ describe("SSH connections page", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: neverCalled,
       fs_read: neverCalled,
       fs_write: neverCalled,
@@ -1373,7 +1380,8 @@ describe("SSH connections page", () => {
           mounts_connect: neverCalled,
           mounts_disconnect: neverCalled,
           mounts_test: neverCalled,
-          fs_list: ({ mount }: { mount: string }) => {
+          fs_index: () => { throw new Error("unexpected fs_index"); },
+      fs_list: ({ mount }: { mount: string }) => {
             listedMounts.push(mount);
             return { path: ".", entries: [], truncated: false };
           },
@@ -1414,7 +1422,8 @@ describe("SSH connections page", () => {
     }, { subPath: "" }, {
       experimental_rpcContract: rpcContract,
       rpc: {
-        fs_list: ({ path }) => ({
+        fs_index: () => { throw new Error("unexpected fs_index"); },
+      fs_list: ({ path }) => ({
           path,
           entries: [
             { name: "Contract.php", kind: "file", size: php.length, mtimeMs: 1, mode: 0o100644 },
@@ -1468,6 +1477,7 @@ describe("SSH connections page", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: ({ path }: { path: string }) => {
         listedPaths.push(path);
         return {
@@ -1526,6 +1536,7 @@ describe("SSH connections page", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: ({ path }: { path: string }) => {
         listedPaths.push(path);
         return {
@@ -1599,6 +1610,7 @@ describe("SSH connections page", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: ({ path }: { path: string }) => {
         listedPaths.push(path);
         return {
@@ -1646,13 +1658,16 @@ describe("SSH connections page", () => {
     fireEvent.click(screen.getByRole("button", { name: "Collapse apps" }));
     await waitFor(() => expect(screen.queryByText("readme.md")).toBeNull());
 
+    // Single-click on the folder name selects without expanding; double-click toggles.
     fireEvent.click(screen.getByRole("button", { name: "apps" }));
+    expect(screen.queryByText("readme.md")).toBeNull();
+    fireEvent.doubleClick(screen.getByRole("button", { name: "apps" }));
     await slot.findByText("readme.md");
-    fireEvent.click(screen.getByRole("button", { name: "src" }));
+    fireEvent.doubleClick(screen.getByRole("button", { name: "src" }));
     await slot.findByText("Empty");
     expect(listedPaths).toContain("apps/src");
     expect(within(screen.getByRole("navigation", { name: "Server path" })).getByRole("button", { name: "Mount root" }).getAttribute("aria-current")).toBe("location");
-    fireEvent.click(screen.getByRole("button", { name: "apps" }));
+    fireEvent.doubleClick(screen.getByRole("button", { name: "apps" }));
     expect(screen.queryByText("readme.md")).toBeNull();
     slot.lifecycle.unmount();
   });
@@ -1670,6 +1685,7 @@ describe("SSH connections page", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: async ({ path }: { path: string }) => {
         listedPaths.push(path);
         if (path === "apps") await appsGate;
@@ -1704,14 +1720,14 @@ describe("SSH connections page", () => {
     });
     await slot.findByText("apps");
 
-    // A second click collapses the branch even if its children are still loading.
+    // A second double-click collapses the branch even if its children are still loading.
     const row = screen.getByRole("button", { name: "apps" });
-    fireEvent.click(row);
-    fireEvent.click(row);
+    fireEvent.doubleClick(row);
+    fireEvent.doubleClick(row);
     expect(row.getAttribute("aria-expanded")).toBe("false");
     appsGate.resolve();
     expect(screen.queryByText("main.ts")).toBeNull();
-    fireEvent.click(row);
+    fireEvent.doubleClick(row);
     await slot.findByText("main.ts");
     expect(listedPaths).toEqual([".", "apps"]);
     slot.lifecycle.unmount();
@@ -1730,6 +1746,7 @@ describe("SSH connections page", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: async ({ path }: { path: string }) => {
         listedPaths.push(path);
         if (path === "apps") await appsGate.promise;
@@ -1788,6 +1805,7 @@ describe("SSH connections page", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: () => ({
         path: ".",
         entries: [{ name: "a.txt", kind: "file", size: 1, mtimeMs: 1, mode: 0o100644 }] as FsEntry[],
@@ -1817,6 +1835,8 @@ describe("SSH connections page", () => {
     );
     await slot.findByText("a.txt");
     fireEvent.click(screen.getByRole("button", { name: "a.txt" }));
+    expect(screen.queryByText(/unsaved draft/)).toBeNull();
+    fireEvent.doubleClick(screen.getByRole("button", { name: "a.txt" }));
     await slot.findByText(/unsaved draft/);
     fireEvent.click(screen.getByRole("button", { name: "Keep draft" }));
     expect((await screen.findByLabelText("Edit server a.txt")).textContent).toBe("edited");
@@ -1832,7 +1852,7 @@ describe("SSH connections page", () => {
       { experimental_rpcContract: rpcContract, rpc: stubs },
     );
     await second.findByText("a.txt");
-    fireEvent.click(screen.getByRole("button", { name: "a.txt" }));
+    fireEvent.doubleClick(screen.getByRole("button", { name: "a.txt" }));
     await second.findByText(/unsaved draft/);
     fireEvent.click(screen.getByRole("button", { name: "Discard" }));
     expect((await screen.findByLabelText("Edit server a.txt")).textContent).toBe("original");
@@ -1851,6 +1871,7 @@ describe("SSH connections page", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: () => ({
         path: ".",
         entries: [
@@ -1912,6 +1933,7 @@ describe("SSH connections page", () => {
       },
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: () => ({ path: ".", entries: [], truncated: false }),
       fs_read: neverCalled,
       fs_write: neverCalled,
@@ -1970,6 +1992,7 @@ describe("SSH connections page", () => {
         return { disconnected: true };
       },
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: () => ({ path: ".", entries: [], truncated: false }),
       fs_read: neverCalled,
       fs_write: neverCalled,
@@ -2032,6 +2055,7 @@ describe("SSH connections page", () => {
       },
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: ({ path }: { path: string }) => {
         listedPaths.push(path);
         return {
@@ -2108,7 +2132,8 @@ describe("SSH connections page", () => {
           mounts_connect: neverCalled,
           mounts_disconnect: neverCalled,
           mounts_test: neverCalled,
-          fs_list: neverCalled,
+          fs_index: () => { throw new Error("unexpected fs_index"); },
+      fs_list: neverCalled,
           fs_read: neverCalled,
           fs_write: neverCalled,
           fs_mkdir: neverCalled,
@@ -2153,7 +2178,8 @@ describe("SSH connections page", () => {
             tested = input;
             return { ok: true, latencyMs: 42 };
           },
-          fs_list: neverCalled,
+          fs_index: () => { throw new Error("unexpected fs_index"); },
+      fs_list: neverCalled,
           fs_read: neverCalled,
           fs_write: neverCalled,
           fs_mkdir: neverCalled,
@@ -2216,7 +2242,8 @@ describe("SSH connections page", () => {
           mounts_connect: neverCalled,
           mounts_disconnect: neverCalled,
           mounts_test: neverCalled,
-          fs_list: neverCalled,
+          fs_index: () => { throw new Error("unexpected fs_index"); },
+      fs_list: neverCalled,
           fs_read: neverCalled,
           fs_write: neverCalled,
           fs_mkdir: neverCalled,
@@ -2276,7 +2303,8 @@ describe("SSH connections page", () => {
           mounts_connect: neverCalled,
           mounts_disconnect: neverCalled,
           mounts_test: neverCalled,
-          fs_list: neverCalled,
+          fs_index: () => { throw new Error("unexpected fs_index"); },
+      fs_list: neverCalled,
           fs_read: neverCalled,
           fs_write: neverCalled,
           fs_mkdir: neverCalled,
@@ -2330,7 +2358,8 @@ describe("SSH connections page", () => {
           mounts_connect: neverCalled,
           mounts_disconnect: neverCalled,
           mounts_test: neverCalled,
-          fs_list: neverCalled,
+          fs_index: () => { throw new Error("unexpected fs_index"); },
+      fs_list: neverCalled,
           fs_read: neverCalled,
           fs_write: neverCalled,
           fs_mkdir: neverCalled,
@@ -2380,6 +2409,7 @@ describe("SSH FS browser", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: () => ({
         path: ".",
         entries: [
@@ -2455,6 +2485,7 @@ describe("SSH FS browser", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: () => ({
         path: ".",
         entries: [
@@ -2536,6 +2567,7 @@ describe("SSH FS browser", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: ({ path }: { path: string }) => {
         listCalls.push(path);
         return {
@@ -2632,6 +2664,7 @@ describe("SSH FS browser", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: () => ({
         path: ".",
         entries: [{ name: "docs", kind: "dir", size: 0, mtimeMs: 1, mode: 0o040755 }] as FsEntry[],
@@ -2696,6 +2729,7 @@ describe("SSH FS browser", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: () => ({
         path: ".",
         entries: [
@@ -2757,6 +2791,7 @@ describe("SSH FS browser", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: () => ({
         path: ".",
         entries: [
@@ -2814,6 +2849,7 @@ describe("SSH FS browser", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: () => ({
         path: ".",
         entries: [
@@ -2876,6 +2912,7 @@ describe("SSH FS browser", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: ({ path }: { mount: string; path: string }) => {
         if (path === "." || path === "") {
           return {
@@ -2954,6 +2991,7 @@ describe("SSH FS browser", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: ({ path }: { mount: string; path: string }) => ({
         path,
         entries:
@@ -3020,6 +3058,7 @@ describe("SSH FS browser", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: ({ path }: { mount: string; path: string }) => ({
         path,
         entries:
@@ -3080,6 +3119,7 @@ describe("SSH FS browser", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: () => ({
         path: ".",
         entries: [
@@ -3156,6 +3196,7 @@ describe("SSH FS browser", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: ({ path }: { path: string }) => ({
         path,
         entries: (path === "."
@@ -3219,6 +3260,7 @@ describe("SSH FS browser", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: () => ({
         path: ".",
         entries: [
@@ -3279,6 +3321,7 @@ describe("SSH FS browser", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: () => ({
         path: ".",
         entries: [
@@ -3339,6 +3382,7 @@ describe("SSH FS browser", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: ({ path }: { mount: string; path: string }) => {
         if (path === "." || path === "") {
           return {
@@ -3415,6 +3459,7 @@ describe("SSH FS browser", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: () => ({
         path: ".",
         entries: [
@@ -3469,6 +3514,7 @@ describe("SSH FS browser", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: ({ path }: { mount: string; path: string }) => {
         if (path === "." || path === "") {
           return {
@@ -3537,6 +3583,7 @@ describe("SSH FS browser", () => {
       mounts_connect: neverCalled,
       mounts_disconnect: neverCalled,
       mounts_test: neverCalled,
+      fs_index: () => { throw new Error("unexpected fs_index"); },
       fs_list: () => ({
         path: ".",
         entries: [
@@ -3594,7 +3641,8 @@ describe("SSH FS browser", () => {
           mounts_connect: neverCalled,
           mounts_disconnect: neverCalled,
           mounts_test: neverCalled,
-          fs_list: () => ({ path: ".", entries: [], truncated: false }),
+          fs_index: () => { throw new Error("unexpected fs_index"); },
+      fs_list: () => ({ path: ".", entries: [], truncated: false }),
           fs_read: neverCalled,
           fs_write: neverCalled,
           fs_mkdir: neverCalled,
@@ -3638,7 +3686,8 @@ describe("SSH FS browser", () => {
           mounts_connect: neverCalled,
           mounts_disconnect: neverCalled,
           mounts_test: neverCalled,
-          fs_list: () => ({ path: ".", entries: [], truncated: false }),
+          fs_index: () => { throw new Error("unexpected fs_index"); },
+      fs_list: () => ({ path: ".", entries: [], truncated: false }),
           fs_read: neverCalled,
           fs_write: neverCalled,
           fs_mkdir: neverCalled,
@@ -3721,7 +3770,8 @@ describe("SSH FS browser", () => {
           },
           mounts_disconnect: neverCalled,
           mounts_test: neverCalled,
-          fs_list: ({ path }: { path: string }) => ({ path, entries: [], truncated: false }),
+          fs_index: () => { throw new Error("unexpected fs_index"); },
+      fs_list: ({ path }: { path: string }) => ({ path, entries: [], truncated: false }),
           fs_read: neverCalled,
           fs_write: neverCalled,
           fs_mkdir: neverCalled,
@@ -3774,7 +3824,8 @@ describe("SSH FS browser", () => {
           mounts_connect: neverCalled,
           mounts_disconnect: neverCalled,
           mounts_test: neverCalled,
-          fs_list: ({ path }: { path: string }) => ({ path, entries: [], truncated: false }),
+          fs_index: () => { throw new Error("unexpected fs_index"); },
+      fs_list: ({ path }: { path: string }) => ({ path, entries: [], truncated: false }),
           fs_read: neverCalled,
           fs_write: neverCalled,
           fs_mkdir: neverCalled,
@@ -3855,7 +3906,8 @@ describe("Remote file editor", () => {
     mounts_connect: neverCalled,
     mounts_disconnect: neverCalled,
     mounts_test: neverCalled,
-    fs_list: neverCalled,
+    fs_index: () => { throw new Error("unexpected fs_index"); },
+      fs_list: neverCalled,
     fs_read: () => ({
       path: options.path,
       content: options.content,

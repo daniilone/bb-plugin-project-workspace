@@ -1,5 +1,6 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { treeSnapshotSchema, localWatchSignalSchema } from "./comparison-index-contract";
 
 const id = z.string().min(1).max(256);
 const text = z.string().max(65536).refine((value) => !value.includes("\0"));
@@ -117,7 +118,14 @@ const projectDirectory = z.object({
 });
 export type ProjectDirectory = z.infer<typeof projectDirectory>;
 
+const indexInput = directoryPath.extend({ excludes: z.array(z.string()).optional(), includes: z.array(z.string()).optional() });
+const watchIdInput = z.object({ watchId: id });
+export const projectWatchSignals = { projectWatch: { payload: localWatchSignalSchema } };
+
 export const gitHostContract = defineRpcContract({
+  project_index: { input: indexInput.extend({ cwd: path }), output: treeSnapshotSchema },
+  project_watch_start: { input: directoryPath.extend({ cwd: path, watchId: id.optional() }), output: watchIdInput },
+  project_watch_stop: { input: watchIdInput.extend({ cwd: path }), output: z.object({ stopped: z.boolean() }) },
   projectDirectory: { input: directoryPath.extend({ cwd: path }), output: projectDirectory },
   projectCopy: { input: projectCopy.extend({ cwd: path }), output: projectCopyResult },
   snapshot: { input: z.object({ cwd: path }), output: snapshot },
@@ -129,6 +137,9 @@ export const gitHostContract = defineRpcContract({
 });
 
 export const workspaceGitContract = defineRpcContract({
+  project_index: { input: destination.extend(indexInput.shape), output: treeSnapshotSchema },
+  project_watch_start: { input: destination.extend({ ...directoryPath.shape, watchId: id.optional() }), output: watchIdInput },
+  project_watch_stop: { input: destination.extend(watchIdInput.shape), output: z.object({ stopped: z.boolean() }) },
   project_directory: { input: destination.extend(directoryPath.shape), output: projectDirectory },
   project_copy: { input: destination.extend(projectCopy.shape), output: projectCopyResult },
   git_snapshot: { input: destination, output: snapshot },

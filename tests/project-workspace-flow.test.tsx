@@ -168,7 +168,8 @@ describe("Project Workspace end to end", () => {
             return { disconnected: true };
           },
           mounts_test: neverCalled,
-          fs_list: ({ path }) => {
+          fs_index: () => { throw new Error("unexpected fs_index"); },
+      fs_list: ({ path }) => {
             serverDirectoryReads.push(path);
             return {
               path,
@@ -462,8 +463,15 @@ describe("Project Workspace end to end", () => {
     expect(await within(localFileRow).findByRole("img", { name: "Same size" })).toBeTruthy();
     expect(readProjectFile).not.toHaveBeenCalledWith(expect.objectContaining({ path: mappedFilePath }));
     projectFiles.set(mappedFilePath, "from local!!");
+    const backgroundSyncButton = screen.getByRole("button", { name: "Background sync" });
+    expect(backgroundSyncButton.getAttribute("aria-pressed")).toBe("false");
     fireEvent(window, new Event("focus"));
+    expect(within(localFileRow).getByRole("img", { name: "Same size" })).toBeTruthy();
+    fireEvent.click(backgroundSyncButton);
+    expect(backgroundSyncButton.getAttribute("aria-pressed")).toBe("true");
     expect((await within(localFileRow).findByRole("img", { name: "Different" })).classList.contains("bg-amber-400")).toBe(true);
+    fireEvent.click(backgroundSyncButton);
+    expect(backgroundSyncButton.getAttribute("aria-pressed")).toBe("false");
     const serverFileRow = server.getByTitle("Compare remote.txt").closest("li")!;
     expect(await within(serverFileRow).findByRole("img", { name: "Different" })).toBeTruthy();
     expect(serverFileRow.getAttribute("data-mapped")).toBe("true");
@@ -542,16 +550,19 @@ describe("Project Workspace end to end", () => {
     expect(excludedChild.classList.contains("bg-violet-500/10")).toBe(true);
 
     fireEvent.contextMenu(local.getByRole("button", { name: "draft.txt" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Server" }));
     fireEvent.click(await screen.findByRole("menuitem", { name: "Include in comparison" }));
     await waitFor(() => expect(excludedLocal.classList.contains("bg-violet-500/10")).toBe(false));
 
     const mappedFolder = local.getByRole("button", { name: "site" });
     fireEvent.contextMenu(mappedFolder);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Server" }));
     fireEvent.click(await screen.findByRole("menuitem", { name: "Exclude from comparison" }));
     await waitFor(() => expect(excludedLocal.classList.contains("bg-violet-500/10")).toBe(true));
     expect(mappedFolder.closest("li")?.classList.contains("bg-violet-500/10")).toBe(true);
 
     fireEvent.contextMenu(local.getByRole("button", { name: "draft.txt" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Server" }));
     fireEvent.click(await screen.findByRole("menuitem", { name: "Include in comparison" }));
     await waitFor(() => expect(excludedLocal.classList.contains("bg-violet-500/10")).toBe(false));
     expect(mappedFolder.closest("li")?.classList.contains("bg-violet-500/10")).toBe(true);
@@ -561,6 +572,7 @@ describe("Project Workspace end to end", () => {
     });
 
     fireEvent.contextMenu(mappedFolder);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Server" }));
     fireEvent.click(await screen.findByRole("menuitem", { name: "Include in comparison" }));
     await waitFor(() => expect(mappedFolder.closest("li")?.classList.contains("bg-violet-500/10")).toBe(false));
     await goToFolder(local, "local", "/workspace/main/src/site");
@@ -570,7 +582,7 @@ describe("Project Workspace end to end", () => {
     expect(local.queryByText("outside-mapping.txt")).toBeNull();
     expect(projectDirectory).toHaveBeenCalledWith({ path: "/workspace/main/src" });
     expect(projectDirectory).toHaveBeenCalledWith({ path: "/workspace/main/src/site" });
-    fireEvent.click(local.getByRole("button", { name: "remote.txt" }));
+    fireEvent.doubleClick(local.getByRole("button", { name: "remote.txt" }));
     const diff = await screen.findByTestId("bb-diff");
     expect(diff.getAttribute("data-view")).toBe("split");
     expect(diff.textContent).toContain("-from local!!");
@@ -608,7 +620,7 @@ describe("Project Workspace end to end", () => {
     expect(toolbar.getByRole("textbox", { name: "Find" })).toBeTruthy();
 
     fireEvent.click(browser.getByRole("button", { name: "Local files" }));
-    fireEvent.click(local.getByRole("button", { name: "draft.txt" }));
+    fireEvent.doubleClick(local.getByRole("button", { name: "draft.txt" }));
     const tabs = within(screen.getByRole("tablist", { name: "Open files" }));
     expect(tabs.getAllByRole("tab")).toHaveLength(2);
     fireEvent.click(tabs.getByRole("tab", { name: /^remote.txt/ }));
@@ -630,7 +642,7 @@ describe("Project Workspace end to end", () => {
       const synced = local.getByRole("button", { name: "remote.txt" }).closest("li")!;
       expect(within(synced).getByRole("img", { name: "Same size" }).classList.contains("bg-emerald-500")).toBe(true);
     });
-    fireEvent.click(server.getByTitle("Compare remote.txt"));
+    fireEvent.doubleClick(server.getByTitle("Compare remote.txt"));
     expect(await screen.findByRole("tabpanel", { name: "src/site/remote.txt" })).toBeTruthy();
     expect(fetchTransfer.mock.calls.some(([url]) => url.includes("fingerprint=true"))).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Close remote.txt" }));
@@ -639,6 +651,7 @@ describe("Project Workspace end to end", () => {
     fireEvent.click(local.getByRole("button", { name: "draft.txt" }), { ctrlKey: true });
     fireEvent.contextMenu(local.getByRole("button", { name: "remote.txt" }));
     const downloads = writeProjectFile.mock.calls.length;
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Server" }));
     fireEvent.click(await screen.findByRole("menuitem", { name: "Download from server" }));
     const downloadSelection = within(await screen.findByRole("dialog", { name: "Download from server?" }));
     expect(writeProjectFile.mock.calls).toHaveLength(downloads);
@@ -647,6 +660,7 @@ describe("Project Workspace end to end", () => {
     expect(projectFiles.get("/workspace/main/src/site/draft.txt")).toBe("from server");
 
     fireEvent.contextMenu(local.getByRole("button", { name: "remote.txt" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Server" }));
     fireEvent.click(await screen.findByRole("menuitem", { name: "Upload to server" }));
     const uploadSelection = within(await screen.findByRole("dialog", { name: "Replace server files?" }));
     expect(uploadSelection.getByText("prod:/docs/remote.txt")).toBeTruthy();
@@ -665,7 +679,9 @@ describe("Project Workspace end to end", () => {
     await screen.findByRole("button", { name: "Check all" });
     fireEvent.click(server.getByRole("button", { name: "Expand sub" }));
     const missingFile = (await server.findByTitle("Compare server-only.txt")).closest("li")!;
-    expect((await within(missingFile).findByRole("img", { name: "Server only" })).classList.contains("bg-red-500")).toBe(true);
+    await waitFor(() => {
+      expect(within(missingFile).getByRole("img", { name: "Server only" }).classList.contains("bg-red-500")).toBe(true);
+    });
     await goToFolder(server, "server", "docs/sub");
     await server.findByTitle("Compare server-only.txt");
     fireEvent.click(serverTree);

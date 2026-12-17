@@ -25,13 +25,13 @@ export function sshConnectConfig(
     host: config.host,
     port: config.port ?? 22,
     username: user,
-    readyTimeout: 10_000,
+    readyTimeout: 20_000,
     // Detect a silently dead transport (Wi-Fi drop, NAT timeout) instead of
     // hanging on a zombie socket forever: send a keepalive every 15 s and give
-    // up after 3 unanswered ones (~45 s). Without this, ssh2 waits on TCP
+    // up after 6 unanswered ones (~90 s). Without this, ssh2 waits on TCP
     // retransmits for minutes and the mount still reads as "connected".
     keepaliveInterval: 15_000,
-    keepaliveCountMax: 3,
+    keepaliveCountMax: 6,
   };
 
   // Explicit credentials win: keyPath/password auth, else ssh-agent (the

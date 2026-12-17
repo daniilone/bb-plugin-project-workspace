@@ -64,7 +64,8 @@ describe("sshConnectConfig", () => {
     expect(options.port).toBe(2222);
     expect(options.username).toBe("root");
     expect(options.keepaliveInterval).toBe(15_000);
-    expect(options.keepaliveCountMax).toBe(3);
+    expect(options.keepaliveCountMax).toBe(6);
+    expect(options.readyTimeout).toBe(20_000);
   });
 
   it("requires a user", () => {

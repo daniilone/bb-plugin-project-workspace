@@ -239,6 +239,103 @@ describe("SftpManager", () => {
     };
   }
 
+  it("cleans temporary controls and hashes credentials", async () => {
+    const { manager } = createManager();
+    const cfg = { name: "__config_test_1", host: "host" };
+    await manager.connect(cfg.name, cfg, { password: "secret-password", passphrase: "secret-phrase", privateKey: "secret-key" }, { autoReconnect: false });
+    expect(JSON.stringify([...((manager as any).controls as Map<string, unknown>).values()])).not.toMatch(/secret-password|secret-phrase|secret-key/);
+    await manager.disconnect(cfg.name);
+    expect(manager.trackedNames()).not.toContain(cfg.name);
+    const broken = new SftpManager({ connectSession: async () => { throw new Error("failed"); } });
+    await expect(broken.connect(cfg.name, cfg, {}, { autoReconnect: false })).rejects.toThrow();
+    expect(broken.trackedNames()).not.toContain(cfg.name);
+  });
+
+  it("deduplicates concurrent connections and closes a late result after disconnect", async () => {
+    const gate = Promise.withResolvers<SftpSession>();
+    const close = vi.fn();
+    const factory = vi.fn(() => gate.promise);
+    const mgr = new SftpManager({ connectSession: factory });
+    const cfg = { name: "dev", host: "host" };
+    const a = mgr.connect("dev", cfg, {});
+    const b = mgr.connect("dev", cfg, {});
+    const results = Promise.allSettled([a, b]);
+    expect(factory).toHaveBeenCalledTimes(1);
+    await mgr.disconnect("dev");
+    gate.resolve({ ...fakeSession([]), close });
+    expect((await results).map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(close).toHaveBeenCalledOnce();
+    expect(mgr.connectionState("dev")).toBe("disconnected");
+  });
+
+  it("reconnects with backoff, refreshes config and retries a read only once", async () => {
+    let fire = () => {};
+    const cfg = { name: "dev", host: "host" };
+    const resolveConnect = vi.fn(async () => ({ config: cfg, connectOptions: {} }));
+    let calls = 0;
+    const factory = vi.fn(async () => {
+      calls++;
+      if (calls === 2 || calls === 3) throw new Error("offline");
+      return { ...fakeSession([]), onClose: (cb: () => void) => { fire = cb; } };
+    });
+    const mgr = new SftpManager({ connectSession: factory, resolveConnect, reconnectJitter: 0 });
+    await mgr.connect("dev", cfg, {});
+    const op = vi.fn().mockRejectedValueOnce(new Error("ECONNRESET")).mockResolvedValueOnce("ok");
+    const pending = mgr.withSession("dev", cfg, {}, op, { retry: "read" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mgr.connectionState("dev")).toBe("reconnecting");
+    await vi.advanceTimersByTimeAsync(999); expect(factory).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1); expect(factory).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(2000); expect(factory).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await pending).toBe("ok");
+    expect(op).toHaveBeenCalledTimes(2);
+    expect(resolveConnect).toHaveBeenCalledTimes(3);
+    expect(mgr.connectionState("dev")).toBe("connected");
+    fire();
+    mgr.closeAll();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(factory).toHaveBeenCalledTimes(4);
+  });
+
+  it("does not retry writes and cancels scheduled reconnect on disconnect or config change", async () => {
+    const cfg = { name: "dev", host: "host" };
+    const factory = vi.fn(async () => fakeSession([]));
+    const mgr = new SftpManager({ connectSession: factory, resolveConnect: async () => ({ config: cfg, connectOptions: {} }), reconnectJitter: 0 });
+    await mgr.connect("dev", cfg, {});
+    const write = vi.fn(async () => { throw new Error("ECONNRESET"); });
+    await expect(mgr.withSession("dev", cfg, {}, write)).rejects.toThrow("ECONNRESET");
+    expect(write).toHaveBeenCalledOnce();
+    mgr.reconcile("dev", { ...cfg, host: "new" }, {});
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(factory).toHaveBeenCalledTimes(1);
+    await mgr.connect("dev", cfg, {});
+    await expect(mgr.withSession("dev", cfg, {}, write)).rejects.toThrow();
+    await mgr.disconnect("dev");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(factory).toHaveBeenCalledTimes(2);
+  });
+
+  it("idle close clears reconnect intent", async () => {
+    let fire = () => {};
+    const cfg = { name: "dev", host: "host" };
+    const factory = vi.fn(async () => ({ ...fakeSession([]), onClose: (cb: () => void) => { fire = cb; } }));
+    const mgr = new SftpManager({ idleTimeoutMs: 100, connectSession: factory, resolveConnect: async () => ({ config: cfg, connectOptions: {} }), reconnectJitter: 0 });
+    await mgr.connect("dev", cfg, {});
+    await vi.advanceTimersByTimeAsync(100);
+    expect(mgr.connectionState("dev")).toBe("disconnected");
+    fire();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(factory).toHaveBeenCalledOnce();
+  });
+
+  it("closes the socket if home expansion fails", async () => {
+    const close = vi.fn();
+    const mgr = new SftpManager({ connectSession: async () => ({ ...fakeSession([]), close, expandHome: async () => { throw new Error("bad HOME"); } }) });
+    await expect(mgr.connect("dev", { name: "dev", host: "host", root: "~" }, {})).rejects.toThrow("bad HOME");
+    expect(close).toHaveBeenCalledOnce();
+  });
+
   it("reuses one connection and reopens when the root changes", async () => {
     const { calls, connects, manager: mgr } = createManager();
     const cfg = { name: "dev", host: "user@host", root: "/" };

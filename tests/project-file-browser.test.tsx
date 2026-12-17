@@ -55,6 +55,7 @@ it("uses the project selection for context actions, confirmed folder transfers, 
   ) }, {}, {
     experimental_rpcContract: workspaceGitContract,
     rpc: {
+      project_index: () => { throw new Error("unexpected project_index"); }, project_watch_start: () => { throw new Error("unexpected project_watch_start"); }, project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
       project_directory: ({ path: relative }) => {
         const path = relative === "" ? rootPath : rootPath + "/" + relative;
         if (!directories.has(path)) throw new Error("ENOENT: " + path);
@@ -103,6 +104,12 @@ it("uses the project selection for context actions, confirmed folder transfers, 
       fireEvent.contextMenu(row(name));
       return within(await screen.findByRole("menu"));
     };
+    const submenu = async (menu: ReturnType<typeof within>, name: "Server" | "Git") => {
+      const trigger = menu.getByRole("menuitem", { name });
+      fireEvent.click(trigger);
+      const menus = await screen.findAllByRole("menu");
+      return within(menus[menus.length - 1]);
+    };
     const dialog = async (name: string) => within(await screen.findByRole("dialog", { name }));
     const destination = async (mode: "Move" | "Copy", name: string) => {
       const picker = await dialog(mode + " to folder");
@@ -122,7 +129,11 @@ it("uses the project selection for context actions, confirmed folder transfers, 
 
     const single = await context("a.txt");
     expect(single.getByRole("menuitem", { name: "View / Edit" })).toBeTruthy();
-    expect(single.getByRole("menuitem", { name: "Git diff" })).toBeTruthy();
+    expect(single.queryByRole("menuitem", { name: "Git diff" })).toBeNull();
+    expect(single.getByRole("menuitem", { name: "Server" })).toBeTruthy();
+    expect(single.getByRole("menuitem", { name: "Git" })).toBeTruthy();
+    const singleGit = await submenu(single, "Git");
+    expect(singleGit.getByRole("menuitem", { name: "Git diff" })).toBeTruthy();
     fireEvent.click(single.getByRole("menuitem", { name: "Rename" }));
     const rename = await dialog("Rename");
     fireEvent.change(rename.getByRole("textbox", { name: "Name" }), { target: { value: "aa.txt" } });
@@ -148,27 +159,33 @@ it("uses the project selection for context actions, confirmed folder transfers, 
     const multi = await context("b.txt");
     expect(multi.queryByRole("menuitem", { name: "View / Edit" })).toBeNull();
     expect(multi.queryByRole("menuitem", { name: "Rename" })).toBeNull();
-    expect(multi.getByRole("menuitem", { name: "Upload to server" })).toBeTruthy();
-    expect(multi.getByRole("menuitem", { name: "Download from server" })).toBeTruthy();
-    expect(multi.getByRole("menuitem", { name: "Stage changes" })).toBeTruthy();
-    fireEvent.click(multi.getByRole("menuitem", { name: "Git diff" }));
+    expect(multi.queryByRole("menuitem", { name: "Upload to server" })).toBeNull();
+    expect(multi.queryByRole("menuitem", { name: "Stage changes" })).toBeNull();
+    const multiServer = await submenu(multi, "Server");
+    expect(multiServer.getByRole("menuitem", { name: "Upload to server" })).toBeTruthy();
+    expect(multiServer.getByRole("menuitem", { name: "Download from server" })).toBeTruthy();
+    expect(multiServer.getByRole("menuitem", { name: "Exclude from comparison" })).toBeTruthy();
+    expect(multiServer.queryByRole("menuitem", { name: "Include in comparison" })).toBeNull();
+    const multiGit = await submenu(multi, "Git");
+    expect(multiGit.getByRole("menuitem", { name: "Stage changes" })).toBeTruthy();
+    fireEvent.click(multiGit.getByRole("menuitem", { name: "Git diff" }));
     const gitDiff = await dialog("Git diff");
     const changedFile = await gitDiff.findByRole("combobox", { name: "Changed file" });
     expect(within(changedFile).getAllByRole("option").map((item) => item.textContent)).toEqual([
       "aa.txt (working)", "b.txt (working)", "c.txt (working)",
     ]);
     fireEvent.click(gitDiff.getByRole("button", { name: "Done" }));
-    fireEvent.click((await context("b.txt")).getByRole("menuitem", { name: "Stage changes" }));
+    fireEvent.click((await submenu(await context("b.txt"), "Git")).getByRole("menuitem", { name: "Stage changes" }));
     await waitFor(() => expect(gitAction).toHaveBeenCalledTimes(3));
     expect(gitAction).toHaveBeenCalledWith({ ...gitDestination, action: { kind: "stage", path: "b.txt", previousPath: null } });
 
-    fireEvent.click((await context("b.txt")).getByRole("menuitem", { name: "Exclude from comparison" }));
+    fireEvent.click((await submenu(await context("b.txt"), "Server")).getByRole("menuitem", { name: "Exclude from comparison" }));
     expect(track).toHaveBeenCalledWith(["aa.txt", "b.txt", "c.txt"], true);
-    fireEvent.click((await context("b.txt")).getByRole("menuitem", { name: "Upload to server" }));
+    fireEvent.click((await submenu(await context("b.txt"), "Server")).getByRole("menuitem", { name: "Upload to server" }));
     await waitFor(() => expect(upload).toHaveBeenCalledWith([
       expect.objectContaining({ path: "aa.txt" }), expect.objectContaining({ path: "b.txt" }), expect.objectContaining({ path: "c.txt" }),
     ], []));
-    fireEvent.click((await context("b.txt")).getByRole("menuitem", { name: "Download from server" }));
+    fireEvent.click((await submenu(await context("b.txt"), "Server")).getByRole("menuitem", { name: "Download from server" }));
     const downloadConfirm = await dialog("Download from server?");
     expect(download).not.toHaveBeenCalled();
     fireEvent.click(downloadConfirm.getByRole("button", { name: "Download" }));
@@ -214,6 +231,91 @@ it("uses the project selection for context actions, confirmed folder transfers, 
     const deleteConfirm = await dialog("Delete selected items?");
     fireEvent.click(deleteConfirm.getByRole("button", { name: "Delete" }));
     await waitFor(() => expect(remove).toHaveBeenCalledWith({ hostId, rootPath, path: "/project/moves/b.txt", recursive: false }));
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+it("opens files on double-click and toggles folders via arrow click or double-click", async () => {
+  const rootPath = "/project";
+  const hostId = "host";
+  const gitDestination = { projectId: "proj", sourceId: "source" };
+  const onOpenFile = vi.fn();
+  const slot = renderSlot<Record<string, never>, typeof workspaceGitContract>({ component: () => (
+    <LocalBrowser
+      projectId="proj"
+      repository={{ hostId, rootPath }}
+      gitDestination={gitDestination}
+      relativePath=""
+      remoteConnected
+      refreshVersion={0}
+      onDirectoryChange={() => {}}
+      onUpload={async () => {}}
+      onOpenFile={onOpenFile}
+    />
+  ) }, {}, {
+    experimental_rpcContract: workspaceGitContract,
+    rpc: {
+      project_index: () => { throw new Error("unexpected project_index"); }, project_watch_start: () => { throw new Error("unexpected project_watch_start"); }, project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
+      project_directory: ({ path: relative }) => {
+        if (relative === "") {
+          return {
+            directory: rootPath,
+            entries: [
+              { name: "src", kind: "directory" as const },
+              { name: "README.md", kind: "file" as const },
+            ],
+          };
+        }
+        if (relative === "src") {
+          return {
+            directory: rootPath + "/src",
+            entries: [{ name: "index.ts", kind: "file" as const }],
+          };
+        }
+        throw new Error("ENOENT: " + relative);
+      },
+      project_copy: neverCalled,
+      git_tree: () => [],
+      git_snapshot: neverCalled,
+      git_action: neverCalled,
+      git_detail: neverCalled,
+      git_diff: neverCalled,
+      git_file_revision: neverCalled,
+    },
+    sdk: { files: { mkdir: neverCalled, write: neverCalled, move: neverCalled, remove: neverCalled } },
+  });
+  try {
+    const browser = within(screen.getByRole("region", { name: "Local files" }));
+    const fileBtn = await browser.findByRole("button", { name: "README.md" });
+    const folderBtn = browser.getByRole("button", { name: "src" });
+
+    // Single-click on a file selects it without opening.
+    fireEvent.click(fileBtn);
+    expect(fileBtn.closest("li")?.getAttribute("data-selected")).toBe("true");
+    expect(onOpenFile).not.toHaveBeenCalled();
+
+    // Double-click on a file opens it.
+    fireEvent.doubleClick(fileBtn);
+    expect(onOpenFile).toHaveBeenCalledTimes(1);
+    expect(onOpenFile).toHaveBeenCalledWith(expect.objectContaining({ name: "README.md" }), "README.md");
+
+    // Single-click on a folder name selects it without expanding.
+    fireEvent.click(folderBtn);
+    expect(folderBtn.closest("li")?.getAttribute("data-selected")).toBe("true");
+    expect(browser.queryByRole("button", { name: "index.ts" })).toBeNull();
+
+    // Double-click on a folder name expands it, and double-click again collapses it.
+    fireEvent.doubleClick(folderBtn);
+    expect(await browser.findByRole("button", { name: "index.ts" })).toBeTruthy();
+    fireEvent.doubleClick(folderBtn);
+    await waitFor(() => expect(browser.queryByRole("button", { name: "index.ts" })).toBeNull());
+
+    // Clicking the arrow button expands and collapses the folder.
+    fireEvent.click(browser.getByRole("button", { name: "Expand src" }));
+    expect(await browser.findByRole("button", { name: "index.ts" })).toBeTruthy();
+    fireEvent.click(browser.getByRole("button", { name: "Collapse src" }));
+    await waitFor(() => expect(browser.queryByRole("button", { name: "index.ts" })).toBeNull());
   } finally {
     slot.lifecycle.unmount();
   }

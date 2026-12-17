@@ -4,6 +4,7 @@
 // the shared contract; app.tsx imports only its type.
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { treeSnapshotSchema } from "./lib/comparison-index-contract";
 
 // -- SSH FS configs ----------------------------------------------------------
 //
@@ -93,6 +94,7 @@ export type ConfigSecrets = z.infer<typeof secretsSchema>;
  */
 export const configViewSchema = configSchema.extend({
   connected: z.boolean(),
+  connectionState: z.enum(["disconnected", "connecting", "connected", "reconnecting"]).optional(),
   hasPassword: z.boolean(),
 });
 
@@ -168,6 +170,8 @@ export const MAX_WRITE_CHARS = 2 * 1024 * 1024;
 export const CLI_LIST_MAX_ENTRIES = 2000;
 
 /** Realtime channel the frontend refetches on (connection/config changes). */
+/** File events carry optional paths relative to the mount root; absence requests a rescan. */
+export const LOCAL_FS_CHANGED = "project-workspace-local-fs-changed";
 export const SSHF_CHANGED = "project-workspace-changed";
 
 /** Realtime channel for SSH terminal output streaming. */
@@ -288,6 +292,7 @@ export const rpcContract = defineRpcContract({
     }),
     output: z.object({ ok: z.boolean(), latencyMs: z.number().int().min(0) }),
   },
+  fs_index: { input: z.object({ mount: mountNameSchema, path: z.string().min(1).max(4096), excludes: z.array(z.string()).optional(), includes: z.array(z.string()).optional(), force: z.boolean().optional() }), output: treeSnapshotSchema },
   fs_list: {
     input: z.object({ mount: mountNameSchema, path: z.string().min(1).max(4096) }),
     output: z.object({

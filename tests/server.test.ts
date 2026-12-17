@@ -46,7 +46,7 @@ describe("RPC", () => {
     const saved = await callRpc<ConfigsResult>(harness, "configs_save", {
       configs: [makeConfig()],
     });
-    expect(saved.configs).toEqual([{ ...makeConfig(), connected: false, hasPassword: false }]);
+    expect(saved.configs).toEqual([{ ...makeConfig(), connected: false, connectionState: "disconnected", hasPassword: false }]);
 
     const listed = await callRpc<ConfigsResult>(harness, "configs_list", null);
     expect(listed.configs).toHaveLength(1);
@@ -181,6 +181,7 @@ describe("RPC", () => {
     await expect(
       harness.behavior.callRpc("fs_read", { mount: "prod", path: "/etc/passwd" }),
     ).rejects.toThrow(/relative to the mount root/);
+    await expect(harness.behavior.callRpc("fs_index", { mount: "prod", path: "../escape" })).rejects.toThrow(/escapes the mount root/);
     await expect(
       harness.behavior.callRpc("fs_rename", { mount: "prod", from: "a", to: "../../etc/passwd" }),
     ).rejects.toThrow(/escapes the mount root/);
@@ -298,7 +299,7 @@ describe("CLI", () => {
     expect(listed.stdout).toMatch(/disconnected\s+prod\s+example\.com/);
     const json = await withConfig.harness.behavior.runCli(["list", "--json"]);
     expect(JSON.parse(json.stdout)).toEqual([
-      { ...makeConfig(), connected: false, hasPassword: false },
+      { ...makeConfig(), connected: false, connectionState: "disconnected", hasPassword: false },
     ]);
   });
 

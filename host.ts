@@ -1,12 +1,13 @@
 import { experimental_defineHostEntry, experimental_runVcsProcess } from "@get-bb/plugin-sdk/host";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
 import { gitCommandArgs } from "./lib/git-actions";
-import { gitHostContract, type GitAction, type GitDetail, type GitDetailResult, type GitDiff, type GitFile, type GitSnapshot, type GitFileRevision, type GitTreeStatus } from "./lib/git-contract";
+import { gitHostContract, projectWatchSignals, type GitAction, type GitDetail, type GitDetailResult, type GitDiff, type GitFile, type GitSnapshot, type GitFileRevision, type GitTreeStatus } from "./lib/git-contract";
 import { copyProjectEntry, listProjectDirectory } from "./lib/project-fs";
+import { scanLocalTree } from "./lib/project-index";
 import { splitGitPatch } from "./lib/git-patch";
 import { parseGitBlame, treeStatus } from "./lib/git-file";
 
@@ -273,9 +274,66 @@ async function gitAction(cwd: string, action: GitAction, signal: AbortSignal) {
   }
 }
 
+type SharedWatch = { cwd: string; root: string; leases: Set<string>; ready: Promise<{ dispose(): Promise<void> }> };
+const watches = new Map<string, { cwd: string; shared: SharedWatch; timer: ReturnType<typeof setTimeout> }>();
+const sharedWatches = new Map<string, SharedWatch>();
+const WATCH_TTL = 240_000;
+async function stopWatch(id: string) {
+  const watch = watches.get(id);
+  if (!watch) return false;
+  watches.delete(id); clearTimeout(watch.timer);
+  watch.shared.leases.delete(id);
+  if (!watch.shared.leases.size) {
+    const key = JSON.stringify([watch.shared.cwd, watch.shared.root]);
+    if (sharedWatches.get(key) === watch.shared) sharedWatches.delete(key);
+    await (await watch.shared.ready).dispose();
+  }
+  return true;
+}
+
 export default experimental_defineHostEntry({
+  experimental_signals: projectWatchSignals,
+  dispose: async () => { await Promise.all([...watches.keys()].map(stopWatch)); },
   contract: gitHostContract,
   handlers: {
+    project_index: ({ cwd, path, excludes, includes }, { signal }) => scanLocalTree(cwd, path, { excludes, includes, signal }),
+    async project_watch_start({ cwd, path, watchId: requestedId }, context) {
+      path = path === "." ? "" : path;
+      const { directory } = await listProjectDirectory(cwd, path, context.signal);
+      const existing = requestedId ? watches.get(requestedId) : undefined;
+      if (existing && existing.cwd === cwd && existing.shared.root === path) {
+        clearTimeout(existing.timer);
+        existing.timer = setTimeout(() => { void stopWatch(requestedId!); }, WATCH_TTL);
+        existing.timer.unref();
+        return { watchId: requestedId! };
+      }
+      const key = JSON.stringify([cwd, path]);
+      let shared = sharedWatches.get(key);
+      if (!shared) {
+        const leases = new Set<string>();
+        const ready = context.experimental_watch({ rootPath: directory, debounceMs: 200 }, async (event) => {
+          await Promise.all([...leases].map(watchId => context.experimental_emitSignal("projectWatch", {
+            watchId, root: path, kind: event.kind,
+            ...(event.kind === "changed" ? { paths: event.changes.map(change => change.path.replaceAll("\\", "/")) } : {}),
+            ...(event.kind === "watch-error" ? { error: event.message } : {}),
+          })));
+        });
+        shared = { cwd, root: path, leases, ready };
+        sharedWatches.set(key, shared);
+      }
+      const watchId = randomUUID();
+      shared.leases.add(watchId);
+      const timer = setTimeout(() => { void stopWatch(watchId); }, WATCH_TTL);
+      timer.unref();
+      watches.set(watchId, { cwd, shared, timer });
+      try { await shared.ready; } catch (error) {
+        watches.delete(watchId); clearTimeout(timer); shared.leases.delete(watchId);
+        if (!shared.leases.size && sharedWatches.get(key) === shared) sharedWatches.delete(key);
+        throw error;
+      }
+      return { watchId };
+    },
+    async project_watch_stop({ cwd, watchId }) { return { stopped: watches.get(watchId)?.cwd === cwd && await stopWatch(watchId) }; },
     projectDirectory: ({ cwd, path }, { signal }) => listProjectDirectory(cwd, path, signal),
     async projectCopy({ cwd, from, to }, { signal }) {
       await copyProjectEntry(cwd, from, to, signal);

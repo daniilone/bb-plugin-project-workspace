@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FolderMapping, FsEntry } from "../contract";
+import type { TreeSnapshot } from "../lib/comparison-index-contract";
 import { listLocalDirectory, lookupLocalDirectory, type LocalFolderHandle } from "./local-files";
 import { mappingPath, mappingRelative } from "./project-folders";
 import { baseName, errorMessage, joinRel, parentRel } from "./utils";
@@ -108,6 +109,45 @@ function comparisonKey(match: MappingMatch): string {
   return JSON.stringify([match.mapping.id, match.relative]);
 }
 
+/** Compare index entries using mapping-relative paths. */
+export function diffSnapshots(local: TreeSnapshot, remote: TreeSnapshot, mapping: FolderMapping, mappings: readonly FolderMapping[]): Map<string, ComparisonStatus> {
+  const left = new Map(local.entries.map((entry) => [entry.path, entry]));
+  const right = new Map(remote.entries.map((entry) => [entry.path, entry]));
+  const paths = new Set([...left.keys(), ...right.keys(), ""]);
+  for (const path of [...paths]) {
+    let parent = path;
+    while (parent !== "") { parent = parentRel(parent); paths.add(parent); }
+  }
+  const result = new Map<string, ComparisonStatus>();
+  const descendants = new Map<string, { different: boolean; unknown: boolean }>();
+  for (const path of [...paths].sort((a, b) => b.split("/").length - a.split("/").length || b.length - a.length)) {
+    const match = { mapping, relative: path };
+    const l = left.get(path), r = right.get(path);
+    let status: ComparisonStatus;
+    if (isExcludedFromIndex(match, mappings)) status = "excluded";
+    else if (path === "" || l?.kind === "dir" || r?.kind === "dir") {
+      const children = descendants.get(path);
+      if (l && r && l.kind !== r.kind) status = "changed";
+      else if (children?.different) status = "changed";
+      else if (!local.complete || !remote.complete || children?.unknown) status = "unknown";
+      else if (path !== "" && (!l || !r)) status = l ? "local" : "server";
+      else status = "same";
+    } else if (!l) status = !local.complete ? "unknown" : "server";
+    else if (!r) status = !remote.complete ? "unknown" : "local";
+    else status = l.kind === r.kind && l.size === r.size ? "same" : "changed";
+    result.set(path, status);
+    if (path) {
+      const child = descendants.get(path);
+      const parent = parentRel(path);
+      const aggregate = descendants.get(parent) ?? { different: false, unknown: false };
+      aggregate.different ||= !!child?.different || status === "changed" || status === "local" || status === "server";
+      aggregate.unknown ||= !!child?.unknown || status === "unknown";
+      descendants.set(parent, aggregate);
+    }
+  }
+  return result;
+}
+
 function limitReads(max: number) {
   const queued: (() => void)[] = [];
   let inFlight = 0;
@@ -130,8 +170,6 @@ function createComparison(
   remoteRead: ReadRemoteFolder,
   signal: AbortSignal,
   run: ReturnType<typeof limitReads>,
-  exhaustive: boolean,
-  results: Map<string, ComparisonStatus>,
 ) {
   function memo<T>(read: (directory: MappingMatch) => Promise<T>) {
     const reads = new Map<string, Promise<T>>();
@@ -182,41 +220,30 @@ function createComparison(
   });
   const difference = new Map<string, Promise<ComparisonStatus>>();
 
-  async function recordMissingChildren(match: MappingMatch, side: "local" | "server") {
-    if (!exhaustive || signal.aborted) return;
-    const listing = side === "local"
-      ? await localDirectory(match).catch(() => null)
-      : await remoteDirectory(match).catch(() => null);
-    if (listing === null) return;
-    for (const [name, entry] of listing.entries) {
-      const relative = joinRel(match.relative, name);
-      const child = { mapping: match.mapping, relative };
-      results.set(comparisonKey(child), side);
-      if (entry.kind === "dir" || entry.kind === "directory") await recordMissingChildren(child, side);
-    }
-    for (const relative of listing.includes) await compare({ mapping: match.mapping, relative });
-  }
-
   async function compareDirectory(match: MappingMatch): Promise<ComparisonStatus> {
     const [local, remote] = await Promise.all([localDirectory(match), remoteDirectory(match)]);
     if (local === null && remote === null) return "unknown";
-    if (local === null || remote === null) {
-      const side = local === null ? "server" : "local";
-      await recordMissingChildren(match, side);
-      return side;
-    }
-    let changed = false;
+    if (local === null || remote === null) return local === null ? "server" : "local";
+
     let incomplete = remote.truncated;
-    const paths = [...new Set([...remote.entries.keys(), ...local.entries.keys()])].map((name) => joinRel(match.relative, name));
-    for (const relative of new Set([...paths, ...local.includes, ...remote.includes])) {
+    const names = [...new Set([...remote.entries.keys(), ...local.entries.keys()])];
+    const quick: string[] = [];
+    const subdirectories: string[] = [];
+    for (const name of names) {
+      const relative = joinRel(match.relative, name);
+      if (local.entries.get(name)?.kind === "directory" && remote.entries.get(name)?.kind === "dir") {
+        subdirectories.push(relative);
+      } else {
+        quick.push(relative);
+      }
+    }
+    for (const relative of new Set([...quick, ...subdirectories, ...local.includes, ...remote.includes])) {
       if (signal.aborted) return "unknown";
       const status = await compare({ mapping: match.mapping, relative });
-      if (status === "local" || status === "server" || status === "changed") {
-        if (!exhaustive) return "changed";
-        changed = true;
-      } else if (status !== "same" && status !== "excluded") incomplete = true;
+      if (status === "local" || status === "server" || status === "changed") return "changed";
+      if (status !== "same" && status !== "excluded") incomplete = true;
     }
-    return changed ? "changed" : incomplete ? "unknown" : "same";
+    return incomplete ? "unknown" : "same";
   }
 
   async function check(match: MappingMatch): Promise<ComparisonStatus> {
@@ -227,15 +254,8 @@ function createComparison(
     const name = baseName(match.relative);
     const local = localParent?.entries.get(name);
     const remote = remoteParent?.entries.get(name);
-    if (local === undefined) {
-      if (remote?.kind === "dir") await recordMissingChildren(match, "server");
-      return remote === undefined ? "unknown" : "server";
-    }
-    if (remote === undefined) {
-      if (remoteParent?.truncated) return "unknown";
-      if (local.kind === "directory") await recordMissingChildren(match, "local");
-      return "local";
-    }
+    if (local === undefined) return remote === undefined ? "unknown" : "server";
+    if (remote === undefined) return remoteParent?.truncated ? "unknown" : "local";
     if (local.kind === "directory" && remote.kind === "dir") return compareDirectory(match);
     if (local.kind === "file" && remote.kind === "file") {
       const localSize = local.handle.size ?? await run(async () => {
@@ -252,10 +272,6 @@ function createComparison(
     let result = difference.get(key);
     if (result === undefined) {
       result = excluded(match) ? Promise.resolve("excluded") : check(match).catch(() => "unknown" as const);
-      result = result.then((status) => {
-        results.set(key, status);
-        return status;
-      });
       difference.set(key, result);
     }
     return result;
@@ -265,7 +281,7 @@ function createComparison(
 }
 
 export function useMappedComparison({
-  mount, localRoot, localEntries, remoteEntries, mappings, remoteRead, refreshVersion, active,
+  mount, localRoot, localEntries, remoteEntries, mappings, remoteRead, refreshVersion, active, indexLocal, indexRemote,
 }: {
   mount: string | undefined;
   localRoot: LocalFolderHandle | null;
@@ -275,30 +291,47 @@ export function useMappedComparison({
   remoteRead: ReadRemoteFolder;
   refreshVersion: number;
   active: boolean;
+  indexLocal?: (mapping: FolderMapping) => Promise<TreeSnapshot>;
+  indexRemote?: (mapping: FolderMapping, force?: boolean) => Promise<TreeSnapshot>;
 }) {
-  const scope = useMemo(() => ({ mount, localRoot, mappings, remoteRead, refreshVersion }), [mount, localRoot, mappings, remoteRead, refreshVersion]);
+  const scope = useMemo(() => ({ mount, localRoot, mappings, remoteRead }), [mount, localRoot, mappings, remoteRead]);
   const [comparison, setComparison] = useState<{ scope: typeof scope; results: ReadonlyMap<string, ComparisonStatus> }>();
   const results = comparison?.scope === scope ? comparison.results : noResults;
   const [checkingAll, setCheckingAll] = useState(false);
+  const [indexing, setIndexing] = useState(false);
+  const indexController = useRef<AbortController | null>(null);
   const session = useRef<{
     scope: typeof scope;
     controller: AbortController;
     run: ReturnType<typeof limitReads>;
     latest: Map<string, number>;
+    pendingPaths: Map<string, Set<string>>;
     sequence: number;
     checkingAll: boolean;
+    indexingCount: number;
   } | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
-    session.current = { scope, controller, run: limitReads(4), latest: new Map(), sequence: 0, checkingAll: false };
+    session.current = { scope, controller, run: limitReads(4), latest: new Map(), pendingPaths: new Map(), sequence: 0, checkingAll: false, indexingCount: 0 };
     setComparison(undefined);
     setCheckingAll(false);
+    setIndexing(false);
     return () => {
       controller.abort();
+      indexController.current?.abort();
+      indexController.current = null;
       session.current = null;
     };
   }, [scope]);
+
+  useEffect(() => {
+    if (indexLocal && indexRemote) return;
+    indexController.current?.abort();
+    indexController.current = null;
+    if (session.current) session.current.indexingCount = 0;
+    setIndexing(false);
+  }, [indexLocal, indexRemote]);
 
   const statuses = useMemo(() => {
     const visible = { local: new Map<string, ComparisonStatus>(), remote: new Map<string, ComparisonStatus>() };
@@ -322,7 +355,7 @@ export function useMappedComparison({
     for (const key of pending) latest.set(key, version);
     setComparison((previous) => {
       const next = new Map(previous?.scope === scope ? previous.results : noResults);
-      for (const key of pending) next.set(key, "pending");
+      for (const key of pending) if (all || !next.has(key)) next.set(key, "pending");
       return { scope, results: next };
     });
     if (all) {
@@ -330,29 +363,24 @@ export function useMappedComparison({
       setCheckingAll(true);
     }
 
-    const completed = new Map<string, ComparisonStatus>();
-    const compare = createComparison(localRoot, mappings, remoteRead, controller.signal, run, all, completed);
-    if (all) {
-      // Check visible rows first so their own results exist even under a one-sided folder.
-      for (const match of matches) {
-        if (controller.signal.aborted) return;
-        await compare(match);
+    const compare = createComparison(localRoot, mappings, remoteRead, controller.signal, run);
+    try {
+      await Promise.all(matches.map(async (match) => {
+        const key = comparisonKey(match);
+        const status = await compare(match);
+        if (controller.signal.aborted || (latest.get(key) ?? 0) > version) return;
+        latest.set(key, version);
+        setComparison((previous) => {
+          const next = new Map(previous?.scope === scope ? previous.results : noResults);
+          next.set(key, status);
+          return { scope, results: next };
+        });
+      }));
+    } finally {
+      if (all && session.current === current) {
+        current.checkingAll = false;
+        setCheckingAll(false);
       }
-    } else {
-      await Promise.all(matches.map(compare));
-    }
-    if (controller.signal.aborted) return;
-    for (const key of completed.keys()) {
-      if ((!all && !pending.has(key)) || (latest.get(key) ?? 0) > version) completed.delete(key);
-      else latest.set(key, version);
-    }
-    setComparison((previous) => ({
-      scope,
-      results: new Map([...(previous?.scope === scope ? previous.results : noResults), ...completed]),
-    }));
-    if (all) {
-      current.checkingAll = false;
-      setCheckingAll(false);
     }
   }, [scope, localRoot, mappings, mount, remoteRead]);
 
@@ -370,35 +398,111 @@ export function useMappedComparison({
   }, [localEntries, remoteEntries, mappings]);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || (indexLocal && indexRemote)) return;
     const files = visibleMatches.filter(({ file }) => file).map(({ match }) => match);
     void check(files, false);
-  }, [active, check, visibleMatches]);
+  }, [active, check, visibleMatches, indexLocal, indexRemote]);
+
+  const refreshIndex = useCallback(async (force = false, selection?: { side: "local" | "remote"; paths: readonly string[] }, all = false) => {
+    const current = session.current;
+    if (!current || current.scope !== scope || !indexLocal || !indexRemote || !mount || (all && current.checkingAll)) return;
+    const targets = mappings.filter((mapping) => mapping.localRoot !== undefined && (!selection || selection.paths.some((path) => matchMapping(mappings, selection.side, path)?.mapping.id === mapping.id)));
+    if (targets.length === 0) return;
+    const version = ++current.sequence;
+    if (!indexController.current || indexController.current.signal.aborted) indexController.current = new AbortController();
+    const activeIndexSignal = indexController.current.signal;
+    current.indexingCount += 1;
+    setIndexing(true);
+    if (all) {
+      current.checkingAll = true;
+      setCheckingAll(true);
+    }
+    try {
+      await Promise.all(targets.map(async (mapping) => {
+        const marker = `index:${mapping.id}`;
+        let pending = current.pendingPaths.get(mapping.id);
+        if (!pending) { pending = new Set(); current.pendingPaths.set(mapping.id, pending); }
+        if (selection) for (const path of selection.paths) {
+          const match = matchMapping(mappings, selection.side, path);
+          if (match?.mapping.id === mapping.id) pending.add(match.relative);
+        }
+        current.latest.set(marker, version);
+        try {
+          const [local, remote] = await Promise.all([indexLocal(mapping), indexRemote(mapping, force)]);
+          if (current.controller.signal.aborted || activeIndexSignal.aborted || current.latest.get(marker) !== version) return;
+          const diff = diffSnapshots(local, remote, mapping, mappings);
+          const selected = new Set<string>();
+          if (selection) for (const path of pending) {
+            let relative = path;
+            for (;;) { selected.add(relative); if (!relative) break; relative = parentRel(relative); }
+          }
+          current.pendingPaths.delete(mapping.id);
+          setComparison((previous) => {
+            const next = new Map(previous?.scope === scope ? previous.results : noResults);
+            if (selection) for (const relative of selected) next.delete(comparisonKey({ mapping, relative }));
+            else for (const key of next.keys()) { try { if (JSON.parse(key)[0] === mapping.id) next.delete(key); } catch { /* ignore */ } }
+            for (const [relative, status] of diff) if (!selection || selected.has(relative)) next.set(comparisonKey({ mapping, relative }), status);
+            return { scope, results: next };
+          });
+        } catch {
+          if (!current.controller.signal.aborted && !activeIndexSignal.aborted) {
+            const matches = selection ? selection.paths.flatMap((path) => {
+              const match = matchMapping(mappings, selection.side, path);
+              return match?.mapping.id === mapping.id ? [match] : [];
+            }) : visibleMatches.filter(({ match, file }) => file && match.mapping.id === mapping.id).map(({ match }) => match);
+            void check(matches, false);
+          }
+        }
+      }));
+    } finally {
+      if (session.current === current) {
+        current.indexingCount = Math.max(0, current.indexingCount - 1);
+        if (current.indexingCount === 0) setIndexing(false);
+        if (all) {
+          current.checkingAll = false;
+          setCheckingAll(false);
+        }
+      }
+    }
+  }, [scope, mappings, mount, indexLocal, indexRemote, check, visibleMatches]);
+
+  useEffect(() => {
+    if (!active) return;
+    if (indexLocal && indexRemote) void refreshIndex();
+  }, [active, refreshIndex, refreshVersion, indexLocal, indexRemote, check, visibleMatches]);
+  const previousRefresh = useRef(refreshVersion);
+  useEffect(() => {
+    if (previousRefresh.current !== refreshVersion && active && !(indexLocal && indexRemote)) void check(visibleMatches.map(({ match }) => match), false);
+    previousRefresh.current = refreshVersion;
+  }, [refreshVersion, active, indexLocal, indexRemote, check, visibleMatches]);
 
   const checkPaths = (side: "local" | "remote", paths: readonly string[]) => {
+    if (indexLocal && indexRemote) { void refreshIndex(true, { side, paths }); return; }
     const matches = paths.flatMap((path) => {
       const match = matchMapping(mappings, side, path);
-      return match?.mapping.localRoot === undefined || isExcludedFromIndex(match, mappings) ? [] : [match];
+      if (match?.mapping.localRoot === undefined || isExcludedFromIndex(match, mappings)) return [];
+      const result = [match];
+      let relative = match.relative;
+      while (relative) { relative = parentRel(relative); result.push({ mapping: match.mapping, relative }); }
+      return result;
     });
     void check(matches, false);
   };
-  const ready = mount !== undefined && localRoot !== null;
+  const ready = mount !== undefined && (localRoot !== null || !!(indexLocal && indexRemote));
   return {
     statuses,
     ready,
     checkingAll,
+    indexing,
     checkPaths,
+    refreshPaths: checkPaths,
+    refreshAll(force = false) { if (indexLocal && indexRemote) void refreshIndex(force); else void check(visibleMatches.map(({ match }) => match), false); },
     checkPath(side: "local" | "remote", path: string) {
       checkPaths(side, [path]);
     },
     checkAll() {
-      const roots = mappings.filter((mapping) => mapping.localRoot !== undefined).flatMap((mapping) => {
-        const root = { mapping, relative: "" };
-        return isExcludedFromIndex(root, mappings)
-          ? (mapping.comparisonIncludes ?? []).map((relative) => ({ mapping, relative }))
-          : [root];
-      });
-      void check([...visibleMatches.map(({ match }) => match), ...roots], true);
+      if (indexLocal && indexRemote) void refreshIndex(true, undefined, true);
+      else void check(visibleMatches.map(({ match }) => match), true);
     },
   };
 }

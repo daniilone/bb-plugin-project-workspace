@@ -4,6 +4,7 @@
 // vscode-sshfs's "existing connections are reused" behavior, and closes idle
 // connections after a configurable timeout. Every operation takes a lease so
 // an in-flight call is never cut off by the idle timer.
+import { createHash } from "node:crypto";
 import { Client, type ConnectConfig, type SFTPWrapper, type Stats } from "ssh2";
 import type { Readable } from "node:stream";
 import { kindFromMode, sortEntries } from "./paths";
@@ -159,7 +160,7 @@ export interface SftpSession {
   /** Open a PTY shell on the remote server. */
   shell(cols: number, rows: number): Promise<ShellChannel>;
   /** Run one command on the remote host (no PTY); returns output and exit code. */
-  exec(command: string): Promise<{ stdout: string; stderr: string; code: number | null }>;
+  exec(command: string, options?: { signal?: AbortSignal; maxOutputBytes?: number; timeoutMs?: number }): Promise<{ stdout: string; stderr: string; code: number | null }>;
   /** Tear down the underlying SSH transport (idempotent). */
   close(): void;
   /**
@@ -487,7 +488,7 @@ export function realSession(sftp: SFTPWrapper, client: Client): SftpSession {
       );
       return promise;
     },
-    async exec(command: string) {
+    async exec(command: string, options) {
       const { promise, resolve, reject } = Promise.withResolvers<{
         stdout: string;
         stderr: string;
@@ -495,21 +496,34 @@ export function realSession(sftp: SFTPWrapper, client: Client): SftpSession {
       }>();
       let stdout = "";
       let stderr = "";
+      options?.signal?.throwIfAborted();
       client.exec(command, (error, stream) => {
         if (error) {
           reject(new SftpError(`Cannot run command: ${error.message}`, { cause: error }));
           return;
         }
+        let bytes = 0;
+        const fail = (cause: Error) => { if (timer) clearTimeout(timer); options?.signal?.removeEventListener("abort", abort); stream.close(); reject(cause); };
+        const abort = () => fail(new Error("Command aborted"));
+        const timer = options?.timeoutMs === undefined ? undefined : setTimeout(() => fail(new Error("Command timed out")), options.timeoutMs);
+        options?.signal?.addEventListener("abort", abort, { once: true });
+        if (options?.signal?.aborted) abort();
         stream.on("data", (chunk: Buffer) => {
+          bytes += chunk.length;
+          if (options?.maxOutputBytes !== undefined && bytes > options.maxOutputBytes) { fail(new Error("Command output limit exceeded")); return; }
           stdout += chunk.toString("utf8");
         });
         stream.stderr.on("data", (chunk: Buffer) => {
+          bytes += chunk.length;
+          if (options?.maxOutputBytes !== undefined && bytes > options.maxOutputBytes) { fail(new Error("Command output limit exceeded")); return; }
           stderr += chunk.toString("utf8");
         });
         stream.on("close", (exitCode: number | null) => {
+          if (timer) clearTimeout(timer);
+          options?.signal?.removeEventListener("abort", abort);
           resolve({ stdout, stderr, code: exitCode ?? null });
         });
-        stream.on("error", reject);
+        stream.on("error", (error: Error) => { if (timer) clearTimeout(timer); options?.signal?.removeEventListener("abort", abort); reject(error); });
       });
       return promise;
     },
@@ -553,11 +567,23 @@ interface ShellEntry {
 /** Real ssh2-backed session factory (also used by the smoke test). */
 export const connectSession: ConnectSession = async (options) => {
   const client = await connectClient(options);
-  const sftp = await openSftp(client);
-  return realSession(sftp, client);
+  try {
+    const sftp = await openSftp(client);
+    return realSession(sftp, client);
+  } catch (error) {
+    client.end();
+    throw error;
+  }
 };
 
+export type ConnectionState = "disconnected" | "connecting" | "connected" | "reconnecting";
+type Control = { state: ConnectionState; generation: number; auto: boolean; fingerprint: string; promise?: Promise<Mount>; timer?: ReturnType<typeof setTimeout>; recovery?: Promise<Mount>; resolve?: (mount: Mount) => void; reject?: (error: Error) => void; attempt: number };
+
 export interface SftpManagerOptions {
+  resolveConnect?: (name: string) => Promise<{ config: SshFsConfig; connectOptions: ConnectConfig } | null>;
+  onStateChange?: (name: string, state: ConnectionState, reason?: string) => void;
+  reconnectDelays?: number[];
+  reconnectJitter?: number;
   /** Close a mount's connection after this many ms with no operations. 0 = never. */
   idleTimeoutMs?: number;
   log?: (line: string) => void;
@@ -573,6 +599,69 @@ export interface SftpManagerOptions {
 /** One connection per mount, lazily opened, idle-closed, config-change aware. */
 export class SftpManager {
   private readonly mounts = new Map<string, Mount>();
+  private readonly controls = new Map<string, Control>();
+  private readonly options: SftpManagerOptions;
+  private control(name: string): Control {
+    let c = this.controls.get(name);
+    if (!c) { c = { state: "disconnected", generation: 0, auto: false, fingerprint: "", attempt: 0 }; this.controls.set(name, c); }
+    return c;
+  }
+  connectionState(name: string): ConnectionState { return this.control(name).state; }
+  private state(name: string, state: ConnectionState, reason?: string): void {
+    const c = this.control(name);
+    if (c.state === state) return;
+    c.state = state;
+    this.options.onStateChange?.(name, state, reason);
+  }
+  private fingerprint(config: SshFsConfig, options: ConnectConfig): string {
+    return createHash("sha256").update(JSON.stringify([config.host, config.port, config.user, config.root, config.keyPath, options.host, options.port, options.username, options.password, options.passphrase, options.privateKey, options.agent])).digest("hex");
+  }
+  /** Invalidate a connection if its connection settings or credentials changed. */
+  reconcile(name: string, config: SshFsConfig | null, options?: ConnectConfig): void {
+    const c = this.controls.get(name);
+    if (c && (!config || !options || c.fingerprint !== this.fingerprint(config, options))) void this.disconnect(name);
+  }
+  trackedNames(): string[] { return [...this.controls.keys()]; }
+  private cancel(name: string, reason: string): boolean {
+    const c = this.control(name); const active = c.state !== "disconnected";
+    c.generation++; c.auto = false; c.attempt = 0;
+    if (c.timer) clearTimeout(c.timer);
+    c.timer = undefined; c.promise = undefined;
+    c.reject?.(new SftpError(`Connection ${name} cancelled: ${reason}`));
+    c.recovery = undefined; c.resolve = undefined; c.reject = undefined;
+    const mount = this.mounts.get(name); if (mount && !mount.closed) this.closeMount(mount, reason);
+    this.state(name, "disconnected", reason);
+    this.controls.delete(name);
+    return active;
+  }
+  private recover(name: string): void {
+    const c = this.control(name);
+    if (!c.auto || !this.options.resolveConnect) { this.cancel(name, "lost"); return; }
+    if (c.recovery) return;
+    const gen = c.generation;
+    c.recovery = new Promise<Mount>((resolve, reject) => { c.resolve = resolve; c.reject = reject; });
+    void c.recovery.catch(() => undefined);
+    this.state(name, "reconnecting", "lost");
+    const schedule = () => {
+      const delays = this.options.reconnectDelays ?? [1000, 2000, 5000, 10000, 30000];
+      const delay = delays[Math.min(c.attempt++, delays.length - 1)] ?? 30000;
+      const jitter = this.options.reconnectJitter ?? 0.15;
+      c.timer = setTimeout(() => { void attempt(); }, Math.max(0, delay * (1 + (Math.random() * 2 - 1) * jitter)));
+    };
+    const attempt = async () => {
+      if (c.generation !== gen) return;
+      try {
+        const fresh = await this.options.resolveConnect!(name);
+        if (c.generation !== gen) return;
+        if (!fresh) { this.cancel(name, "config removed"); return; }
+        if (this.fingerprint(fresh.config, fresh.connectOptions) !== c.fingerprint) { this.cancel(name, "config changed"); return; }
+        const mount = await this.ensureConnected(name, fresh.config, fresh.connectOptions, true);
+        if (c.generation !== gen) return;
+        c.resolve?.(mount); c.recovery = undefined; c.resolve = undefined; c.reject = undefined; c.attempt = 0;
+      } catch { if (c.generation === gen) schedule(); }
+    };
+    schedule();
+  }
   private idleTimeoutMs: number;
   private readonly shells = new Map<string, ShellEntry>();
   private readonly log: (line: string) => void;
@@ -580,6 +669,7 @@ export class SftpManager {
   private readonly onClose: ((name: string) => void) | undefined;
 
   constructor(options: SftpManagerOptions = {}) {
+    this.options = options;
     this.idleTimeoutMs = options.idleTimeoutMs ?? 0;
     this.log = options.log ?? (() => undefined);
     this.connectSession = options.connectSession ?? connectSession;
@@ -594,8 +684,9 @@ export class SftpManager {
   /** Change the idle-close timeout (0 = never close idle connections). */
   setIdleTimeoutMs(ms: number): void {
     this.idleTimeoutMs = Math.max(0, ms);
-    if (ms <= 0) {
-      for (const mount of this.mounts.values()) this.cancelIdleClose(mount);
+    for (const mount of this.mounts.values()) {
+      this.cancelIdleClose(mount);
+      if (ms > 0) this.scheduleIdleClose(mount);
     }
   }
 
@@ -609,6 +700,7 @@ export class SftpManager {
     config: SshFsConfig,
     connectOptions: ConnectConfig,
     fn: (session: SftpSession, root: string) => Promise<T>,
+    options: { retry?: "read" } = {},
   ): Promise<T> {
     const lease = await this.lease(name, config, connectOptions);
     try {
@@ -617,7 +709,21 @@ export class SftpManager {
       // An operation that fails because the transport died must not leave the
       // dead mount mounted as "connected": invalidate it so the next call
       // reconnects, and tell the host so the UI can drop to disconnected.
-      if (isTransportError(error)) this.invalidate(name, "transport error");
+      if (isTransportError(error)) {
+        this.invalidate(name, "transport error", lease.session);
+        lease.release();
+        const recovery = this.control(name).recovery;
+        if (options.retry === "read" && !recovery && this.isConnected(name) && this.mounts.get(name)?.session !== lease.session) {
+          return this.withSession(name, config, connectOptions, fn);
+        }
+        if (options.retry === "read" && recovery) {
+          let timeout: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([recovery, new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new SftpError("Reconnect timed out")), 60_000); })]);
+          } finally { if (timeout) clearTimeout(timeout); }
+          return this.withSession(name, config, connectOptions, fn);
+        }
+      }
       throw error;
     } finally {
       lease.release();
@@ -628,11 +734,12 @@ export class SftpManager {
    * Close a mount because its transport is gone. Idempotent, and notifies the
    * host only when a live mount was actually torn down.
    */
-  private invalidate(name: string, reason: string): void {
+  private invalidate(name: string, reason: string, session?: SftpSession): void {
     const mount = this.mounts.get(name);
-    if (mount === undefined || mount.closed) return;
+    if (mount === undefined || mount.closed || (session && mount.session !== session)) return;
     this.closeMount(mount, reason);
     this.onClose?.(name);
+    this.recover(name);
   }
 
   /**
@@ -661,23 +768,35 @@ export class SftpManager {
     };
   }
 
-  private async ensureConnected(
-    name: string,
-    config: SshFsConfig,
-    connectOptions: ConnectConfig,
-  ): Promise<Mount> {
+  private async ensureConnected(name: string, config: SshFsConfig, connectOptions: ConnectConfig, reconnect = false, auto = true): Promise<Mount> {
+    const c = this.control(name);
+    const fingerprint = this.fingerprint(config, connectOptions);
+    if (c.fingerprint && c.fingerprint !== fingerprint) { this.cancel(name, "config changed"); this.controls.set(name, c); }
+    c.fingerprint = fingerprint;
+    if (auto) c.auto = true;
     const existing = this.mounts.get(name);
-    if (existing !== undefined && !existing.closed) {
-      // The configured root (or auth) changed since connect: reopen.
-      if (existing.rootRaw === config.root) return existing;
-      this.closeMount(existing, "config changed");
-    }
-    const mount = await this.open(name, config, connectOptions);
-    this.mounts.set(name, mount);
-    void this.log(
-      `connected ${name} (${connectOptions.username}@${connectOptions.host}:${connectOptions.port})`,
-    );
-    return mount;
+    if (existing && !existing.closed) return existing;
+    if (!reconnect && c.recovery) return c.recovery;
+    if (c.promise) return c.promise;
+    const gen = c.generation;
+    if (!reconnect) this.state(name, "connecting");
+    let promise!: Promise<Mount>;
+    promise = (async () => {
+      try {
+        const mount = await this.open(name, config, connectOptions);
+        if (c.generation !== gen) { this.closeMount(mount, "cancelled"); throw new SftpError("Connection cancelled"); }
+        this.mounts.set(name, mount);
+        this.state(name, "connected");
+        this.scheduleIdleClose(mount);
+        void this.log(`connected ${name} (${connectOptions.username}@${connectOptions.host}:${connectOptions.port})`);
+        return mount;
+      } catch (error) {
+        if (c.generation === gen && !reconnect) { c.auto = false; this.state(name, "disconnected"); }
+        throw error;
+      } finally { if (c.promise === promise) c.promise = undefined; if (!c.auto && !this.isConnected(name) && this.controls.get(name) === c) this.controls.delete(name); }
+    })();
+    c.promise = promise;
+    return promise;
   }
 
   private async open(
@@ -695,7 +814,13 @@ export class SftpManager {
         { cause: error },
       );
     }
-    const root = await session.expandHome(config.root ?? "/");
+    let root: string;
+    try {
+      root = await session.expandHome(config.root ?? "/");
+    } catch (error) {
+      try { session.close(); } catch { /* preserve the expansion error */ }
+      throw error;
+    }
     const mount: Mount = {
       name,
       rootRaw: config.root ?? "/",
@@ -720,8 +845,7 @@ export class SftpManager {
     // `closed` first, so this callback is a no-op for them.
     session.onClose?.(() => {
       if (mount.closed) return;
-      this.closeMount(mount, "connection lost");
-      this.onClose?.(name);
+      this.invalidate(name, "connection lost", session);
     });
     return mount;
   }
@@ -731,17 +855,15 @@ export class SftpManager {
     name: string,
     config: SshFsConfig,
     connectOptions: ConnectConfig,
+    options: { autoReconnect?: boolean } = {},
   ): Promise<MountInfo> {
-    const mount = await this.ensureConnected(name, config, connectOptions);
+    const mount = await this.ensureConnected(name, config, connectOptions, false, options.autoReconnect !== false);
     return mount.info;
   }
 
   /** Close the connection for one mount. Returns whether it was open. */
   async disconnect(name: string): Promise<boolean> {
-    const mount = this.mounts.get(name);
-    if (mount === undefined || mount.closed) return false;
-    this.closeMount(mount, "disconnect");
-    return true;
+    return this.cancel(name, "disconnect");
   }
 
   /**
@@ -805,6 +927,7 @@ export class SftpManager {
   }
 
   closeAll(): void {
+    for (const name of this.controls.keys()) this.cancel(name, "shutdown");
     for (const entry of this.shells.values()) {
       if (!entry.closed) entry.channel.close();
     }
@@ -817,7 +940,7 @@ export class SftpManager {
   private scheduleIdleClose(mount: Mount): void {
     if (mount.leases > 0 || mount.closed || this.idleTimeoutMs <= 0 || mount.shellCount > 0) return;
     mount.idleTimer = setTimeout(() => {
-      if (mount.leases === 0 && !mount.closed) this.closeMount(mount, "idle");
+      if (mount.leases === 0 && !mount.closed) this.cancel(mount.name, "idle");
     }, this.idleTimeoutMs);
   }
 

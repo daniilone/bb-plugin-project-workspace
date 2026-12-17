@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode, type RefObject } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode, type RefObject } from "react";
 import { useRpc, useSdk } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -6,7 +6,16 @@ import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { usePortalScopeProps } from "../lib/portal-scope";
-import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import {
   canPickLocalDirectory,
   listLocalDirectory,
@@ -705,13 +714,16 @@ export function LocalBrowser({
     if (onCheckStatuses !== undefined && items.some(({ path }) => statuses?.has(path) && statuses.get(path) !== "excluded")) {
       server.unshift({ label: "Refresh comparison status", run: () => onCheckStatuses(items.map(({ path }) => path)) });
     }
-    for (const excluded of [false, true]) {
-      const paths = mapped.filter((entry) => entry.excluded !== excluded).map(({ item }) => item.path);
-      server.push({
-        label: excluded ? "Exclude from comparison" : "Include in comparison",
-        disabled: comparisonRuleSaving || onSetComparisonExcluded === undefined || paths.length === 0,
-        run: () => void onSetComparisonExcluded?.(paths, excluded),
-      });
+    if (onSetComparisonExcluded !== undefined) {
+      for (const excluded of [false, true]) {
+        const paths = mapped.filter((entry) => entry.excluded !== excluded).map(({ item }) => item.path);
+        if (paths.length === 0) continue;
+        server.push({
+          label: excluded ? "Exclude from comparison" : "Include in comparison",
+          disabled: comparisonRuleSaving,
+          run: () => void onSetComparisonExcluded(paths, excluded),
+        });
+      }
     }
     const git: MenuAction[] = [
       { label: "Git diff", run: () => setGitDiffPaths(topEntries(items).map(({ path }) => path)) },
@@ -823,6 +835,10 @@ export function LocalBrowser({
           rows, currentPath: activePath.current, expanded,
           isFolder: ({ entry }) => entry.kind === "directory",
           toggleFolder: ({ path, entry }) => { if (entry.kind === "directory") void expandDirectory(path, entry.handle); },
+          activate: ({ path, entry }) => {
+            if (entry.kind === "directory") void expandDirectory(path, entry.handle);
+            else onOpenFile(entry.handle, path);
+          },
           select: ({ path }, keys) => selectRow(path, keys),
           revealParent, switchTree, search,
         })}
@@ -893,6 +909,14 @@ export function LocalBrowser({
                     const control = target.closest("button,input");
                     if (event.currentTarget.contains(target) && (control === null || control.hasAttribute("data-select-row"))) selectRow(path, event);
                   }}
+                  onDoubleClick={(event) => {
+                    if (event.shiftKey || event.ctrlKey || event.metaKey) return;
+                    const target = event.target as Element;
+                    const control = target.closest("button,input");
+                    if (!event.currentTarget.contains(target) || (control !== null && !control.hasAttribute("data-activate-row"))) return;
+                    if (entry.kind === "directory") void expandDirectory(path, entry.handle);
+                    else onOpenFile(entry.handle, path);
+                  }}
                   onDragStart={(event) => {
                     if (!canManage || operationBusy) return;
                     if (!selected.has(path)) prepareContext(path);
@@ -916,8 +940,8 @@ export function LocalBrowser({
                       <button type="button" data-select-row aria-label={`${expanded.has(path) ? "Collapse" : "Expand"} ${name}`} aria-expanded={expanded.has(path)} className={cn(fileTreeSlot, "grid h-(--file-tree-slot) place-items-center rounded border-0 p-0 hover:bg-accent")} onClick={() => void expandDirectory(path, entry.handle)}>
                         <Icon name="ChevronRight" className={cn("size-3.5", expanded.has(path) && "rotate-90")} />
                       </button>
-                      <button type="button" data-select-row data-git-status={git} title={gitTitle} aria-label={name} className={cn(fileTreeName, "rounded-sm text-left peer-focus-visible:ring-1 peer-focus-visible:ring-ring pointer-coarse:min-h-9")}
-                        aria-expanded={expanded.has(path)} onClick={() => void expandDirectory(path, entry.handle)}>
+                      <button type="button" data-select-row data-activate-row data-git-status={git} title={gitTitle} aria-label={name} className={cn(fileTreeName, "rounded-sm text-left peer-focus-visible:ring-1 peer-focus-visible:ring-ring pointer-coarse:min-h-9")}
+                        aria-expanded={expanded.has(path)}>
                         <FileTreeIcon><FileTypeIcon kind="dir" name={name} gitRepository={entry.handle.gitRepository} /></FileTreeIcon>
                         <span className={cn("truncate", git && gitStatusColors[git])}>{highlightedName}</span>
                       </button>
@@ -925,9 +949,9 @@ export function LocalBrowser({
                   ) : (
                     <>
                       <span aria-hidden="true" className={fileTreeSlot} />
-                      <button type="button" data-select-row data-git-status={git} title={gitTitle} aria-label={name} className={cn(fileTreeName, "rounded-sm text-left hover:underline peer-focus-visible:ring-1 peer-focus-visible:ring-ring pointer-coarse:min-h-9 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                      <button type="button" data-select-row data-activate-row data-git-status={git} title={gitTitle} aria-label={name} className={cn(fileTreeName, "rounded-sm text-left hover:underline peer-focus-visible:ring-1 peer-focus-visible:ring-ring pointer-coarse:min-h-9 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                         git && gitStatusColors[git],
-                      )} onClick={() => onOpenFile(entry.handle, path)}>
+                      )}>
                         <FileTreeIcon><LocalFileTypeIcon file={entry.handle} /></FileTreeIcon>
                         <span className="truncate">{highlightedName}</span>
                       </button>
@@ -944,16 +968,29 @@ export function LocalBrowser({
                       </DropdownMenu.Trigger>
                       <DropdownMenu.Portal>
                         <DropdownMenu.Content {...portalScope} align="end" sideOffset={4} className="z-50 min-w-44 rounded-md border border-border bg-card p-1 text-foreground shadow-md">
-                          {path === contextPath ? activeMenu.map((group) => (
-                            <DropdownMenu.Group key={group.label ?? "file"}>
-                              {group.label === undefined ? null : <>
-                                <DropdownMenu.Separator className="my-1 h-px bg-border" />
-                                <DropdownMenu.Label className="px-2 py-1 text-xs text-muted-foreground">{group.label}</DropdownMenu.Label>
-                              </>}
+                          {path === contextPath ? activeMenu.map((group, index) => group.label === undefined ? (
+                            <DropdownMenu.Group key="file">
                               {group.actions.map(({ label, disabled, run }) => (
                                 <DropdownMenu.Item key={label} className={fileMenuItem} disabled={disabled || operationBusy} onSelect={run}>{label}</DropdownMenu.Item>
                               ))}
                             </DropdownMenu.Group>
+                          ) : (
+                            <Fragment key={group.label}>
+                              {index > 0 && activeMenu[index - 1]?.label === undefined ? <DropdownMenu.Separator className="my-1 h-px bg-border" /> : null}
+                              <DropdownMenu.Sub>
+                                <DropdownMenu.SubTrigger className={cn(fileMenuItem, "flex items-center data-[state=open]:bg-accent")}>
+                                  <span>{group.label}</span>
+                                  <Icon name="ChevronRight" className="ml-auto size-3.5 text-muted-foreground" />
+                                </DropdownMenu.SubTrigger>
+                                <DropdownMenu.Portal>
+                                  <DropdownMenu.SubContent {...portalScope} sideOffset={4} className="z-50 min-w-44 rounded-md border border-border bg-card p-1 text-foreground shadow-md">
+                                    {group.actions.map(({ label, disabled, run }) => (
+                                      <DropdownMenu.Item key={label} className={fileMenuItem} disabled={disabled || operationBusy} onSelect={run}>{label}</DropdownMenu.Item>
+                                    ))}
+                                  </DropdownMenu.SubContent>
+                                </DropdownMenu.Portal>
+                              </DropdownMenu.Sub>
+                            </Fragment>
                           )) : null}
                         </DropdownMenu.Content>
                       </DropdownMenu.Portal>
@@ -966,16 +1003,24 @@ export function LocalBrowser({
           </ContextMenuTrigger>
           {activeMenu.length === 0 ? null : (
             <ContextMenuContent>
-              {activeMenu.map((group) => (
-                <div key={group.label ?? "file"} role="group" aria-label={group.label ?? "File operations"}>
-                  {group.label === undefined ? null : <>
-                    <ContextMenuSeparator />
-                    <div className="px-2 py-1 text-xs text-muted-foreground" aria-hidden="true">{group.label}</div>
-                  </>}
+              {activeMenu.map((group, index) => group.label === undefined ? (
+                <div key="file" role="group" aria-label="File operations">
                   {group.actions.map(({ label, disabled, run }) => (
                     <ContextMenuItem key={label} disabled={disabled || operationBusy} onSelect={run}>{label}</ContextMenuItem>
                   ))}
                 </div>
+              ) : (
+                <Fragment key={group.label}>
+                  {index > 0 && activeMenu[index - 1]?.label === undefined ? <ContextMenuSeparator /> : null}
+                  <ContextMenuSub>
+                    <ContextMenuSubTrigger>{group.label}</ContextMenuSubTrigger>
+                    <ContextMenuSubContent>
+                      {group.actions.map(({ label, disabled, run }) => (
+                        <ContextMenuItem key={label} disabled={disabled || operationBusy} onSelect={run}>{label}</ContextMenuItem>
+                      ))}
+                    </ContextMenuSubContent>
+                  </ContextMenuSub>
+                </Fragment>
               ))}
             </ContextMenuContent>
           )}

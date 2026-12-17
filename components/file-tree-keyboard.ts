@@ -41,13 +41,14 @@ export function useFileTreeRefreshShortcut(tree: RefObject<HTMLDivElement | null
 }
 
 export function navigateFileTree<Row extends TreeRow>(event: KeyboardEvent<HTMLDivElement>, {
-  rows, currentPath, expanded, isFolder, toggleFolder, select, revealParent, switchTree, search,
+  rows, currentPath, expanded, isFolder, toggleFolder, activate, select, revealParent, switchTree, search,
 }: {
   rows: readonly Row[];
   currentPath: string | null;
   expanded: ReadonlySet<string>;
   isFolder: (row: Row) => boolean;
   toggleFolder: (row: Row) => void;
+  activate?: (row: Row) => void;
   select: (row: Row, keys: KeyboardEvent<HTMLDivElement>) => void;
   revealParent: () => void;
   switchTree?: (backward: boolean) => boolean;
@@ -120,7 +121,8 @@ export function navigateFileTree<Row extends TreeRow>(event: KeyboardEvent<HTMLD
       break;
     }
     case "Enter":
-      treeRow(event.currentTarget, current.path)?.querySelector<HTMLElement>("[data-select-row]")?.click();
+      if (activate !== undefined) activate(current);
+      else treeRow(event.currentTarget, current.path)?.querySelector<HTMLElement>("[data-select-row]")?.click();
       break;
   }
 }

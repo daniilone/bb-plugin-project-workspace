@@ -41,6 +41,7 @@ import {
   type ConnectionEntry,
 } from "./lib/connection-file";
 import { contentDisposition, createFolderZip, downloadName } from "./lib/download";
+import { RemoteIndexCache, scanRemoteTree } from "./lib/remote-index";
 import { isBinaryBuffer, resolveRemote } from "./lib/paths";
 import { isTmuxMissing, isTmuxSessionGone, parseTmuxList, shellQuote, tmuxSessionNameForHost, TMUX_MISSING_MESSAGE } from "./lib/tmux";
 import { connectProbeReady, createConnectProbe, removeConnectProbe, runTmux, type ConnectProbe } from "./lib/tmux-server";
@@ -235,6 +236,8 @@ async function capturePaneTail(session: string): Promise<string> {
 }
 
 export default async function plugin(bb: BbPluginApi): Promise<void> {
+  const indexCache = new RemoteIndexCache();
+  function fileChanged(name: string, paths: string[]) { indexCache.invalidate(name, paths); bb.realtime.publish(SSHF_CHANGED, { kind: "file", name, paths }); }
   registerWorkspaceGit(bb);
   registerProjectSections(bb);
   registerOrchestratorClient(bb);
@@ -269,7 +272,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         "Each mount's SSH connection closes after this long without " +
         "operations; the next browse or edit reconnects automatically.",
       experimental_schema: z.number().int().min(0).max(3600),
-      default: 60,
+      default: 0,
     },
     sessionRememberSeconds: {
       type: "number",
@@ -301,16 +304,14 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   });
 
   const manager = new SftpManager({
-    idleTimeoutMs: 60_000, // replaced once settings load below
+    idleTimeoutMs: 0, // replaced once settings load below
     log: (line) => bb.log.debug(line),
-    // A transport that dies on its own (Wi-Fi drop, keepalive timeout) must
-    // surface as disconnected so the page reloads and its auto-reconnect path
-    // can restore the mount instead of showing a stale "connected" badge. The
-    // `reason` lets the page distinguish an unexpected loss from a manual
-    // disconnect, which also publishes `connected: false`.
-    onClose: (name) => {
-      publishState(name, false, "lost");
+    resolveConnect: async (name) => {
+      const { configs, secrets } = await loadState();
+      const config = configs.find((candidate) => candidate.name === name);
+      return config ? { config, connectOptions: sshConnectConfig(config, secrets) } : null;
     },
+    onStateChange: (name, state, reason) => publishState(name, state === "connected", reason),
   });
 
   /** Locally running tmux terminals, keyed by session ID (one client per tab). */
@@ -338,21 +339,19 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     return {
       configs,
       secrets,
-      idleTimeoutMs: (values.idleTimeoutSeconds ?? 60) * 1000,
+      idleTimeoutMs: (values.idleTimeoutSeconds ?? 0) * 1000,
     };
   }
 
   manager.setIdleTimeoutMs((await loadState()).idleTimeoutMs);
   settings.onChange(async () => {
+    indexCache.clear();
     const state = await loadState();
     manager.setIdleTimeoutMs(state.idleTimeoutMs);
-    // Configs removed/renamed (or secrets edited) invalidate open sessions.
-    const known = new Set(state.configs.map((config) => config.name));
-    for (const name of manager.connectedNames()) {
-      if (!known.has(name)) {
-        await manager.disconnect(name);
-        bb.realtime.publish(SSHF_CHANGED, { kind: "state", name, connected: false });
-      }
+    for (const name of manager.trackedNames()) {
+      const config = state.configs.find((candidate) => candidate.name === name);
+      try { manager.reconcile(name, config ?? null, config ? sshConnectConfig(config, state.secrets) : undefined); }
+      catch { await manager.disconnect(name); }
     }
     bb.realtime.publish(SSHF_CHANGED, { kind: "configs" });
     void bb.log.info(`settings changed (${state.configs.length} configs)`);
@@ -573,13 +572,14 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
             if (existing.mode !== undefined) await lease.session.setPermissions?.(stagedPath, existing.mode & 0o777);
           }
           await lease.session.rename(stagedPath, abs, !keepExisting);
-          bb.realtime.publish(SSHF_CHANGED, { kind: "file", name });
+          fileChanged(name, [path]);
         }
         return jsonValueResponse(200, { size: written.size, mtimeMs: written.mtimeMs });
       }
       const written = createOnly === "true" && offset === 0
         ? await lease.session.writeChunk(abs, chunk, offset, true, true)
         : await lease.session.writeChunk(abs, chunk, offset, offset === 0);
+      fileChanged(name, [path]);
       return jsonValueResponse(200, { size: written.size, mtimeMs: written.mtimeMs });
     } catch (error) {
       return jsonResponse(400, error instanceof Error ? error.message : String(error));
@@ -592,6 +592,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     return {
       ...config,
       connected: manager.isConnected(config.name),
+      connectionState: manager.connectionState(config.name),
       hasPassword: secrets[config.name]?.password !== undefined,
     };
   }
@@ -610,22 +611,25 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     const config = configs.find((candidate) => candidate.name === name);
     if (config === undefined) throw new Error(`No SSH connection config named "${name}". Run "bb project-workspace list".`);
     const started = Date.now();
-    const alreadyConnected = manager.isConnected(name);
-    await manager.connect(name, config, sshConnectConfig(config, secrets));
-    const latencyMs = Date.now() - started;
-    if (!alreadyConnected) await manager.disconnect(name);
-    return latencyMs;
+    const probeName = `__config_test_${randomUUID()}`;
+    try {
+      await manager.connect(probeName, config, sshConnectConfig(config, secrets), { autoReconnect: false });
+      return Date.now() - started;
+    } finally {
+      await manager.disconnect(probeName);
+    }
   }
 
   /** Run one file operation against a mount by config name. */
   async function withMount<T>(
     name: string,
     fn: (session: SftpSession, root: string) => Promise<T>,
+    options?: { retry?: "read" },
   ): Promise<T> {
     const { configs, secrets } = await loadState();
     const config = configs.find((candidate) => candidate.name === name);
     if (config === undefined) throw new Error(`No SSH connection config named "${name}". Run "bb project-workspace list".`);
-    return manager.withSession(name, config, sshConnectConfig(config, secrets), fn);
+    return manager.withSession(name, config, sshConnectConfig(config, secrets), fn, options);
   }
 
   /**
@@ -692,12 +696,13 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
   function publishState(
     name: string,
     connected: boolean,
-    reason?: "lost",
+    reason?: string,
   ): void {
     bb.realtime.publish(SSHF_CHANGED, {
       kind: "state",
       name,
       connected,
+      connectionState: manager.connectionState(name),
       ...(reason === undefined ? {} : { reason }),
     });
   }
@@ -818,11 +823,18 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
       const probeName = `__config_test_${randomUUID()}`;
       const started = Date.now();
       try {
-        await manager.connect(probeName, parsed, sshConnectConfig(parsed, secrets));
+        await manager.connect(probeName, parsed, sshConnectConfig(parsed, secrets), { autoReconnect: false });
         return { ok: true, latencyMs: Date.now() - started };
       } finally {
         await manager.disconnect(probeName);
       }
+    },
+    fs_index: async ({ mount, path, excludes, includes, force }, { experimental_signal: signal }) => {
+      await guardPaths(mount, [path]);
+      return indexCache.get(mount, path, { excludes, includes, force, signal }, () => withMount(mount, async (session, root) => {
+        const snapshot = await scanRemoteTree(session, resolveRemote(root, path), { excludes, includes, signal });
+        return { ...snapshot, root: path };
+      }, { retry: "read" }));
     },
     fs_list: async ({ mount, path }) => {
       await guardPaths(mount, [path]);
@@ -833,7 +845,7 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
           entries: entries.slice(0, CLI_LIST_MAX_ENTRIES),
           truncated: entries.length > CLI_LIST_MAX_ENTRIES,
         };
-      });
+      }, { retry: "read" });
     },
     fs_read: async ({ mount, path, maxBytes = MAX_FILE_BYTES }) => {
       await guardPaths(mount, [path]);
@@ -848,7 +860,7 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
           mtimeMs,
           isBinary,
         };
-      });
+      }, { retry: "read" });
     },
     fs_mkdir: async ({ mount, path, recursive }) => {
       await guardPaths(mount, [path]);
@@ -859,19 +871,19 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
           if ((await session.stat(absolute)).kind !== "dir") throw new Error("The server destination is not a folder.");
         } else await session.mkdir(absolute);
       });
-      bb.realtime.publish(SSHF_CHANGED, { kind: "file", name: mount });
+      fileChanged(mount, [path]);
       return { created: true };
     },
     fs_delete: async ({ mount, path }) => {
       await guardPaths(mount, [path]);
       await withMount(mount, (session, root) => session.delete(resolveRemote(root, path)));
-      bb.realtime.publish(SSHF_CHANGED, { kind: "file", name: mount });
+      fileChanged(mount, [path]);
       return { removed: true };
     },
     fs_rename: async ({ mount, from, to }) => {
       await guardPaths(mount, [from, to]);
       await withMount(mount, (session, root) => session.rename(resolveRemote(root, from), resolveRemote(root, to)));
-      bb.realtime.publish(SSHF_CHANGED, { kind: "file", name: mount });
+      fileChanged(mount, [from, to]);
       return { renamed: true };
     },
     fs_write: async ({ mount, path, content }) => {
@@ -884,7 +896,7 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
         }
         return session.writeFile(abs, buffer);
       });
-      bb.realtime.publish(SSHF_CHANGED, { kind: "file", name: mount });
+      fileChanged(mount, [path]);
       return result;
     },
     terminal_open: async ({ mount: name, path, cols, rows, tmuxSession }) => {
@@ -1254,7 +1266,7 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
             const { size } = await withMount(positionals.name, (session, root) =>
               session.writeFile(resolveRemote(root, positionals.path), buffer),
             );
-            bb.realtime.publish(SSHF_CHANGED, { kind: "file", name: positionals.name });
+            fileChanged(positionals.name, [positionals.path]);
             return { exitCode: 0, stdout: `Wrote ${size} bytes to ${positionals.path}` };
           } catch (error) {
             throw cliError(error);
@@ -1273,7 +1285,7 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
             await withMount(positionals.name, (session, root) =>
               session.mkdir(resolveRemote(root, positionals.path)),
             );
-            bb.realtime.publish(SSHF_CHANGED, { kind: "file", name: positionals.name });
+            fileChanged(positionals.name, [positionals.path]);
             return { exitCode: 0, stdout: `Created ${positionals.path}` };
           } catch (error) {
             throw cliError(error);
@@ -1292,7 +1304,7 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
             await withMount(positionals.name, (session, root) =>
               session.delete(resolveRemote(root, positionals.path)),
             );
-            bb.realtime.publish(SSHF_CHANGED, { kind: "file", name: positionals.name });
+            fileChanged(positionals.name, [positionals.path]);
             return { exitCode: 0, stdout: `Deleted ${positionals.path}` };
           } catch (error) {
             throw cliError(error);
@@ -1315,7 +1327,7 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
                 resolveRemote(root, positionals.to),
               ),
             );
-            bb.realtime.publish(SSHF_CHANGED, { kind: "file", name: positionals.name });
+            fileChanged(positionals.name, [positionals.from, positionals.to]);
             return { exitCode: 0, stdout: `Moved ${positionals.from} → ${positionals.to}` };
           } catch (error) {
             throw cliError(error);

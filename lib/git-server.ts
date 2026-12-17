@@ -1,6 +1,8 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { bbGitPlugin, gitHostContract, workspaceGitContract, type GitDestination } from "./git-contract";
+import { bbGitPlugin, gitHostContract, workspaceGitContract, projectWatchSignals, type GitDestination } from "./git-contract";
+
+import { LOCAL_FS_CHANGED } from "../contract";
 
 export function registerWorkspaceGit(bb: BbPluginApi) {
   async function resolveDestination(input: GitDestination, signal: AbortSignal) {
@@ -26,12 +28,30 @@ export function registerWorkspaceGit(bb: BbPluginApi) {
     throw new Error("Select a checkout from this project.");
   }
 
-  type GitHost = ReturnType<typeof bb.hosts.experimental_client<typeof gitHostContract>>;
+  type GitHost = ReturnType<typeof bb.hosts.experimental_client<typeof gitHostContract, typeof projectWatchSignals>>;
   let host: GitHost | undefined;
-  const getHost = () => host ??= bb.hosts.experimental_client({ contract: gitHostContract });
+  const getHost = () => {
+    if (!host) {
+      host = bb.hosts.experimental_client({ contract: gitHostContract, experimental_signals: projectWatchSignals });
+      host.experimental_onSignal("projectWatch", ({ hostId, payload }) => bb.realtime.publish(LOCAL_FS_CHANGED, { ...payload, hostId }));
+    }
+    return host;
+  };
   const pendingWrites = new Set<string>();
 
   bb.rpc.register(workspaceGitContract, {
+    project_index: async (input, { experimental_signal: signal }) => {
+      const { cwd, hostId } = await resolveDestination(input, signal);
+      return getHost().call("project_index", { cwd, path: input.path, excludes: input.excludes, includes: input.includes }, { hostId, signal, timeoutMs: 100_000 });
+    },
+    project_watch_start: async (input, { experimental_signal: signal }) => {
+      const { cwd, hostId } = await resolveDestination(input, signal);
+      return getHost().call("project_watch_start", { cwd, path: input.path, watchId: input.watchId }, { hostId, signal });
+    },
+    project_watch_stop: async (input, { experimental_signal: signal }) => {
+      const { cwd, hostId } = await resolveDestination(input, signal);
+      return getHost().call("project_watch_stop", { cwd, watchId: input.watchId }, { hostId, signal });
+    },
     project_directory: async (input, { experimental_signal: signal }) => {
       const { cwd, hostId } = await resolveDestination(input, signal);
       return getHost().call("projectDirectory", { cwd, path: input.path }, { hostId, signal });

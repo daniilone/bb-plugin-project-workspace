@@ -798,6 +798,14 @@ export function RemoteBrowser({
             const control = target.closest("button,input");
             if (selectable && event.currentTarget.contains(target) && (control === null || control.hasAttribute("data-select-row"))) selectRow(item);
           }}
+          onDoubleClick={(event) => {
+            if (event.shiftKey || event.ctrlKey || event.metaKey) return;
+            const target = event.target as Element;
+            const control = target.closest("button,input");
+            if (!event.currentTarget.contains(target) || (control !== null && !control.hasAttribute("data-activate-row"))) return;
+            if (isDir) toggleExpand(path);
+            else if (!onCompare?.(path, entry)) openFile(path, entry.name);
+          }}
           onPointerDown={(event) => {
             if (event.pointerType !== "mouse") setContextEntry({ entry, path });
           }}
@@ -826,12 +834,9 @@ export function RemoteBrowser({
           <button
             type="button"
             data-select-row
+            data-activate-row
             aria-label={entry.name}
             className={cn(fileTreeName, "rounded-sm text-left pointer-coarse:min-h-9 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring")}
-            onClick={() => {
-              if (isDir) toggleExpand(path);
-              else if (!onCompare?.(path, entry)) openFile(path, entry.name);
-            }}
             aria-expanded={isDir ? isOpen : undefined}
             title={isDir ? `${isOpen ? "Collapse" : "Expand"} ${entry.name}` : onCompare && mapped ? `Compare ${entry.name}` : `Edit ${entry.name}`}
           >
@@ -939,7 +944,7 @@ export function RemoteBrowser({
     revealTreeRow(tree.current, item.path);
   });
 
-  if (!config.connected) {
+  if (!config.connected && config.connectionState !== "reconnecting") {
     return null; // the page renders the pick-a-mount hint instead
   }
 
@@ -1020,6 +1025,10 @@ export function RemoteBrowser({
               rows: selectableRows, currentPath: activePath.current, expanded,
               isFolder: ({ entry }) => entry.kind === "dir",
               toggleFolder: ({ path }) => toggleExpand(path),
+              activate: ({ path, entry }) => {
+                if (entry.kind === "dir") toggleExpand(path);
+                else if (!onCompare?.(path, entry)) openFile(path, entry.name);
+              },
               select: selectRow,
               revealParent: () => {
                 if (cwd === "") return;

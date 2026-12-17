@@ -1,0 +1,240 @@
+// @vitest-environment jsdom
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { diffSnapshots, useMappedComparison, type RemoteListing } from "../components/compare-files";
+import type { TreeSnapshot } from "../lib/comparison-index-contract";
+import type { FolderMapping } from "../contract";
+import type { LocalFileHandle, LocalFolderHandle } from "../components/local-files";
+
+type TreeNode = { [name: string]: number | TreeNode };
+
+function snapshot(entries: Array<[string, "file" | "dir", number]>, complete = true): TreeSnapshot {
+  return { root: "", generation: 1, scannedAt: 0, complete, entries: entries.map(([path, kind, size]) => ({ path, kind, size, mtimeMs: null })) };
+}
+
+describe("snapshot comparison", () => {
+  it("compares files and nested folders, including rules and incomplete indexes", () => {
+    const mapping: FolderMapping = { id: "m", name: "M", localRoot: "", remoteRoot: "", comparisonExcludes: ["ignored"], comparisonIncludes: ["ignored/keep.txt"] };
+    const local = snapshot([["dir", "dir", 0], ["dir/a", "file", 1], ["ignored/keep.txt", "file", 2], ["ignored/skip", "file", 1]]);
+    const remote = snapshot([["dir", "dir", 0], ["dir/a", "file", 2], ["ignored/keep.txt", "file", 2], ["ignored/skip", "file", 8]]);
+    const result = diffSnapshots(local, remote, mapping, [mapping]);
+    expect(result.get("dir/a")).toBe("changed");
+    expect(result.get("dir")).toBe("changed");
+    expect(result.get("ignored/keep.txt")).toBe("same");
+    expect(result.get("ignored/skip")).toBe("excluded");
+    expect(diffSnapshots(snapshot([], false), snapshot([]), mapping, [mapping]).get("")).toBe("unknown");
+  });
+
+  it("retains paths from overlapping selective refreshes", async () => {
+    const mapping: FolderMapping = { id: "m", name: "M", localRoot: "", remoteRoot: "" };
+    const mappings = [mapping];
+    const entries = [{ path: "a", file: true }, { path: "b", file: true }];
+    const local = snapshot([["a", "file", 1], ["b", "file", 1]]);
+    let remote = local;
+    let resolveOld!: (value: TreeSnapshot) => void;
+    const indexLocal = vi.fn(async () => local);
+    const indexRemote = vi.fn(() => Promise.resolve(remote));
+    const remoteRead = async (): Promise<RemoteListing> => ({ entries: [], truncated: false });
+    const { result } = renderHook(() => useMappedComparison({ mount: "m", localRoot: null, localEntries: entries, remoteEntries: entries, mappings, remoteRead, refreshVersion: 0, active: true, indexLocal, indexRemote }));
+    await waitFor(() => expect(result.current.statuses.local.get("a")).toBe("same"));
+    indexRemote.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }));
+    act(() => result.current.refreshPaths("local", ["a"]));
+    await waitFor(() => expect(resolveOld).toBeDefined());
+    remote = snapshot([["a", "file", 2], ["b", "file", 2]]);
+    act(() => result.current.refreshPaths("local", ["b"]));
+    await waitFor(() => { expect(result.current.statuses.local.get("a")).toBe("changed"); expect(result.current.statuses.local.get("b")).toBe("changed"); });
+    await act(async () => resolveOld(local));
+    expect(result.current.statuses.local.get("a")).toBe("changed");
+  });
+
+  it("keeps old results during refresh and discards stale index responses", async () => {
+    const mapping: FolderMapping = { id: "m", name: "M", localRoot: "", remoteRoot: "" };
+    const mappings = [mapping];
+    const entries = [{ path: "dir", file: false }, { path: "dir/a", file: true }, { path: "other", file: true }];
+    const local = snapshot([["dir", "dir", 0], ["dir/a", "file", 1], ["other", "file", 1]]);
+    let remote = local;
+    let resolveOld: ((value: TreeSnapshot) => void) | undefined;
+    const indexLocal = vi.fn(async () => local);
+    const indexRemote = vi.fn(() => Promise.resolve(remote));
+    const remoteRead = async (): Promise<RemoteListing> => ({ entries: [], truncated: false });
+    const { result } = renderHook(() => useMappedComparison({ mount: "m", localRoot: null, localEntries: entries, remoteEntries: entries, mappings, remoteRead, refreshVersion: 0, active: true, indexLocal, indexRemote }));
+    await waitFor(() => expect(result.current.statuses.local.get("dir/a")).toBe("same"));
+    indexRemote.mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }));
+    act(() => result.current.refreshAll(true));
+    await waitFor(() => expect(resolveOld).toBeDefined());
+    expect(result.current.statuses.local.get("dir/a")).toBe("same");
+    remote = snapshot([["dir", "dir", 0], ["dir/a", "file", 2], ["other", "file", 1]]);
+    act(() => result.current.refreshPaths("local", ["dir/a"]));
+    await waitFor(() => expect(result.current.statuses.local.get("dir/a")).toBe("changed"));
+    expect(result.current.statuses.local.get("dir")).toBe("changed");
+    expect(result.current.statuses.local.get("other")).toBe("same");
+    await act(async () => resolveOld!(local));
+    expect(result.current.statuses.local.get("dir/a")).toBe("changed");
+  });
+
+  it("tracks indexing state and stops applying results when background indexing is disabled", async () => {
+    const mapping: FolderMapping = { id: "m", name: "M", localRoot: "", remoteRoot: "" };
+    const mappings = [mapping];
+    const entries = [{ path: "a", file: true }];
+    const local = snapshot([["a", "file", 1]]);
+    let resolveRemote!: (value: TreeSnapshot) => void;
+    const indexLocal = vi.fn(async () => local);
+    const indexRemote = vi.fn(() => new Promise<TreeSnapshot>((resolve) => { resolveRemote = resolve; }));
+    const remoteRead = async (): Promise<RemoteListing> => ({ entries: [], truncated: false });
+    const { result, rerender } = renderHook(
+      ({ enabled }: { enabled: boolean }) => useMappedComparison({
+        mount: "m",
+        localRoot: null,
+        localEntries: entries,
+        remoteEntries: entries,
+        mappings,
+        remoteRead,
+        refreshVersion: 0,
+        active: true,
+        indexLocal: enabled ? indexLocal : undefined,
+        indexRemote: enabled ? indexRemote : undefined,
+      }),
+      { initialProps: { enabled: false } },
+    );
+
+    expect(indexLocal).not.toHaveBeenCalled();
+    expect(indexRemote).not.toHaveBeenCalled();
+    expect(result.current.indexing).toBe(false);
+
+    rerender({ enabled: true });
+    await waitFor(() => expect(result.current.indexing).toBe(true));
+    expect(indexLocal).toHaveBeenCalledTimes(1);
+    expect(indexRemote).toHaveBeenCalledTimes(1);
+
+    rerender({ enabled: false });
+    await waitFor(() => expect(result.current.indexing).toBe(false));
+    await act(async () => resolveRemote(snapshot([["a", "file", 2]])));
+    expect(result.current.statuses.local.get("a")).toBe("unknown");
+  });
+});
+
+function makeLocalFolder(name: string, tree: TreeNode): LocalFolderHandle {
+  const entries = Object.entries(tree).map(([entryName, value]): LocalFileHandle | LocalFolderHandle => {
+    if (typeof value === "number") {
+      return {
+        kind: "file",
+        name: entryName,
+        size: value,
+        getFile: async () => new File([new Uint8Array(value)], entryName),
+        createWritable: async () => { throw new Error("read-only"); },
+      };
+    }
+    return makeLocalFolder(entryName, value);
+  });
+  return {
+    kind: "directory",
+    name,
+    async *keys() {
+      for (const entry of entries) yield entry.name;
+    },
+    async *values() {
+      for (const entry of entries) yield entry;
+    },
+    async getDirectoryHandle(target: string) {
+      const found = entries.find((entry) => entry.kind === "directory" && entry.name === target);
+      if (!found || found.kind !== "directory") throw new DOMException("Not found", "NotFoundError");
+      return found;
+    },
+    async getFileHandle(target: string) {
+      const found = entries.find((entry) => entry.kind === "file" && entry.name === target);
+      if (!found || found.kind !== "file") throw new DOMException("Not found", "NotFoundError");
+      return found;
+    },
+  };
+}
+
+function makeRemoteReader(tree: TreeNode) {
+  const reads: string[] = [];
+  const read = vi.fn(async (path: string): Promise<RemoteListing> => {
+    reads.push(path);
+    let node: TreeNode | number | undefined = tree;
+    for (const part of path.split("/").filter(Boolean)) {
+      if (typeof node !== "object" || node === null) { node = undefined; break; }
+      node = node[part];
+    }
+    if (typeof node !== "object" || node === null) throw new Error(`${path}: not found`);
+    return {
+      entries: Object.entries(node).map(([name, value]) =>
+        typeof value === "number"
+          ? { name, kind: "file" as const, size: value, mtimeMs: null, mode: null }
+          : { name, kind: "dir" as const, size: 0, mtimeMs: null, mode: null },
+      ),
+      truncated: false,
+    };
+  });
+  return { read, reads };
+}
+
+describe("useMappedComparison checkAll", () => {
+  it("checks only currently visible entries, stops on first difference, and skips one-sided subtrees", async () => {
+    const localRoot = makeLocalFolder("root", {
+      opened: {
+        "changed-dir": {
+          "a-deep-dir": { "inner.txt": 10 },
+          "diff.txt": 10,
+        },
+        "local-only-dir": {
+          nested: { "only.txt": 5 },
+        },
+      },
+      "other-unopened": {
+        deep: { "file.txt": 1 },
+      },
+    });
+    const remote = makeRemoteReader({
+      opened: {
+        "changed-dir": {
+          "a-deep-dir": { "inner.txt": 10 },
+          "diff.txt": 99,
+        },
+      },
+      "other-unopened": {
+        deep: { "file.txt": 1 },
+      },
+    });
+    const mappings: FolderMapping[] = [{ id: "m1", name: "Main", localRoot: "", remoteRoot: "" }];
+    const localEntries = [
+      { path: "opened/changed-dir", file: false },
+      { path: "opened/local-only-dir", file: false },
+    ];
+    const remoteEntries = [
+      { path: "opened/changed-dir", file: false },
+    ];
+
+    const { result } = renderHook(() => useMappedComparison({
+      mount: "prod",
+      localRoot,
+      localEntries,
+      remoteEntries,
+      mappings,
+      remoteRead: remote.read,
+      refreshVersion: 0,
+      active: true,
+    }));
+
+    act(() => {
+      result.current.checkAll();
+    });
+
+    await waitFor(() => {
+      expect(result.current.checkingAll).toBe(false);
+      expect(result.current.statuses.local.get("opened/changed-dir")).toBe("changed");
+      expect(result.current.statuses.local.get("opened/local-only-dir")).toBe("local");
+    });
+
+    // Did not crawl mapping root or unopened sibling folders.
+    expect(remote.reads).not.toContain("");
+    expect(remote.reads).not.toContain("other-unopened");
+    expect(remote.reads).not.toContain("other-unopened/deep");
+    // Stopped on diff.txt without descending into a-deep-dir.
+    expect(remote.reads).not.toContain("opened/changed-dir/a-deep-dir");
+    // Did not crawl into one-sided folder.
+    expect(remote.reads).not.toContain("opened/local-only-dir");
+    expect(remote.reads).not.toContain("opened/local-only-dir/nested");
+  });
+});
