@@ -25,6 +25,7 @@ const VIEW_FIELDS: Record<string, true> = {
   connected: true,
   hasPassword: true,
   secrets: true,
+  resolvedRoot: true,
 };
 
 /**

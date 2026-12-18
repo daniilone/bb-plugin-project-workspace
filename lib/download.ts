@@ -53,16 +53,18 @@ async function collectTree(
   absDir: string,
   prefix: string,
   plan: PlannedEntry[],
+  stopped: () => boolean,
 ): Promise<void> {
   const entries = await session.listDir(absDir);
   for (const entry of entries) {
+    if (stopped()) return;
     if (entry.name === "." || entry.name === "..") continue;
     const rel = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
     const abs = childPath(absDir, entry.name);
     if (entry.kind === "dir") {
       plan.push({ kind: "dir", rel });
       try {
-        await collectTree(session, abs, rel, plan);
+        await collectTree(session, abs, rel, plan, stopped);
       } catch {
         // The directory is listed but cannot be opened: keep the empty
         // folder entry and move on.
@@ -81,10 +83,13 @@ async function collectTree(
  * Symlinks, special files, and entries the SSH user cannot read are skipped:
  * one bad file must not abort (or worse, stall) the whole archive.
  */
-export function createFolderZip(session: SftpSession, absDir: string): Readable {
+export function createFolderZip(session: SftpSession, absDir: string, onFile?: (name: string) => void): Readable {
   const zip = new ZipFile();
   const output = zip.outputStream as Readable;
   let failed = false;
+  let current: Readable | null = null;
+  const stopped = () => failed || output.destroyed;
+  output.once("close", () => current?.destroy());
   const fail = (error: unknown) => {
     if (failed) return;
     failed = true;
@@ -96,9 +101,9 @@ export function createFolderZip(session: SftpSession, absDir: string): Readable 
   void (async () => {
     try {
       const plan: PlannedEntry[] = [];
-      await collectTree(session, absDir, "", plan);
+      await collectTree(session, absDir, "", plan, stopped);
       for (const item of plan) {
-        if (failed) return;
+        if (stopped()) return;
         if (item.kind === "dir") {
           zip.addEmptyDirectory(`${item.rel}/`);
           continue;
@@ -108,6 +113,12 @@ export function createFolderZip(session: SftpSession, absDir: string): Readable 
         // waiting forever (the browser shows "Failed - No file").
         const stream = await session.openReadStream(item.abs).catch(() => null);
         if (stream === null) continue;
+        if (stopped()) {
+          stream.destroy();
+          return;
+        }
+        current = stream;
+        onFile?.(item.rel);
         stream.once("error", fail);
         const finished = new Promise<void>((resolve) => {
           stream.once("end", resolve);
@@ -119,8 +130,9 @@ export function createFolderZip(session: SftpSession, absDir: string): Readable 
         if (options === undefined) zip.addReadStream(stream, item.rel);
         else zip.addReadStream(stream, item.rel, options);
         await finished;
+        current = null;
       }
-      if (!failed) zip.end();
+      if (!stopped()) zip.end();
     } catch (error) {
       fail(error);
     }

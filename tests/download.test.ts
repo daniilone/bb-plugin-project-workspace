@@ -78,9 +78,11 @@ describe("createFolderZip", () => {
       },
     );
 
-    const zip = await readAll(createFolderZip(session, "/root/docs"));
+    const files: string[] = [];
+    const zip = await readAll(createFolderZip(session, "/root/docs", (file) => files.push(file)));
     expect(zip.subarray(0, 2).toString("utf8")).toBe("PK");
     expect(zipNames(zip)).toEqual(["a.txt", "sub/", "sub/b.txt"]);
+    expect(files).toEqual(["a.txt", "sub/b.txt"]);
   });
 
   it("skips unreadable files and subfolders instead of stalling", async () => {

@@ -2,9 +2,11 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { expect, it, vi } from "vitest";
-import { neverCalled } from "./app-test-harness";
+import { neverCalled, PROD_VIEW } from "./app-test-harness";
 import { LocalBrowser } from "../components/local-browser";
+import { RemoteBrowser } from "../components/remote-browser";
 import { workspaceGitContract } from "../lib/git-contract";
+import { rpcContract } from "../server";
 
 it("uses the project selection for context actions, confirmed folder transfers, and drag and drop", async () => {
   const rootPath = "/project";
@@ -104,7 +106,7 @@ it("uses the project selection for context actions, confirmed folder transfers, 
       fireEvent.contextMenu(row(name));
       return within(await screen.findByRole("menu"));
     };
-    const submenu = async (menu: ReturnType<typeof within>, name: "Server" | "Git") => {
+    const submenu = async (menu: ReturnType<typeof within>, name: "Deployment" | "Git") => {
       const trigger = menu.getByRole("menuitem", { name });
       fireEvent.click(trigger);
       const menus = await screen.findAllByRole("menu");
@@ -130,7 +132,7 @@ it("uses the project selection for context actions, confirmed folder transfers, 
     const single = await context("a.txt");
     expect(single.getByRole("menuitem", { name: "View / Edit" })).toBeTruthy();
     expect(single.queryByRole("menuitem", { name: "Git diff" })).toBeNull();
-    expect(single.getByRole("menuitem", { name: "Server" })).toBeTruthy();
+    expect(single.getByRole("menuitem", { name: "Deployment" })).toBeTruthy();
     expect(single.getByRole("menuitem", { name: "Git" })).toBeTruthy();
     const singleGit = await submenu(single, "Git");
     expect(singleGit.getByRole("menuitem", { name: "Git diff" })).toBeTruthy();
@@ -161,7 +163,7 @@ it("uses the project selection for context actions, confirmed folder transfers, 
     expect(multi.queryByRole("menuitem", { name: "Rename" })).toBeNull();
     expect(multi.queryByRole("menuitem", { name: "Upload to server" })).toBeNull();
     expect(multi.queryByRole("menuitem", { name: "Stage changes" })).toBeNull();
-    const multiServer = await submenu(multi, "Server");
+    const multiServer = await submenu(multi, "Deployment");
     expect(multiServer.getByRole("menuitem", { name: "Upload to server" })).toBeTruthy();
     expect(multiServer.getByRole("menuitem", { name: "Download from server" })).toBeTruthy();
     expect(multiServer.getByRole("menuitem", { name: "Exclude from comparison" })).toBeTruthy();
@@ -179,13 +181,13 @@ it("uses the project selection for context actions, confirmed folder transfers, 
     await waitFor(() => expect(gitAction).toHaveBeenCalledTimes(3));
     expect(gitAction).toHaveBeenCalledWith({ ...gitDestination, action: { kind: "stage", path: "b.txt", previousPath: null } });
 
-    fireEvent.click((await submenu(await context("b.txt"), "Server")).getByRole("menuitem", { name: "Exclude from comparison" }));
+    fireEvent.click((await submenu(await context("b.txt"), "Deployment")).getByRole("menuitem", { name: "Exclude from comparison" }));
     expect(track).toHaveBeenCalledWith(["aa.txt", "b.txt", "c.txt"], true);
-    fireEvent.click((await submenu(await context("b.txt"), "Server")).getByRole("menuitem", { name: "Upload to server" }));
+    fireEvent.click((await submenu(await context("b.txt"), "Deployment")).getByRole("menuitem", { name: "Upload to server" }));
     await waitFor(() => expect(upload).toHaveBeenCalledWith([
       expect.objectContaining({ path: "aa.txt" }), expect.objectContaining({ path: "b.txt" }), expect.objectContaining({ path: "c.txt" }),
     ], []));
-    fireEvent.click((await submenu(await context("b.txt"), "Server")).getByRole("menuitem", { name: "Download from server" }));
+    fireEvent.click((await submenu(await context("b.txt"), "Deployment")).getByRole("menuitem", { name: "Download from server" }));
     const downloadConfirm = await dialog("Download from server?");
     expect(download).not.toHaveBeenCalled();
     fireEvent.click(downloadConfirm.getByRole("button", { name: "Download" }));
@@ -316,6 +318,160 @@ it("opens files on double-click and toggles folders via arrow click or double-cl
     expect(await browser.findByRole("button", { name: "index.ts" })).toBeTruthy();
     fireEvent.click(browser.getByRole("button", { name: "Collapse src" }));
     await waitFor(() => expect(browser.queryByRole("button", { name: "index.ts" })).toBeNull());
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+it("blocks download and upload for excluded local files and skips excluded children in folder uploads", async () => {
+  const rootPath = "/project";
+  const hostId = "host";
+  const gitDestination = { projectId: "proj", sourceId: "source" };
+  const upload = vi.fn(async () => {});
+  const download = vi.fn(async () => {});
+  const slot = renderSlot<Record<string, never>, typeof workspaceGitContract>({ component: () => (
+    <LocalBrowser
+      projectId="proj"
+      repository={{ hostId, rootPath }}
+      gitDestination={gitDestination}
+      relativePath=""
+      mappings={[{ id: "map", name: "App", localRoot: "", remoteRoot: "app", comparisonExcludes: ["secret.env", "src/ignored.ts"] }]}
+      remoteConnected
+      refreshVersion={0}
+      onDirectoryChange={() => {}}
+      onUpload={upload}
+      onDownload={download}
+      onOpenFile={() => {}}
+    />
+  ) }, {}, {
+    experimental_rpcContract: workspaceGitContract,
+    rpc: {
+      project_index: () => { throw new Error("unexpected project_index"); },
+      project_watch_start: () => { throw new Error("unexpected project_watch_start"); },
+      project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
+      project_directory: ({ path: relative }) => {
+        if (relative === "") {
+          return {
+            directory: rootPath,
+            entries: [
+              { name: "src", kind: "directory" as const },
+              { name: "secret.env", kind: "file" as const },
+            ],
+          };
+        }
+        if (relative === "src") {
+          return {
+            directory: rootPath + "/src",
+            entries: [
+              { name: "index.ts", kind: "file" as const },
+              { name: "ignored.ts", kind: "file" as const },
+            ],
+          };
+        }
+        throw new Error("ENOENT: " + relative);
+      },
+      project_copy: neverCalled,
+      git_tree: () => [],
+      git_snapshot: neverCalled,
+      git_action: neverCalled,
+      git_detail: neverCalled,
+      git_diff: neverCalled,
+      git_file_revision: neverCalled,
+    },
+    sdk: { files: { mkdir: neverCalled, write: neverCalled, move: neverCalled, remove: neverCalled } },
+  });
+  try {
+    const browser = within(screen.getByRole("region", { name: "Local files" }));
+    const excludedBtn = await browser.findByRole("button", { name: "secret.env" });
+    fireEvent.click(excludedBtn);
+    expect((browser.getByRole("button", { name: "Upload to server" }) as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.contextMenu(excludedBtn.closest("li")!);
+    const menu = within(await screen.findByRole("menu"));
+    const deploymentTrigger = menu.getByRole("menuitem", { name: "Deployment" });
+    fireEvent.pointerMove(deploymentTrigger);
+    fireEvent.click(deploymentTrigger);
+    await waitFor(() => expect(screen.getAllByRole("menu").length).toBeGreaterThan(1));
+    const deployment = within(screen.getAllByRole("menu").at(-1)!);
+    expect(deployment.getByRole("menuitem", { name: "Download from server" }).getAttribute("aria-disabled")).toBe("true");
+    expect(deployment.getByRole("menuitem", { name: "Upload to server" }).getAttribute("aria-disabled")).toBe("true");
+    fireEvent.keyDown(document.body, { key: "Escape" });
+
+    // Uploading a non-excluded folder skips excluded children inside it.
+    fireEvent.click(browser.getByRole("button", { name: "src" }));
+    const toolbarUpload = browser.getByRole("button", { name: "Upload to server" }) as HTMLButtonElement;
+    expect(toolbarUpload.disabled).toBe(false);
+    fireEvent.click(toolbarUpload);
+    await waitFor(() => expect(upload).toHaveBeenCalledWith([
+      expect.objectContaining({ path: "src/index.ts" }),
+    ], []));
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+it("uses mapped Download to local and Upload from local in server context menu and blocks excluded items", async () => {
+  const onDownloadToLocal = vi.fn(async () => {});
+  const onUploadFromLocal = vi.fn(async () => {});
+  const slot = renderSlot<Record<string, never>, typeof rpcContract>({ component: () => (
+    <RemoteBrowser
+      projectId="proj"
+      config={{ ...PROD_VIEW, connected: true, connectionState: "connected" }}
+      initialPath="app"
+      localDirectory={null}
+      onLocalCopy={() => {}}
+      onDownloadToLocal={onDownloadToLocal}
+      onUploadFromLocal={onUploadFromLocal}
+      mappings={[{ id: "map", name: "App", localRoot: "", remoteRoot: "app", comparisonExcludes: ["secret.env"] }]}
+    />
+  ) }, {}, {
+    experimental_rpcContract: rpcContract,
+    rpc: {
+      fs_list: () => ({
+        path: "app",
+        truncated: false,
+        entries: [
+          { name: "index.ts", kind: "file" as const, size: 10, mtimeMs: 1000, mode: null },
+          { name: "secret.env", kind: "file" as const, size: 10, mtimeMs: 1000, mode: null },
+        ],
+      }),
+    } as never,
+  });
+  try {
+    const openDeployment = async (name: string) => {
+      const btn = await screen.findByRole("button", { name });
+      fireEvent.contextMenu(btn.closest("li")!);
+      const menu = within(await screen.findByRole("menu"));
+      const trigger = menu.getByRole("menuitem", { name: "Deployment" });
+      fireEvent.pointerMove(trigger);
+      fireEvent.click(trigger);
+      await waitFor(() => expect(screen.getAllByRole("menu").length).toBeGreaterThan(1));
+      return within(screen.getAllByRole("menu").at(-1)!);
+    };
+
+    const mappedMenu = await openDeployment("index.ts");
+    expect(mappedMenu.queryByRole("menuitem", { name: "Upload file" })).toBeNull();
+    expect(mappedMenu.queryByRole("menuitem", { name: "Download file" })).toBeNull();
+    expect(mappedMenu.queryByRole("menuitem", { name: "Copy to local folder" })).toBeNull();
+    expect(mappedMenu.getByRole("menuitem", { name: "Download to local" }).getAttribute("aria-disabled")).not.toBe("true");
+    expect(mappedMenu.getByRole("menuitem", { name: "Upload from local" }).getAttribute("aria-disabled")).not.toBe("true");
+
+    fireEvent.click(mappedMenu.getByRole("menuitem", { name: "Download to local" }));
+    const confirm = within(await screen.findByRole("dialog", { name: "Download to local?" }));
+    fireEvent.click(confirm.getByRole("button", { name: "Download" }));
+    await waitFor(() => expect(onDownloadToLocal).toHaveBeenCalledWith([
+      expect.objectContaining({ path: "app/index.ts" }),
+    ]));
+
+    const uploadMenu = await openDeployment("index.ts");
+    fireEvent.click(uploadMenu.getByRole("menuitem", { name: "Upload from local" }));
+    await waitFor(() => expect(onUploadFromLocal).toHaveBeenCalledWith([
+      expect.objectContaining({ path: "app/index.ts" }),
+    ]));
+
+    const excludedMenu = await openDeployment("secret.env");
+    expect(excludedMenu.getByRole("menuitem", { name: "Download to local" }).getAttribute("aria-disabled")).toBe("true");
+    expect(excludedMenu.getByRole("menuitem", { name: "Upload from local" }).getAttribute("aria-disabled")).toBe("true");
   } finally {
     slot.lifecycle.unmount();
   }

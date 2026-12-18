@@ -94,6 +94,7 @@ export type ConfigSecrets = z.infer<typeof secretsSchema>;
  */
 export const configViewSchema = configSchema.extend({
   connected: z.boolean(),
+  resolvedRoot: z.string().optional(),
   connectionState: z.enum(["disconnected", "connecting", "connected", "reconnecting"]).optional(),
   hasPassword: z.boolean(),
 });
@@ -185,9 +186,8 @@ export const SSHF_TERMINAL_DATA = "project-workspace-terminal";
 export const DOWNLOAD_ROUTE = "/download";
 
 /**
- * Plugin HTTP route (POST) that writes one upload chunk. The frontend splits a
- * file into chunks and posts them in order (offset 0 first); unrelated
- * requests never share a file, so each one carries its own offset.
+ * Plugin HTTP route (POST) for staging chunks, committing a complete upload,
+ * or discarding its staging file.
  */
 export const UPLOAD_ROUTE = "/upload";
 

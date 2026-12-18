@@ -62,7 +62,7 @@ function FolderBranch({ name, path, initialPath, selected, choose, readFolders }
 }
 
 export function FolderPathDialog<T extends FolderListing>({ side, initialPath, rootName, parsePath, readFolders, onChoose, onClose }: {
-  side: "local" | "server";
+  side: "local" | "server" | "hybrid";
   initialPath: string;
   rootName: string;
   parsePath: (value: string) => string;
@@ -94,7 +94,7 @@ export function FolderPathDialog<T extends FolderListing>({ side, initialPath, r
     <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
       <DialogContent className="w-full max-w-md">
         <DialogHeader>
-          <DialogTitle>{side === "server" ? "Go to server folder" : "Go to local folder"}</DialogTitle>
+          <DialogTitle>{side === "server" ? "Go to server folder" : side === "hybrid" ? "Go to mapped folder" : "Go to local folder"}</DialogTitle>
           <DialogDescription>Enter a path from the root or select a folder below.</DialogDescription>
         </DialogHeader>
         <form className="grid gap-3" onSubmit={(event) => void submit(event)}>

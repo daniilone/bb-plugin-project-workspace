@@ -217,14 +217,19 @@ export function realSession(sftp: SFTPWrapper, client: Client): SftpSession {
     } catch (error) {
       throw friendlySftpError(`write ${absPath}`, error);
     }
+    const close = () => call<void>((callback) => sftp.close(handle, callback));
     try {
       await call<void>((callback) =>
         sftp.write(handle, content, 0, content.length, position, callback),
       );
     } catch (error) {
+      await close().catch(() => undefined);
       throw friendlySftpError(`write ${absPath}`, error);
-    } finally {
-      void call<void>((callback) => sftp.close(handle, callback)).catch(() => undefined);
+    }
+    try {
+      await close();
+    } catch (error) {
+      throw friendlySftpError(`close ${absPath}`, error);
     }
     let after: Stats | null = null;
     try {
@@ -674,6 +679,11 @@ export class SftpManager {
     this.log = options.log ?? (() => undefined);
     this.connectSession = options.connectSession ?? connectSession;
     this.onClose = options.onClose;
+  }
+
+  resolvedRoot(name: string): string | undefined {
+    const mount = this.mounts.get(name);
+    return mount?.closed === false ? mount.root : undefined;
   }
 
   isConnected(name: string): boolean {

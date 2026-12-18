@@ -26,7 +26,7 @@ export const comparisonColors: Record<Exclude<ComparisonStatus, "excluded">, str
 
 export type RemoteListing = { entries: FsEntry[]; truncated: boolean };
 export type ReadRemoteFolder = (path: string) => Promise<RemoteListing>;
-export type MappingMatch = { mapping: FolderMapping; relative: string };
+export type MappingMatch = { mapping: RepositoryMapping; relative: string };
 export type VisibleComparisonEntry = { path: string; file: boolean };
 const noResults: ReadonlyMap<string, ComparisonStatus> = new Map();
 

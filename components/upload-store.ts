@@ -1,59 +1,43 @@
-// Frontend-only upload queue. Uploads run in the plugin page's background so
-// they keep going while the user navigates the file tree or switches mounts;
-// the left sidebar's "Upload Status" section renders this store's snapshot.
-//
-// Jobs run one at a time. Each job keeps its own AbortController, so a single
-// upload can be canceled without touching the rest of the queue.
 import { useSyncExternalStore } from "react";
 import { uploadFile } from "./upload";
+import { TransferControl, type TransferStatus } from "./transfer-control";
 import { errorMessage, joinRel } from "./utils";
 
-export type UploadStatus = "queued" | "uploading" | "done" | "error" | "canceled";
-
-/** UI-facing snapshot of one upload. Never holds the File handle. */
-export interface UploadView {
+export interface TransferView {
   id: string;
+  direction: "upload" | "download";
   mount: string;
   projectId?: string;
-  /** Root-relative target directory ("" = mount root). */
   target: string;
-  /** Root-relative full destination path. */
   path: string;
   name: string;
-  size: number;
-  /** Bytes the server has accepted so far. */
-  uploaded: number;
-  status: UploadStatus;
+  size: number | null;
+  transferred: number;
+  status: TransferStatus;
+  currentFile?: string;
   error: string | null;
 }
 
-interface InternalJob extends UploadView {
-  file: File;
-  createOnly: boolean;
-  staged: boolean;
-  controller: AbortController | null;
-}
+export type UploadView = TransferView;
 
-let jobs: InternalJob[] = [];
-let snapshot: UploadView[] = [];
+type Job = { view: TransferView; control?: TransferControl; start?: () => Promise<void> };
+type TransferDetails = Pick<TransferView, "direction" | "mount" | "projectId" | "target" | "path" | "name" | "size">;
+export type DownloadProgress = {
+  control: TransferControl;
+  report: (bytes: number, total: number | null) => void;
+  current: (file: string) => void;
+};
+
+let jobs: Job[] = [];
+let snapshot: TransferView[] = [];
+let uploads: TransferView[] = [];
 const listeners = new Set<() => void>();
-/** True while the pump loop is draining `jobs`. */
 let draining = false;
-let seq = 0;
+let sequence = 0;
 
 function emit(): void {
-  snapshot = jobs.map((job) => ({
-    id: job.id,
-    mount: job.mount,
-    projectId: job.projectId,
-    target: job.target,
-    path: job.path,
-    name: job.name,
-    size: job.size,
-    uploaded: job.uploaded,
-    status: job.status,
-    error: job.error,
-  }));
+  snapshot = jobs.map(({ view }) => ({ ...view }));
+  uploads = snapshot.filter(({ direction }) => direction === "upload");
   for (const listener of listeners) listener();
 }
 
@@ -63,141 +47,163 @@ export function subscribeUploads(listener: () => void): () => void {
 }
 
 export function getUploads(): UploadView[] {
-  return snapshot;
+  return uploads;
 }
 
-/** Subscribe a component to the upload queue. */
-export function useUploads(): UploadView[] {
-  return useSyncExternalStore(subscribeUploads, getUploads, getUploads);
+const getTransfers = () => snapshot;
+
+export function useTransfers(): TransferView[] {
+  return useSyncExternalStore(subscribeUploads, getTransfers, getTransfers);
 }
 
-export function isActive(status: UploadStatus): boolean {
-  return status === "queued" || status === "uploading";
+export function isActive(status: TransferStatus): boolean {
+  return status !== "done" && status !== "error" && status !== "canceled";
 }
 
-/**
- * Queue one upload per file and start draining. Files with the same name in
- * the same target overwrite each other on the server, matching the previous
- * single-file behavior.
- */
-export function enqueueUploads(options: {
+function addJob(details: TransferDetails): Job {
+  const job = {
+    view: { ...details, id: `transfer-${++sequence}`, status: "queued" as const, transferred: 0, error: null },
+  };
+  jobs.push(job);
+  return job;
+}
+
+async function runJob<T>(job: Job, run: (progress: DownloadProgress) => Promise<T>): Promise<T> {
+  const running = job.view.direction === "upload" ? "uploading" : "downloading";
+  const control = new TransferControl(running, (status) => {
+    job.view.status = status;
+    emit();
+  });
+  job.control = control;
+  job.view.status = running;
+  emit();
+  try {
+    const result = await run({
+      control,
+      report(bytes, total) {
+        job.view.transferred += bytes;
+        job.view.size = total;
+        emit();
+      },
+      current(file) {
+        if (job.view.currentFile === file) return;
+        job.view.currentFile = file;
+        emit();
+      },
+    });
+    job.view.status = "done";
+    return result;
+  } catch (error) {
+    job.view.status = control.signal.aborted ? "canceled" : "error";
+    if (job.view.status === "error") job.view.error = errorMessage(error);
+    throw error;
+  } finally {
+    job.control = undefined;
+    job.start = undefined;
+    emit();
+  }
+}
+
+type QueuedUpload = {
   pluginId: string;
   mount: string;
   target: string;
-  files: File[];
   projectId?: string;
   createOnly?: boolean;
-  staged?: boolean;
-}): void {
-  if (options.files.length === 0) return;
-  const added: InternalJob[] = options.files.map((file) => {
-    const path = joinRel(options.target, file.name);
-    return {
-      id: `upload-${++seq}`,
-      mount: options.mount,
-      projectId: options.projectId,
-      target: options.target,
-      path,
-      name: file.name,
-      size: file.size,
-      uploaded: 0,
-      status: "queued",
-      error: null,
-      file,
-      createOnly: options.createOnly ?? false,
-      staged: options.staged ?? false,
-      controller: null,
-    };
+};
+
+function queueUpload(options: QueuedUpload, file: File): Promise<void> {
+  const { pluginId, mount, target, projectId, createOnly } = options;
+  const job = addJob({
+    direction: "upload", mount, projectId, target,
+    path: joinRel(target, file.name), name: file.name, size: file.size,
   });
-  jobs = [...jobs, ...added];
-  emit();
-  void drain(options.pluginId);
+  return new Promise((resolve, reject) => {
+    job.start = async () => {
+      try {
+        await runJob(job, ({ control, report }) => uploadFile({
+          pluginId, mount, target, file, createOnly, staged: true, control,
+          onProgress: (bytes) => report(bytes, file.size),
+        }));
+        resolve();
+      } catch (error) {
+        reject(error);
+      }
+    };
+    job.control = new TransferControl("uploading", (status) => {
+      job.view.status = status === "uploading" ? "queued" : status;
+      if (status === "canceling") {
+        job.view.status = "canceled";
+        job.start = undefined;
+        job.control = undefined;
+        reject(new DOMException("Upload canceled", "AbortError"));
+      }
+      emit();
+      if (job.view.status === "queued") void drain();
+    });
+  });
 }
 
-async function drain(pluginId: string): Promise<void> {
+export function enqueueUploads(options: QueuedUpload & { files: File[] }): void {
+  for (const file of options.files) void queueUpload(options, file).catch(() => {});
+  emit();
+  void drain();
+}
+
+export function uploadWithProgress(options: QueuedUpload & { file: File }): Promise<void> {
+  const result = queueUpload(options, options.file);
+  emit();
+  void drain();
+  return result;
+}
+
+async function drain(): Promise<void> {
   if (draining) return;
   draining = true;
   try {
     for (;;) {
-      const job = jobs.find((candidate) => candidate.status === "queued");
+      const job = jobs.find(({ view }) => view.direction === "upload" && view.status === "queued");
       if (job === undefined) break;
-      await runJob(pluginId, job);
+      await job.start?.();
     }
   } finally {
     draining = false;
-    emit();
   }
 }
 
-async function runJob(pluginId: string, job: InternalJob): Promise<void> {
-  const controller = new AbortController();
-  job.controller = controller;
-  job.status = "uploading";
-  job.uploaded = 0;
-  emit();
-  try {
-    await uploadFile({
-      pluginId,
-      mount: job.mount,
-      target: job.target,
-      file: job.file,
-      createOnly: job.createOnly,
-      staged: job.staged,
-      signal: controller.signal,
-      onProgress: (bytes) => {
-        job.uploaded += bytes;
-        emit();
-      },
-    });
-    job.uploaded = job.size;
-    job.status = "done";
-  } catch (error) {
-    if (controller.signal.aborted) {
-      job.status = "canceled";
-    } else {
-      job.status = "error";
-      job.error = errorMessage(error);
-    }
-  } finally {
-    job.controller = null;
-    emit();
+export function runDownload<T>(
+  details: Omit<TransferDetails, "direction" | "size">,
+  run: (progress: DownloadProgress) => Promise<T>,
+): Promise<T> {
+  return runJob(addJob({ ...details, direction: "download", size: null }), run);
+}
+
+export function pauseTransfer(id: string): void {
+  jobs.find(({ view }) => view.id === id)?.control?.pause();
+}
+
+export function resumeTransfer(id: string): void {
+  jobs.find(({ view }) => view.id === id)?.control?.resume();
+}
+
+export function cancelTransfer(id: string): void {
+  jobs.find(({ view }) => view.id === id)?.control?.cancel();
+}
+
+export function cancelAllTransfers(projectId?: string, direction: TransferView["direction"] = "upload"): void {
+  for (const { view, control } of jobs) {
+    if (view.projectId === projectId && view.direction === direction) control?.cancel();
   }
 }
 
-/** Cancel one upload: a queued job is dropped, a running one is aborted. */
-export function cancelUpload(id: string): void {
-  const job = jobs.find((candidate) => candidate.id === id);
-  if (job === undefined) return;
-  if (job.status === "queued") {
-    job.status = "canceled";
-    emit();
-    return;
-  }
-  job.controller?.abort();
-}
-
-/** Cancel every queued and running upload. */
-export function cancelAllUploads(projectId?: string): void {
-  for (const job of jobs) {
-    if (job.projectId !== projectId) continue;
-    if (job.status === "queued") job.status = "canceled";
-    else job.controller?.abort();
-  }
+export function clearFinishedTransfers(projectId?: string, direction: TransferView["direction"] = "upload"): void {
+  jobs = jobs.filter(({ view }) => view.projectId !== projectId || view.direction !== direction || isActive(view.status));
   emit();
 }
 
-/** Drop finished (done/error/canceled) rows, keeping queued and running ones. */
-export function clearFinishedUploads(projectId?: string): void {
-  const next = jobs.filter((job) => job.projectId !== projectId || isActive(job.status));
-  if (next.length === jobs.length) return;
-  jobs = next;
-  emit();
-}
-
-/** Test hook: wipe the queue. Subscriptions are left alone. */
 export function resetUploadStore(): void {
   jobs = [];
   draining = false;
-  seq = 0;
+  sequence = 0;
   emit();
 }

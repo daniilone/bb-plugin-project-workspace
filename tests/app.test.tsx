@@ -25,6 +25,17 @@ import { getDirtyDraft, setDirtyDraft } from "../components/draft-store";
 import { markMountConnected, setMountCwd } from "../components/session-store";
 import { rememberWorkspaceFolder } from "../components/workspace-state";
 
+async function openFileSubmenu(name: string) {
+  const trigger = await screen.findByRole("menuitem", { name });
+  fireEvent.keyDown(trigger, { key: "ArrowRight" });
+}
+
+function openTransferStatus(label: "Upload Status" | "Download Status") {
+  const details = screen.getByText(label).closest("details")!;
+  if (!details.open) fireEvent.click(details.querySelector("summary")!);
+  return within(details);
+}
+
 describe("Project Workspace Git working files", () => {
   const modified = "site/docs/modified.txt";
   const staged = "site/docs/staged.txt";
@@ -110,7 +121,7 @@ describe("Project Workspace Git working files", () => {
     const uploadRequests = () => fetchMock.mock.calls.flatMap(([url, init]) => {
       const request = new URL(url, "https://bb.test");
       const params = request.searchParams;
-      if (!request.pathname.endsWith("/upload") || params.has("discard")) return [];
+      if (!request.pathname.endsWith("/upload") || (params.has("discard") || params.has("commit"))) return [];
       return [{
         method: init?.method, mount: params.get("mount"), path: params.get("path"),
         offset: params.get("offset"), createOnly: params.get("createOnly"), keepExisting: params.get("keepExisting"),
@@ -171,7 +182,7 @@ describe("Project Workspace Git working files", () => {
   };
   const checkbox = (region: string, path: string) =>
     within(screen.getByRole("region", { name: region })).getByRole<HTMLInputElement>("checkbox", { name: `Select ${path} for upload` });
-  const uploadStatus = async () => within((await screen.findByText("Upload Status")).closest("details")!);
+  const uploadStatus = () => openTransferStatus("Upload Status");
 
   it("opens the selected checkout's working file with its mapped server path and keeps the BB diff link", async () => {
     const { slot, chooseCheckout, readCheckout, readServer } = renderGitWorkspace();
@@ -240,10 +251,10 @@ describe("Project Workspace Git working files", () => {
 
       const second = await requestReplacement();
       fireEvent.click(second.getByRole("button", { name: "Replace file" }));
-      expect(await (await uploadStatus()).findByText("Done")).toBeTruthy();
+      expect(await uploadStatus().findByText("Done")).toBeTruthy();
       expect(uploadRequests()).toEqual([{
         method: "POST", mount: "prod", path: "deploy/live/docs/modified.txt", offset: "0",
-        createOnly: null, keepExisting: null, final: "true", staging: expect.any(String),
+        createOnly: null, keepExisting: null, final: null, staging: expect.any(String),
         bytes: Buffer.from(workingText),
       }]);
     } finally {
@@ -273,20 +284,20 @@ describe("Project Workspace Git working files", () => {
       expect(uploadRequests()).toEqual([]);
 
       fireEvent.click(dialog.getByRole("button", { name: "Replace files" }));
-      const status = await uploadStatus();
+      const status = uploadStatus();
       await waitFor(() => expect(status.getAllByText("Done")).toHaveLength(3));
       expect(uploadRequests()).toEqual(expect.arrayContaining([
         {
           method: "POST", mount: "prod", path: "deploy/live/docs/modified.txt", offset: "0",
-          createOnly: null, keepExisting: null, final: "true", staging: expect.any(String), bytes: Buffer.from(workingText),
+          createOnly: null, keepExisting: null, final: null, staging: expect.any(String), bytes: Buffer.from(workingText),
         },
         {
           method: "POST", mount: "prod", path: "deploy/live/docs/staged.txt", offset: "0",
-          createOnly: null, keepExisting: null, final: "true", staging: expect.any(String), bytes: Buffer.from(workingText),
+          createOnly: null, keepExisting: null, final: null, staging: expect.any(String), bytes: Buffer.from(workingText),
         },
         {
           method: "POST", mount: "prod", path: "deploy/live/assets/new.txt", offset: "0",
-          createOnly: "true", keepExisting: "true", final: "true", staging: expect.any(String), bytes: untrackedBytes,
+          createOnly: "true", keepExisting: "true", final: null, staging: expect.any(String), bytes: untrackedBytes,
         },
       ]));
       expect(uploadRequests()).toHaveLength(3);
@@ -309,7 +320,7 @@ describe("Project Workspace Git working files", () => {
           expect(uploadRequests()).toEqual([]);
           fireEvent.click(dialog.getByRole("button", { name: "Replace file" }));
         }
-        expect(await (await uploadStatus()).findByText("Done")).toBeTruthy();
+        expect(await uploadStatus().findByText("Done")).toBeTruthy();
         expect(listServer).toHaveBeenCalledWith({ mount: "prod", path: fallbackParent });
         expect(readServer).toHaveBeenCalledWith({ mount: "prod", path: fallbackPath, maxBytes: 1 });
         expect(uploadRequests()).toEqual([expect.objectContaining({
@@ -341,7 +352,7 @@ describe("Project Workspace Git working files", () => {
       await chooseCheckout();
       const menu = await openMenu("Untracked", untracked);
       fireEvent.click(menu.getByRole("menuitem", { name: "Upload to server" }));
-      const status = await uploadStatus();
+      const status = uploadStatus();
       expect(await status.findByText("Server write denied")).toBeTruthy();
       expect(status.getByText("Failed")).toBeTruthy();
       expect(screen.getByRole("region", { name: "Untracked" })).toBeTruthy();
@@ -397,7 +408,7 @@ describe("Project Workspace checkout and repository selection", () => {
   const selected = (scope: ReturnType<typeof within>, label: string) =>
     (scope.getByRole("combobox", { name: label }) as HTMLSelectElement).selectedOptions[0]?.textContent;
 
-  function renderWorkspace({ localRoot = "", remoteRoot = "deploy", delayRoot = false, failProjectRead = false } = {}) {
+  function renderWorkspace({ localRoot = "", remoteRoot = "deploy", delayRoot = false, failProjectRead = false, hybrid = false } = {}) {
     const listEnvironments = vi.fn<Sdk["environments"]["list"]>(async ({ projectId: id }) => id === projectId ? [worktree] : []);
     const repos = vi.fn<Sdk["environments"]["experimental_repos"]>(async () => nestedRepos);
     const directoryEntries = new Map([
@@ -467,7 +478,12 @@ describe("Project Workspace checkout and repository selection", () => {
     const tree = vi.fn((_destination: GitDestination) => [{ path: file, status: "modified" as const }]);
     const listServer = vi.fn(({ path }: { mount: string; path: string }) => ({
       path, truncated: false,
-      entries: path === "" || path === "."
+      entries: hybrid && path === "deploy" ? [{ name: "src", kind: "dir" as const, size: 0, mtimeMs: null, mode: null }]
+        : hybrid && path === "deploy/src" ? [
+          { name: "app.ts", kind: "file" as const, size: 20, mtimeMs: null, mode: null },
+          { name: "remote-only.txt", kind: "file" as const, size: 5, mtimeMs: null, mode: null },
+        ]
+        : path === "" || path === "."
         ? [{ name: "incoming", kind: "dir" as const, size: 0, mtimeMs: null, mode: null }]
         : path === "incoming" ? [{ name: "server-only.txt", kind: "file" as const, size: 1, mtimeMs: null, mode: null }] : [],
     }));
@@ -476,13 +492,15 @@ describe("Project Workspace checkout and repository selection", () => {
     }));
     const readServer = vi.fn(({ path }: { mount: string; path: string }) =>
       ({ path, content: serverText, size: Buffer.byteLength(serverText), mtimeMs: null, isBinary: false }));
+    let workspace = {
+      mount: "prod", activeMapping: "deployment",
+      mappings: [{ id: "deployment", name: "Deployment", localRoot, remoteRoot }],
+    };
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
       const request = new URL(url, "https://bb.test");
       if (request.pathname.endsWith("/project-workspace")) {
-        return Response.json({ workspace: {
-          mount: "prod", activeMapping: "deployment",
-          mappings: [{ id: "deployment", name: "Deployment", localRoot, remoteRoot }],
-        } });
+        if (init?.method === "POST") workspace = JSON.parse(String(init.body));
+        return Response.json({ workspace });
       }
       if (request.pathname.endsWith("/upload") && init?.method === "POST") return Response.json({});
       if (request.pathname.endsWith("/download")) {
@@ -544,7 +562,7 @@ describe("Project Workspace checkout and repository selection", () => {
     };
     const uploads = () => fetchMock.mock.calls.flatMap(([url, init]) => {
       const request = new URL(url, "https://bb.test");
-      if (!request.pathname.endsWith("/upload") || request.searchParams.has("discard")) return [];
+      if (!request.pathname.endsWith("/upload") || (request.searchParams.has("discard") || request.searchParams.has("commit"))) return [];
       return [{ mount: request.searchParams.get("mount"), path: request.searchParams.get("path"),
         content: Buffer.from(JSON.parse(String(init?.body)).data, "base64").toString() }];
     });
@@ -556,6 +574,159 @@ describe("Project Workspace checkout and repository selection", () => {
     return { slot, switchTab, directory, listEnvironments, repos, snapshot, tree, branchAction, listServer, read, write, readServer,
       contents, sha256, uploads, downloads, revision, releaseRoot };
   }
+
+  it("replaces a single-click preview and keeps double-clicked or edited files open", async () => {
+    const { slot, switchTab } = renderWorkspace();
+    try {
+      await choose(git(), "Checkout", /Feature worktree/);
+      await git().findByText("feature-branch");
+      switchTab("Files");
+      const editor = within(screen.getByRole("region", { name: "File editor" }));
+      expect(editor.getByText("No file open")).toBeTruthy();
+
+      const other = await local().findByRole("button", { name: "worktree-only.txt" });
+      fireEvent.click(await local().findByRole("button", { name: "Expand src" }));
+      const appFile = await local().findByRole("button", { name: "app.ts" });
+      const tab = (name: string) => editor.getByRole("tab", { name: (label) => label === name || label === name + " Unsaved changes" });
+      fireEvent.click(other, { ctrlKey: true });
+      expect(editor.getByText("No file open")).toBeTruthy();
+      fireEvent.click(other);
+      expect(tab("worktree-only.txt").getAttribute("data-preview")).toBe("true");
+      fireEvent.click(appFile);
+      expect(editor.queryByRole("tab", { name: "worktree-only.txt" })).toBeNull();
+      expect(tab("app.ts").getAttribute("data-preview")).toBe("true");
+
+      fireEvent.doubleClick(appFile);
+      expect(tab("app.ts").hasAttribute("data-preview")).toBe(false);
+      fireEvent.click(other);
+      expect(tab("app.ts")).toBeTruthy();
+      expect(tab("worktree-only.txt").getAttribute("data-preview")).toBe("true");
+
+      fireEvent.click(editor.getByRole("button", { name: "Close app.ts" }));
+      fireEvent.click(appFile);
+      const content = await editor.findByLabelText("Edit local src/app.ts");
+      const view = EditorView.findFromDOM(content)!;
+      const unsaved = "export const mode = 'unsaved';";
+      act(() => {
+        view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: unsaved } });
+        fireEvent.click(other);
+      });
+      expect(tab("app.ts").hasAttribute("data-preview")).toBe(false);
+      expect(within(tab("app.ts")).getByLabelText("Unsaved changes")).toBeTruthy();
+      expect(tab("worktree-only.txt").getAttribute("aria-selected")).toBe("true");
+      fireEvent.click(tab("app.ts"));
+      expect(view.state.doc.toString()).toBe(unsaved);
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("merges mapped files in Hybrid and keeps editor views and path actions side-specific", async () => {
+    const { slot, switchTab } = renderWorkspace({ hybrid: true });
+    try {
+      await choose(git(), "Checkout", /Feature worktree/);
+      await git().findByText("feature-branch");
+      switchTab("Files");
+      const modes = within(screen.getByRole("group", { name: "File browser" }));
+      fireEvent.click(modes.getByRole("button", { name: "Hybrid" }));
+      const hybrid = within(screen.getByRole("region", { name: "Hybrid files" }));
+      const localOnly = await hybrid.findByRole("button", { name: "worktree-only.txt" });
+      const localOnlyRow = localOnly.closest("li");
+      expect(localOnlyRow?.dataset.presence).toBe("local");
+      fireEvent.click(localOnly);
+      expect(localOnlyRow?.style.getPropertyValue("--file-row-hover-stripes")).toContain("repeating-linear-gradient(135deg,");
+      expect(localOnlyRow?.style.getPropertyValue("--file-row-hover-stripes")).toContain("0 5px");
+      expect(localOnlyRow?.style.getPropertyValue("--file-row-hover-stripes")).toContain("var(--accent)");
+      expect(localOnlyRow?.style.getPropertyValue("--file-row-stripes")).toContain("repeating-linear-gradient(135deg,");
+      expect(localOnlyRow?.style.getPropertyValue("--file-row-stripes")).toContain("5px 10px");
+      expect(localOnlyRow?.style.getPropertyValue("--file-row-stripes")).toContain("var(--color-blue-500) 15%");
+      expect(localOnlyRow?.style.getPropertyValue("--file-row-selected-hover-stripes")).toContain("var(--color-blue-500) 20%");
+      expect(localOnlyRow?.classList.contains("hover:bg-transparent")).toBe(true);
+      expect(localOnlyRow?.classList.contains("data-[selected=true]:bg-transparent")).toBe(true);
+      fireEvent.doubleClick(await hybrid.findByRole("button", { name: "src" }));
+      const common = await hybrid.findByRole("button", { name: "app.ts" });
+      expect(hybrid.getByRole("button", { name: "Collapse src" })).toBeTruthy();
+      expect(hybrid.getByRole("button", { name: "worktree-only.txt" })).toBeTruthy();
+      expect(hybrid.queryByRole("button", { name: "incoming" })).toBeNull();
+      expect(hybrid.getByRole("button", { name: "Mapping root" }).getAttribute("aria-current")).toBe("location");
+      expect(common.closest("li")?.dataset.presence).toBe("both");
+      expect((await hybrid.findByRole("button", { name: "remote-only.txt" })).closest("li")?.dataset.presence).toBe("server");
+      fireEvent.click(common);
+      expect(screen.getByRole("tab", { name: "app.ts" }).getAttribute("data-preview")).toBe("true");
+      expect(screen.queryByRole("tab", { name: "worktree-only.txt" })).toBeNull();
+      fireEvent.doubleClick(common);
+      expect(screen.getByRole("tab", { name: "app.ts" }).hasAttribute("data-preview")).toBe(false);
+      const editor = within(await screen.findByRole("tabpanel", { name: "src/app.ts" }));
+      expect(editor.getByRole("button", { name: "Differences" }).getAttribute("aria-pressed")).toBe("true");
+      const separator = screen.getByRole("separator", { name: "Resize file navigator" });
+      fireEvent.keyDown(separator, { key: "ArrowRight" });
+      expect(separator.getAttribute("aria-valuenow")).toBe("40");
+
+      fireEvent.contextMenu(common);
+      await openFileSubmenu("Local");
+      await openFileSubmenu("Copy path");
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Copy mapping-relative path" }));
+      expect(copyToClipboardMock).toHaveBeenLastCalledWith({ text: "src/app.ts" });
+      fireEvent.contextMenu(common);
+      await openFileSubmenu("Server");
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Edit server file" }));
+      expect(editor.getByRole("button", { name: "Server" }).getAttribute("aria-pressed")).toBe("true");
+      expect(modes.getByRole("button", { name: "Hybrid" }).getAttribute("aria-pressed")).toBe("true");
+
+      fireEvent.click(modes.getByRole("button", { name: "Local" }));
+      const localPath = within(local().getByRole("navigation", { name: "Local path" }));
+      expect(localPath.getAllByRole("button")[0]).toBe(localPath.getByRole("button", { name: "Choose local path" }));
+      fireEvent.click(await local().findByRole("button", { name: "Expand src" }));
+      fireEvent.doubleClick(await local().findByRole("button", { name: "app.ts" }));
+      expect(editor.getByRole("button", { name: "Local" }).getAttribute("aria-pressed")).toBe("true");
+      fireEvent.click(modes.getByRole("button", { name: "Server" }));
+      const serverPath = within(server().getByRole("navigation", { name: "Server path" }));
+      expect(serverPath.getAllByRole("button")[0]).toBe(serverPath.getByRole("button", { name: "Edit path" }));
+      await goToFolder(server(), "server", "/deploy/src");
+      fireEvent.click(await server().findByRole("button", { name: "remote-only.txt" }));
+      const remoteTab = screen.getByRole("tab", { name: "remote-only.txt" });
+      expect(remoteTab.getAttribute("data-preview")).toBe("true");
+      expect(within(await screen.findByRole("tabpanel", { name: "src/remote-only.txt" })).getByRole("button", { name: "Server" }).getAttribute("aria-pressed")).toBe("true");
+      fireEvent.doubleClick(await server().findByRole("button", { name: "app.ts" }));
+      expect(editor.getByRole("button", { name: "Server" }).getAttribute("aria-pressed")).toBe("true");
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("keeps Go inside the hybrid mapping and disables Hybrid after deleting the last mapping", async () => {
+    const { slot, switchTab } = renderWorkspace({ hybrid: true });
+    try {
+      await choose(git(), "Checkout", /Feature worktree/);
+      await git().findByText("feature-branch");
+      switchTab("Files");
+      const mode = within(screen.getByRole("group", { name: "File browser" })).getByRole<HTMLButtonElement>("button", { name: "Hybrid" });
+      fireEvent.click(mode);
+      const hybrid = within(await screen.findByRole("region", { name: "Hybrid files" }));
+      const path = within(hybrid.getByRole("navigation", { name: "Hybrid path" }));
+      expect(path.getAllByRole("button")[0]).toBe(path.getByRole("button", { name: "Choose mapped path" }));
+      fireEvent.click(path.getByRole("button", { name: "Choose mapped path" }));
+      const picker = within(await screen.findByRole("dialog", { name: "Go to mapped folder" }));
+      fireEvent.change(picker.getByRole("textbox", { name: "Go to path" }), { target: { value: "../outside" } });
+      fireEvent.click(picker.getByRole("button", { name: "Go" }));
+      expect(await picker.findByRole("alert")).toBeTruthy();
+      fireEvent.click(await picker.findByRole("button", { name: "src" }));
+      fireEvent.click(picker.getByRole("button", { name: "Go" }));
+      expect(await hybrid.findByRole("button", { name: "app.ts" })).toBeTruthy();
+      fireEvent.click(path.getByRole("button", { name: "Go to parent folder" }));
+      expect(path.queryByRole("button", { name: "Go to parent folder" })).toBeNull();
+
+      fireEvent.click(screen.getByTitle("Connection, mapping and comparison"));
+      fireEvent.click(screen.getByRole("button", { name: "Delete mapping" }));
+      const confirmation = within(await screen.findByRole("dialog", { name: "Delete folder mapping?" }));
+      fireEvent.click(confirmation.getByRole("button", { name: "Delete mapping" }));
+      await waitFor(() => expect(mode.disabled).toBe(true));
+      expect(screen.queryByRole("region", { name: "Hybrid files" })).toBeNull();
+      expect(await local().findByRole("button", { name: "worktree-only.txt" })).toBeTruthy();
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
 
   it("requires an explicit checkout choice when project sources fail to load", async () => {
     const { slot, snapshot } = renderWorkspace({ failProjectRead: true });
@@ -780,8 +951,9 @@ describe("Project Workspace checkout and repository selection", () => {
         const dialogElement = await screen.findByRole("tabpanel", { name: file });
         const dialog = within(dialogElement);
         const button = (name: string) => dialog.getByRole<HTMLButtonElement>("button", { name });
-        expect(button(serverPath === undefined ? "Local" : "Differences").getAttribute("aria-pressed")).toBe("true");
+        expect(button(tab === "Git" && serverPath !== undefined ? "Differences" : "Local").getAttribute("aria-pressed")).toBe("true");
         if (serverPath !== undefined) {
+          if (tab === "Files") fireEvent.click(button("Differences"));
           expect(dialog.getByText("prod:/" + serverPath)).toBeTruthy();
           const differences = await dialog.findByTestId("bb-diff");
           expect(differences.getAttribute("data-view")).toBe("split");
@@ -791,7 +963,7 @@ describe("Project Workspace checkout and repository selection", () => {
           expect((await dialog.findByLabelText(`Edit server ${file}`)).textContent).toContain(serverText.trim());
           expect(readServer).toHaveBeenCalledWith({ mount: "prod", path: serverPath });
         } else {
-          for (const name of ["Differences", "Server", "Upload to server", "Download to project"]) {
+          for (const name of ["Differences", "Server", "Upload to server", "Download to local"]) {
             expect(dialog.queryByRole("button", { name })).toBeNull();
           }
         }
@@ -824,9 +996,9 @@ describe("Project Workspace checkout and repository selection", () => {
           fireEvent.click(uploadConfirm.getByRole("button", { name: "Replace file" }));
           await waitFor(() => expect(uploads().slice(previousUploads)).toEqual([{ mount: "prod", path: serverPath, content: edited }]));
 
-          await waitFor(() => expect(button("Download to project").disabled).toBe(false));
+          await waitFor(() => expect(button("Download to local").disabled).toBe(false));
           const writesBeforeDownload = write.mock.calls.length;
-          fireEvent.click(button("Download to project"));
+          fireEvent.click(button("Download to local"));
           const downloadConfirm = within(await screen.findByRole("dialog", { name: "Replace local file?" }));
           expect(downloads()).toHaveLength(previousDownloads);
           expect(write).toHaveBeenCalledTimes(writesBeforeDownload);
@@ -2449,7 +2621,9 @@ describe("SSH FS browser", () => {
     // Right-clicking a file opens the create menu; the file's parent dir is
     // the current directory (root), so the description shows "/".
     fireEvent.contextMenu(screen.getByRole("button", { name: "a.txt" }));
+    await openFileSubmenu("Create");
     await screen.findByRole("menuitem", { name: "New file" });
+    await openFileSubmenu("Create");
     fireEvent.click(screen.getByRole("menuitem", { name: "New file" }));
     expect(await screen.findByText("In /")).toBeTruthy();
     // Entering a name creates the file in the right-clicked folder's parent
@@ -2462,7 +2636,9 @@ describe("SSH FS browser", () => {
 
     // Right-clicking a folder creates inside that folder, not cwd.
     fireEvent.contextMenu(screen.getByRole("button", { name: "docs" }));
+    await openFileSubmenu("Create");
     await screen.findByRole("menuitem", { name: "New folder" });
+    await openFileSubmenu("Create");
     fireEvent.click(screen.getByRole("menuitem", { name: "New folder" }));
     expect(await screen.findByText("In docs")).toBeTruthy();
     fireEvent.change(screen.getByRole("textbox", { name: "New folder" }), {
@@ -2475,6 +2651,8 @@ describe("SSH FS browser", () => {
 
   it("downloads a file or folder from the context menu after confirmation", async () => {
     saveFileMock.mockClear();
+    const fetchDownload = vi.fn(async (_url: string) => new Response("download contents"));
+    vi.stubGlobal("fetch", fetchDownload);
     const stubs = {
       configs_list: () => ({ configs: [{ ...PROD_VIEW, connected: true }] }),
       configs_save: neverCalled,
@@ -2518,6 +2696,7 @@ describe("SSH FS browser", () => {
 
     // A file asks for confirmation before the download starts.
     fireEvent.contextMenu(screen.getByRole("button", { name: "a.txt" }));
+    await openFileSubmenu("Deployment");
     fireEvent.click(await screen.findByRole("menuitem", { name: "Download file" }));
     expect(await screen.findByText("Download a.txt?")).toBeTruthy();
     expect(saveFileMock).not.toHaveBeenCalled();
@@ -2525,26 +2704,45 @@ describe("SSH FS browser", () => {
     await waitFor(() => expect(saveFileMock).toHaveBeenCalledTimes(1));
     expect(saveFileMock).toHaveBeenCalledWith({
       fileName: "a.txt",
-      url: expect.stringContaining(
-        "/api/v1/plugins/project-workspace/http/download?mount=prod&path=a.txt",
-      ),
+      blob: expect.any(Blob),
     });
+
+    expect(fetchDownload.mock.calls[0]?.[0]).toContain("/download?mount=prod&path=a.txt");
 
     // A folder is offered as a ZIP download.
     fireEvent.contextMenu(screen.getByRole("button", { name: "docs" }));
+    await openFileSubmenu("Deployment");
     fireEvent.click(await screen.findByRole("menuitem", { name: "Download folder" }));
     expect(await screen.findByText("Download docs?")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Download" }));
     await waitFor(() => expect(saveFileMock).toHaveBeenCalledTimes(2));
     expect(saveFileMock).toHaveBeenLastCalledWith({
       fileName: "docs.zip",
-      url: expect.stringContaining("mount=prod&path=docs"),
+      blob: expect.any(Blob),
     });
+
+    expect(fetchDownload.mock.calls[1]?.[0]).toContain("/download?mount=prod&path=docs");
 
     fireEvent.click(screen.getByRole("button", { name: "Actions for a.txt" }));
     const actions = await screen.findByRole("dialog", { name: "a.txt" });
     fireEvent.click(within(actions).getByRole("button", { name: "Download file" }));
     expect(await screen.findByText("Download a.txt?")).toBeTruthy();
+    expect(saveFileMock).toHaveBeenCalledTimes(2);
+    const cancelStream = vi.fn();
+    fetchDownload.mockResolvedValueOnce(new Response(new ReadableStream({
+      start(stream) { stream.enqueue(Uint8Array.of(1)); },
+      cancel: cancelStream,
+    }), { headers: { "content-length": "2" } }));
+    fireEvent.click(screen.getByRole("button", { name: "Download" }));
+    const downloadStatus = openTransferStatus("Download Status");
+    const pause = await downloadStatus.findByRole("button", { name: "Pause download of a.txt" });
+    await waitFor(() => expect(downloadStatus.getAllByRole("progressbar", { name: "Download progress for a.txt" })
+      .some((bar) => bar.getAttribute("aria-valuenow") === "50")).toBe(true));
+    fireEvent.click(pause);
+    expect(await downloadStatus.findByRole("button", { name: "Resume download of a.txt" })).toBeTruthy();
+    fireEvent.click(downloadStatus.getByRole("button", { name: "Cancel download of a.txt" }));
+    expect(await downloadStatus.findByText("Canceled")).toBeTruthy();
+    expect(cancelStream).toHaveBeenCalledTimes(1);
     expect(saveFileMock).toHaveBeenCalledTimes(2);
     slot.lifecycle.unmount();
   });
@@ -2610,6 +2808,7 @@ describe("SSH FS browser", () => {
 
     // Pick two files while right-clicking the docs folder: both upload into it.
     fireEvent.contextMenu(screen.getByRole("button", { name: "docs" }));
+    await openFileSubmenu("Deployment");
     fireEvent.click(await screen.findByRole("menuitem", { name: "Upload file" }));
     const fileInput = slot.container.querySelector<HTMLInputElement>(
       'input[aria-label="Choose files to upload"]',
@@ -2619,16 +2818,19 @@ describe("SSH FS browser", () => {
       target: { files: [fakeFile("a.txt", "hello"), fakeFile("b.txt", "world!")] },
     });
 
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
     const urls = fetchMock.mock.calls.map((call) => String(call[0]));
     expect(urls.some((url) => url.includes("path=docs%2Fa.txt"))).toBe(true);
     expect(urls.some((url) => url.includes("path=docs%2Fb.txt"))).toBe(true);
 
-    // The left sidebar lists both uploads and settles to Done.
-    expect(await screen.findByText("Upload Status")).toBeTruthy();
-    expect(await screen.findByText("a.txt")).toBeTruthy();
-    expect(await screen.findByText("b.txt")).toBeTruthy();
-    await waitFor(() => expect(screen.getAllByText("Done").length).toBe(2));
+    // Progress updates keep the details closed until the user opens the panel.
+    const details = screen.getByText("Upload Status").closest("details")!;
+    expect(details.open).toBe(false);
+    const status = openTransferStatus("Upload Status");
+    expect(await status.findByText("a.txt")).toBeTruthy();
+    expect(await status.findByText("b.txt")).toBeTruthy();
+    await waitFor(() => expect(status.getAllByText("Done")).toHaveLength(2));
+    expect(details.open).toBe(true);
 
     // The listing refreshes after the uploads finish.
     await waitFor(() =>
@@ -2645,13 +2847,9 @@ describe("SSH FS browser", () => {
   });
 
   it("cancels a running upload from the Upload Status section", async () => {
-    const fetchMock = vi.fn(
-      (_url: string, init: RequestInit) =>
-        new Promise((_resolve, reject) => {
-          init.signal?.addEventListener("abort", () =>
-            reject(new DOMException("aborted", "AbortError")),
-          );
-        }),
+    const chunk = Promise.withResolvers<Response>();
+    const fetchMock = vi.fn((url: string) =>
+      url.includes("discard=true") ? Promise.resolve(Response.json({})) : chunk.promise,
     );
     vi.stubGlobal("fetch", fetchMock);
     const stubs = {
@@ -2701,6 +2899,7 @@ describe("SSH FS browser", () => {
     await slot.findByText("docs");
 
     fireEvent.contextMenu(screen.getByRole("button", { name: "docs" }));
+    await openFileSubmenu("Deployment");
     fireEvent.click(await screen.findByRole("menuitem", { name: "Upload file" }));
     const fileInput = slot.container.querySelector<HTMLInputElement>(
       'input[aria-label="Choose files to upload"]',
@@ -2708,11 +2907,18 @@ describe("SSH FS browser", () => {
     fireEvent.change(fileInput!, { target: { files: [file] } });
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    const cancelButton = await screen.findByRole("button", {
-      name: "Cancel upload of big.bin",
-    });
+    const details = screen.getByText("Upload Status").closest("details")!;
+    expect(details.open).toBe(false);
+    const status = openTransferStatus("Upload Status");
+    const cancelButton = await status.findByRole("button", { name: "Cancel upload of big.bin" });
     fireEvent.click(cancelButton);
-    expect(await screen.findByText("Canceled")).toBeTruthy();
+    expect(await screen.findByText("Canceling…")).toBeTruthy();
+    chunk.resolve(Response.json({}));
+    expect(await status.findByText("Canceled")).toBeTruthy();
+    expect(details.open).toBe(true);
+    const summary = details.querySelector("summary")!;
+    fireEvent.keyDown(summary, { key: "Escape" });
+    expect(details.open).toBe(false);
     slot.lifecycle.unmount();
   });
 
@@ -2826,7 +3032,9 @@ describe("SSH FS browser", () => {
 
     // Right-click the folder, choose New file, and verify it lands inside docs/.
     fireEvent.contextMenu(screen.getByRole("button", { name: "docs" }));
+    await openFileSubmenu("Create");
     await screen.findByRole("menuitem", { name: "New file" });
+    await openFileSubmenu("Create");
     fireEvent.click(screen.getByRole("menuitem", { name: "New file" }));
     expect(await screen.findByText("In docs")).toBeTruthy();
     fireEvent.change(screen.getByRole("textbox", { name: "New file" }), {
@@ -2889,7 +3097,9 @@ describe("SSH FS browser", () => {
     const lists = screen.getAllByRole("list");
     const list = lists.find((el) => (el as HTMLElement).className.includes("divide-y"))!;
     fireEvent.contextMenu(list);
+    await openFileSubmenu("Create");
     await screen.findByRole("menuitem", { name: "New file" });
+    await openFileSubmenu("Create");
     fireEvent.click(screen.getByRole("menuitem", { name: "New file" }));
     expect(await screen.findByText("In /")).toBeTruthy();
     fireEvent.change(screen.getByRole("textbox", { name: "New file" }), {
@@ -2965,7 +3175,9 @@ describe("SSH FS browser", () => {
     // invalidate(), which must clear the children cache so the expanded
     // folder's children reload instead of staying in "Loading".
     fireEvent.contextMenu(screen.getByRole("button", { name: "docs" }));
+    await openFileSubmenu("Create");
     await screen.findByRole("menuitem", { name: "New file" });
+    await openFileSubmenu("Create");
     fireEvent.click(screen.getByRole("menuitem", { name: "New file" }));
     fireEvent.change(screen.getByRole("textbox", { name: "New file" }), {
       target: { value: "newfile.txt" },
@@ -3033,7 +3245,9 @@ describe("SSH FS browser", () => {
     await screen.findByText("Empty");
 
     fireEvent.contextMenu(screen.getByRole("button", { name: "docs" }));
+    await openFileSubmenu("Create");
     await screen.findByRole("menuitem", { name: "New file" });
+    await openFileSubmenu("Create");
     fireEvent.click(screen.getByRole("menuitem", { name: "New file" }));
     expect(await screen.findByText("In docs")).toBeTruthy();
     fireEvent.change(screen.getByRole("textbox", { name: "New file" }), {
@@ -3095,7 +3309,9 @@ describe("SSH FS browser", () => {
     // The folder's children are not loaded yet: the duplicate check must list
     // the target folder instead of trusting the (unrelated) cwd listing.
     fireEvent.contextMenu(screen.getByRole("button", { name: "docs" }));
+    await openFileSubmenu("Create");
     await screen.findByRole("menuitem", { name: "New file" });
+    await openFileSubmenu("Create");
     fireEvent.click(screen.getByRole("menuitem", { name: "New file" }));
     expect(await screen.findByText("In docs")).toBeTruthy();
     fireEvent.change(screen.getByRole("textbox", { name: "New file" }), {
@@ -3351,19 +3567,17 @@ describe("SSH FS browser", () => {
     );
     await slot.findByText("docs");
 
-    // No separator lines: the menu is a single uninterrupted stack of items.
+    // Copy full and mount-relative paths from the path submenu.
     fireEvent.contextMenu(screen.getByRole("button", { name: "docs" }));
-    await screen.findByRole("menuitem", { name: "Copy Relative Path" });
-    expect(screen.queryByRole("separator")).toBeNull();
-
-    fireEvent.click(screen.getByRole("menuitem", { name: "Copy Relative Path" }));
+    await openFileSubmenu("Copy path");
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy mount-relative path" }));
     await waitFor(() =>
       expect(copyToClipboardMock).toHaveBeenLastCalledWith({ text: "docs" }),
     );
 
     fireEvent.contextMenu(screen.getByRole("button", { name: "docs" }));
-    await screen.findByRole("menuitem", { name: "Copy Path" });
-    fireEvent.click(screen.getByRole("menuitem", { name: "Copy Path" }));
+    await openFileSubmenu("Copy path");
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy full path" }));
     await waitFor(() =>
       expect(copyToClipboardMock).toHaveBeenLastCalledWith({ text: "/srv/app/docs" }),
     );

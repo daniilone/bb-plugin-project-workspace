@@ -3,7 +3,7 @@
 // menu with the create tools (new file / new folder), uploads, and downloads.
 // Uploads hand off to the shared upload store; their progress lives in the
 // left sidebar's "Upload Status" section.
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ChangeEvent, type ReactNode, type RefObject } from "react";
 import {
   experimental_copyToClipboard,
   experimental_saveFile,
@@ -18,7 +18,6 @@ import { Button } from "@/components/ui/button";
 import {
   ContextMenu,
   ContextMenuContent,
-  ContextMenuItem,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -28,17 +27,19 @@ import { cn } from "@/lib/utils";
 import { ConfirmDialog } from "./confirm-dialog";
 import { clearDirtyDraft, getDirtyDraft } from "./draft-store";
 import { EmptyState, LoadingState } from "./empty-state";
+import { collectDownload, openDownload, trackZipFile } from "./download";
 import { copyRemoteToLocal, downloadUrl, lookupLocalDirectory, type LocalFolderHandle } from "./local-files";
 import { FolderPathDialog } from "./folder-path-dialog";
 import { focusFileTree, navigateFileTree, revealTreeRow, useFileTreeRefreshShortcut } from "./file-tree-keyboard";
-import { FileTreeIcon, fileTreeColumns, fileTreeName, fileTreeRowStyle, fileTreeSlot } from "./file-tree-layout";
+import { FileMenuItems, type FileAction, type FileMenuGroup } from "./file-menu";
+import { fileRowSurface, fileRowTint, FileTreeIcon, fileTreeColumns, fileTreeName, fileTreeRowStyle, fileTreeSlot } from "./file-tree-layout";
 import { createFileNameSearch, FileNameSearch, fileNamePattern, highlightFileName } from "./file-name-search";
 import { ComparisonDot } from "./comparison-dot";
 import { FileTypeIcon, PhpFileTypeIcon } from "./file-type-icon";
 import { isPhpFile, PHP_ICON_READ_BYTES } from "./php-file-kind";
 import { comparisonLabels, isExcluded, matchMapping, type ComparisonStatus, type VisibleComparisonEntry } from "./compare-files";
-import { mappingPath } from "./project-folders";
-import { enqueueUploads, getUploads, isActive, subscribeUploads } from "./upload-store";
+import { mappingPath, mappingRelative } from "./project-folders";
+import { enqueueUploads, getUploads, isActive, runDownload, subscribeUploads } from "./upload-store";
 import { absoluteRemotePath, errorMessage, formatBytes, formatMtime, formatTerminalTarget, joinRel, parentRel, parsePathInput, segmentsRel } from "./utils";
 
 function RemotePhpIcon({ entry, path, readSource }: {
@@ -117,15 +118,17 @@ function NameDialog({
   );
 }
 
-type RemoteSelection = { entry: FsEntry; path: string };
+export type RemoteSelection = { entry: FsEntry; path: string };
 
+export type RemoteFileActions = (entry: RemoteSelection | null, items: RemoteSelection[], directory?: string) => FileMenuGroup[];
 type BrowserDialog =
-  | { kind: "file" }
-  | { kind: "folder" }
+  | { kind: "file" | "folder"; parent: string }
   | { kind: "rename"; entry: FsEntry; path: string };
 
 export function RemoteBrowser({
   treeRef,
+  actionRef,
+  onFilesChanged,
   switchTree,
   config,
   confirmDelete = true,
@@ -134,13 +137,14 @@ export function RemoteBrowser({
   localDirectory,
   mappedLocalRoot,
   onLocalCopy,
+  onDownloadToLocal,
+  onUploadFromLocal,
   mappings = [],
   statuses,
   onCheckStatuses,
   onVisibleEntries,
   comparisonRuleSaving,
   onSetComparisonExcluded,
-  onCompare,
   projectId,
   onProjectTool,
   onOpenEditor,
@@ -148,6 +152,8 @@ export function RemoteBrowser({
   refreshVersion,
 }: {
   treeRef?: RefObject<HTMLDivElement | null>;
+  actionRef?: RefObject<RemoteFileActions | null>;
+  onFilesChanged?: () => void;
   switchTree?: (backward: boolean) => boolean;
   /** Must be connected to browse (the page only mounts it when connected). */
   config: ConfigView;
@@ -159,16 +165,17 @@ export function RemoteBrowser({
   localDirectory: LocalFolderHandle | null;
   mappedLocalRoot?: LocalFolderHandle | null;
   onLocalCopy: () => void;
+  onDownloadToLocal?: (items: RemoteSelection[]) => Promise<void>;
+  onUploadFromLocal?: (items: RemoteSelection[]) => Promise<void>;
   mappings?: readonly FolderMapping[];
   statuses?: ReadonlyMap<string, ComparisonStatus>;
   onCheckStatuses?: (paths: readonly string[]) => void;
   onVisibleEntries?: (entries: readonly VisibleComparisonEntry[]) => void;
   comparisonRuleSaving?: boolean;
   onSetComparisonExcluded?: (paths: string[], excluded: boolean) => void;
-  onCompare?: (path: string, entry: FsEntry) => boolean;
   projectId?: string;
   isEditorOpen?: (mount: string, path: string) => boolean;
-  onOpenEditor?: (target: { mount: string; path: string; name: string }) => void;
+  onOpenEditor?: (target: { mount: string; path: string; name: string; preview: boolean }) => void;
   onProjectTool?: (target: { kind: "terminal"; mount: string; path: string; name: string }) => void;
   refreshVersion?: number;
 }) {
@@ -252,6 +259,7 @@ export function RemoteBrowser({
   const [deleteTarget, setDeleteTarget] = useState<{ entry: FsEntry; path: string } | null>(null);
   /** Download target: a row, or the current folder when `entry` is null. */
   const [confirmDownload, setConfirmDownload] = useState<{ entry: FsEntry | null; path: string } | null>(null);
+  const [confirmMappedDownload, setConfirmMappedDownload] = useState<RemoteSelection[] | null>(null);
   /** Directory the pending file picker will upload into. */
   const uploadTarget = useRef("");
   const uploadFileInput = useRef<HTMLInputElement | null>(null);
@@ -388,9 +396,9 @@ export function RemoteBrowser({
     void load(cwd);
   }, [cwd, load]);
 
-  const openTab = (mount: string, path: string, name: string) => {
+  const openTab = (mount: string, path: string, name: string, preview = false) => {
     if (onOpenEditor) {
-      onOpenEditor({ mount, path, name });
+      onOpenEditor({ mount, path, name, preview });
       return;
     }
     panel.openTab({
@@ -414,14 +422,14 @@ export function RemoteBrowser({
     });
   };
 
-  const openFile = (path: string, name: string) => {
+  const openFile = (path: string, name: string, preview = false) => {
     // Reopening a file that still has an unsaved draft asks what to do with
     // it instead of silently restoring or silently discarding it.
     if (!isEditorOpen?.(mount, path) && getDirtyDraft(mount, path) !== undefined) {
       setPendingOpen({ mount, path, name });
       return;
     }
-    openTab(mount, path, name);
+    openTab(mount, path, name, preview);
   };
 
   const keepDraftAndOpen = () => {
@@ -509,10 +517,11 @@ export function RemoteBrowser({
   };
 
   const createEntry = async (value: string, kind: "file" | "folder") => {
+    if (dialog?.kind !== kind) return;
+    const { parent } = dialog;
     setDialogBusy(true);
     setDialogError(null);
     try {
-      const parent = contextEntry !== null ? (contextEntry.entry.kind === "dir" ? contextEntry.path : parentRel(contextEntry.path)) : cwd;
       const path = joinRel(parent, value);
       if (kind === "folder") {
         await rpc.call("fs_mkdir", { mount, path });
@@ -526,6 +535,7 @@ export function RemoteBrowser({
       toast.success(kind === "folder" ? `Created folder ${value}` : `Created ${value}`);
       setDialog(null);
       invalidate();
+      onFilesChanged?.();
     } catch (cause) {
       setDialogError(errorMessage(cause));
     } finally {
@@ -547,6 +557,7 @@ export function RemoteBrowser({
       toast.success(`Renamed to ${value}`);
       setDialog(null);
       invalidate();
+      onFilesChanged?.();
     } catch (cause) {
       setDialogError(errorMessage(cause));
     } finally {
@@ -561,6 +572,7 @@ export function RemoteBrowser({
       await rpc.call("fs_delete", { mount, path });
       toast.success(`Deleted ${entry.name}`);
       invalidate();
+      onFilesChanged?.();
     } catch (cause) {
       toast.error(errorMessage(cause));
     } finally {
@@ -578,45 +590,66 @@ export function RemoteBrowser({
     void deleteEntry(target);
   };
 
-  // The browser downloads through the plugin's HTTP route: streaming a file
-  // or a folder ZIP through RPC would mean buffering it as JSON. The
-  // confirmation dialog hands the URL to the host's save-file helper.
   const downloadTarget = async (target: { entry: FsEntry | null; path: string }) => {
     const isDir = target.entry === null || target.entry.kind === "dir";
-    const folderName = cwd === "" ? mount : cwd.slice(cwd.lastIndexOf("/") + 1);
+    const folderName = target.path === "" ? mount : target.path.slice(target.path.lastIndexOf("/") + 1);
     const base = target.entry?.name ?? folderName;
     const fileName = isDir ? `${base}.zip` : base;
     const url = downloadUrl(pluginId, mount, target.path);
     try {
-      const outcome = await experimental_saveFile({ fileName, url });
-      if (outcome === "failed") toast.error(`Could not start download of ${fileName}`);
-      else toast.success(`Downloading ${fileName}`);
+      await runDownload({ mount, projectId, name: fileName, path: target.path, target: parentRel(target.path) }, async (progress) => {
+        const requestUrl = isDir ? `${url}&transfer=${crypto.randomUUID()}` : url;
+        const response = await openDownload(requestUrl, progress.control.signal);
+        const stopTracking = isDir ? trackZipFile(requestUrl, progress) : undefined;
+        try {
+          const blob = await collectDownload(response, progress);
+          await progress.control.checkpoint();
+          progress.control.beginCommit();
+          const outcome = await experimental_saveFile({ fileName, blob });
+          if (outcome === "failed") throw new Error(`Could not save ${fileName}`);
+        } finally {
+          stopTracking?.();
+        }
+      });
     } catch (cause) {
-      toast.error(`Download failed: ${errorMessage(cause)}`);
+      if (!(cause instanceof DOMException && cause.name === "AbortError")) toast.error(`Download failed: ${errorMessage(cause)}`);
     }
   };
 
-  const copySelection = async () => {
+  const copySelection = async (selection: RemoteSelection[]) => {
     if ((mappedLocalRoot ?? localDirectory) === null || copying) return;
     setCopying(true);
     try {
-      for (const { entry, path } of selection) {
-        const name = entry.kind === "dir" ? `${entry.name}.zip` : entry.name;
-        try {
-          let destination = localDirectory;
-          const match = matchMapping(mappings, "remote", path);
-          if (match !== undefined) {
-            if (mappedLocalRoot == null || match.mapping.localRoot === undefined) throw new Error("Choose the project’s mapped local folder first.");
-            const target = mappingPath(match.mapping.localRoot, match.relative);
-            destination = await lookupLocalDirectory(mappedLocalRoot, parentRel(target), true);
+      const name = selection.length === 1 ? selection[0]!.entry.name : `${selection.length} selected items`;
+      await runDownload({ mount, projectId, name, path: selection[0]?.path ?? cwd, target: cwd }, async (progress) => {
+        const failures: string[] = [];
+        for (const { entry, path } of selection) {
+          await progress.control.checkpoint();
+          const zip = entry.kind === "dir";
+          const name = zip ? `${entry.name}.zip` : entry.name;
+          progress.current(name);
+          try {
+            let destination = localDirectory;
+            const match = matchMapping(mappings, "remote", path);
+            if (match !== undefined) {
+              if (mappedLocalRoot == null || match.mapping.localRoot === undefined) throw new Error("Choose the project’s mapped local folder first.");
+              const target = mappingPath(match.mapping.localRoot, match.relative);
+              destination = await lookupLocalDirectory(mappedLocalRoot, parentRel(target), true);
+            }
+            if (destination === null) throw new Error("The destination folder is unavailable.");
+            const savedName = await copyRemoteToLocal(destination, name, downloadUrl(pluginId, mount, path), match === undefined ? "keep-both" : "create", progress, selection.length !== 1, zip);
+            toast.success(`Saved ${savedName} in ${destination.name}`);
+          } catch (cause) {
+            progress.control.signal.throwIfAborted();
+            const message = `Could not save ${name}: ${errorMessage(cause)}`;
+            failures.push(message);
+            toast.error(message);
           }
-          if (destination === null) throw new Error("The destination folder is unavailable.");
-          const savedName = await copyRemoteToLocal(destination, name, downloadUrl(pluginId, mount, path), match === undefined ? "keep-both" : "create");
-          toast.success(`Saved ${savedName} in ${destination.name}`);
-        } catch (cause) {
-          toast.error(`Could not save ${name}: ${errorMessage(cause)}`);
         }
-      }
+        if (failures.length > 0) throw new Error(failures.join(" • "));
+      });
+    } catch {
+      // Errors are recorded in the transfer panel and reported beside the failed file.
     } finally {
       setCopying(false);
       onLocalCopy();
@@ -637,8 +670,7 @@ export function RemoteBrowser({
   };
 
   // Refresh the listing once this mount has no more queued/running uploads:
-  // a finished (or canceled) upload may have added, replaced, or partly
-  // written files in the directory being browsed.
+  // completed uploads may have added or replaced files in the current directory.
   useEffect(() => {
     let wasActive = getUploads().some(
       (job) => job.mount === mount && isActive(job.status),
@@ -647,14 +679,17 @@ export function RemoteBrowser({
       const active = getUploads().some(
         (job) => job.mount === mount && isActive(job.status),
       );
-      if (wasActive && !active) invalidate();
+      if (wasActive && !active) {
+        invalidate();
+        onFilesChanged?.();
+      }
       wasActive = active;
     });
-  }, [mount, invalidate]);
+  }, [mount, invalidate, onFilesChanged]);
 
   /** Open the host file picker; the chosen files upload into `createParent`. */
-  const chooseUpload = () => {
-    uploadTarget.current = createParent;
+  const chooseUpload = (parent: string) => {
+    uploadTarget.current = parent;
     const input = uploadFileInput.current;
     if (input === null) return;
     input.value = "";
@@ -673,48 +708,106 @@ export function RemoteBrowser({
   };
 
   const canCopyToLocal = (mappedLocalRoot ?? localDirectory) !== null;
+  const mappedTransferMode = onDownloadToLocal !== undefined || onUploadFromLocal !== undefined;
+  const canTransferItems = (items: RemoteSelection[]) => items.length > 0 && items.every(({ entry, path }) => {
+    if (entry.kind === "other") return false;
+    const match = matchMapping(mappings, "remote", path);
+    return match !== undefined && match.mapping.localRoot !== undefined && !isExcluded(match);
+  });
+  const runMappedTransfer = async (action: ((items: RemoteSelection[]) => Promise<void>) | undefined, items: RemoteSelection[], failurePrefix: string) => {
+    if (!action || copying) return;
+    setCopying(true);
+    try {
+      await action(items);
+    } catch (cause) {
+      toast.error(`${failurePrefix}: ${errorMessage(cause)}`);
+    } finally {
+      setCopying(false);
+    }
+  };
   const selectedPaths = new Set(selection.map(({ path }) => path));
   const refreshSelection = () => onCheckStatuses?.(selection.map(({ path }) => path));
   const refreshShortcut = useFileTreeRefreshShortcut(tree, refreshSelection);
   const crumbs = segmentsRel(cwd);
 
-  // Directory the create menu will target: a right-clicked folder/file, or
-  // the current directory when the click hit empty space.
-  const createParent = contextEntry !== null ? (contextEntry.entry.kind === "dir" ? contextEntry.path : parentRel(contextEntry.path)) : cwd;
-  const createParentLabel = createParent === "" ? "/" : createParent;
-  const actions: { label: string; run: () => void; disabled?: boolean }[] = [
-    { label: "New file", run: () => setDialog({ kind: "file" }) },
-    { label: "New folder", run: () => setDialog({ kind: "folder" }) },
-    { label: "Upload file", run: chooseUpload },
-    { label: downloadLabel(contextEntry), run: () => setConfirmDownload(contextEntry ?? { entry: null, path: cwd }) },
-    { label: "Open terminal", run: () => openTerminal(createParent, createParentLabel) },
-  ];
-  if (contextEntry !== null) {
-    const target = contextEntry;
-    const checkTargets = selectedPaths.has(target.path) ? selection : [target];
-    if (onCheckStatuses !== undefined && checkTargets.some(({ path }) => statuses?.has(path) && statuses.get(path) !== "excluded")) {
-      actions.push({ label: "Refresh comparison status", run: () => onCheckStatuses(checkTargets.map(({ path }) => path)) });
+  const menuGroups = (target: RemoteSelection | null, items: RemoteSelection[], directory = cwd): FileMenuGroup[] => {
+    const parent = target === null ? directory : target.entry.kind === "dir" ? target.path : parentRel(target.path);
+    const deployment: FileAction[] = [];
+    if (mappedTransferMode) {
+      const transferItems: RemoteSelection[] = items.length > 0
+        ? items
+        : target !== null
+          ? [target]
+          : [{ entry: { name: segmentsRel(directory).at(-1) ?? mount, kind: "dir", size: 0, mtimeMs: null, mode: null }, path: directory }];
+      const allowed = canTransferItems(transferItems);
+      deployment.push(
+        {
+          label: "Download to local",
+          disabled: !onDownloadToLocal || !allowed || copying,
+          run: () => setConfirmMappedDownload(transferItems),
+        },
+        {
+          label: "Upload from local",
+          disabled: !onUploadFromLocal || !allowed || copying,
+          run: () => void runMappedTransfer(onUploadFromLocal, transferItems, "Upload failed"),
+        },
+      );
+    } else {
+      deployment.push(
+        { label: "Upload file", run: () => chooseUpload(parent) },
+        { label: downloadLabel(target), run: () => setConfirmDownload(target ?? { entry: null, path: directory }) },
+      );
+      if (canCopyToLocal && items.length > 0) {
+        deployment.push({ label: "Copy to local folder", disabled: copying, run: () => void copySelection(items) });
+      }
     }
-    if (onCompare !== undefined && target.entry.kind !== "dir") {
-      actions.push({ label: "Edit server file", run: () => openFile(target.path, target.entry.name) });
+    if (onCheckStatuses && items.some(({ path }) => statuses?.has(path) && statuses.get(path) !== "excluded")) {
+      deployment.push({ label: "Refresh comparison status", run: () => onCheckStatuses(items.map(({ path }) => path)) });
     }
-    actions.push(
-      { label: "Rename", run: () => setDialog({ kind: "rename", ...target }) },
-      { label: "Delete", run: () => requestDelete(target) },
-      { label: "Copy Relative Path", run: () => copyPathToClipboard(target.path, "Relative path copied") },
-      { label: "Copy Path", run: () => copyPathToClipboard(absoluteRemotePath(config.root ?? "/", target.path), "Path copied") },
-    );
-  }
-  const comparisonPath = contextEntry?.path ?? cwd;
-  const comparisonMatch = matchMapping(mappings, "remote", comparisonPath);
-  if (comparisonMatch !== undefined && onSetComparisonExcluded !== undefined) {
-    const excluded = isExcluded(comparisonMatch);
-    actions.push({
-      label: excluded ? "Include in comparison" : "Exclude from comparison",
-      disabled: comparisonRuleSaving,
-      run: () => onSetComparisonExcluded([comparisonPath], !excluded),
-    });
-  }
+    const match = matchMapping(mappings, "remote", target?.path ?? directory);
+    if (match && onSetComparisonExcluded) {
+      const excluded = isExcluded(match);
+      deployment.push({
+        label: excluded ? "Include in comparison" : "Exclude from comparison",
+        disabled: comparisonRuleSaving,
+        run: () => onSetComparisonExcluded([target?.path ?? directory], !excluded),
+      });
+    }
+
+    const actions: FileAction[] = [];
+    const paths: FileAction[] = [];
+    if (target) {
+      if (target.entry.kind !== "dir" && target.entry.kind !== "other") {
+        actions.push({ label: "Edit server file", run: () => openFile(target.path, target.entry.name) });
+      }
+      actions.push(
+        { label: "Rename", run: () => setDialog({ kind: "rename", ...target }) },
+        { label: "Delete", run: () => requestDelete(target) },
+      );
+      paths.push({ label: "Copy full path", run: () => copyPathToClipboard(absoluteRemotePath(config.resolvedRoot ?? config.root ?? "/", target.path), "Path copied") });
+      if (match) {
+        const originalRoot = match.mapping.checkoutRemoteRoot;
+        const relative = originalRoot === undefined ? match.relative : mappingRelative(originalRoot, target.path) ?? match.relative;
+        paths.push({ label: "Copy mapping-relative path", run: () => copyPathToClipboard(relative || ".", "Mapping-relative path copied") });
+      } else {
+        paths.push({ label: "Copy mount-relative path", run: () => copyPathToClipboard(target.path, "Mount-relative path copied") });
+      }
+    }
+    return [
+      ...(actions.length ? [{ actions }] : []),
+      { label: "Create", actions: [
+        { label: "New file", run: () => setDialog({ kind: "file", parent }) },
+        { label: "New folder", run: () => setDialog({ kind: "folder", parent }) },
+      ] },
+      { label: "Deployment", actions: deployment },
+      ...(paths.length ? [{ label: "Copy path", actions: paths }] : []),
+      { actions: [{ label: "Open terminal", run: () => openTerminal(parent, parent || "/") }] },
+    ];
+  };
+
+  useImperativeHandle(actionRef, () => menuGroups);
+  const groups = menuGroups(contextEntry, contextEntry === null ? [] : selectedPaths.has(contextEntry.path) ? selection : [contextEntry]);
+  const createParentLabel = dialog && dialog.kind !== "rename" ? dialog.parent || "/" : "/";
 
   // Recursive row builder: expanded dirs render their children inline under
   // the row (indented); hover rename/delete buttons are on top-level rows
@@ -766,6 +859,7 @@ export function RemoteBrowser({
       const match = matchMapping(mappings, "remote", path);
       const mapped = match !== undefined;
       const status = statuses?.get(path);
+      const tint = status === "excluded" ? "excluded" : projectId !== undefined && !mapped ? "unmapped" : undefined;
       const selectable = entry.kind !== "other";
       const item = { entry, path };
       const selected = selectedPaths.has(path);
@@ -779,13 +873,12 @@ export function RemoteBrowser({
           data-selected={selected || undefined}
           title={status === "excluded" ? comparisonLabels.excluded : undefined}
           className={cn(
-            "group relative flex min-h-[22px] items-center gap-1 pr-1 text-xs leading-4 transition-colors hover:bg-accent/40 pointer-coarse:min-h-10 pointer-coarse:text-sm",
+            "group relative flex min-h-[22px] items-center gap-1 pr-1 text-xs leading-4 pointer-coarse:min-h-10 pointer-coarse:text-sm",
+            !tint && "transition-colors",
             depth === 0 && "rounded-md",
-            projectId !== undefined && !mapped && "bg-orange-500/5 hover:bg-orange-500/10",
-            status === "excluded" && "bg-violet-500/10 hover:bg-violet-500/15",
-            "data-[selected=true]:bg-blue-500/15 data-[selected=true]:hover:bg-blue-500/20",
+            fileRowSurface(tint),
           )}
-          style={fileTreeRowStyle(depth)}
+          style={{ ...fileTreeRowStyle(depth), ...fileRowTint(tint) }}
           onContextMenu={() => setContextEntry({ entry, path })}
           onClickCapture={(event) => {
             if (!selectable || !event.currentTarget.contains(event.target as Node) || !(event.shiftKey || event.ctrlKey || event.metaKey)) return;
@@ -796,7 +889,9 @@ export function RemoteBrowser({
           onClick={(event) => {
             const target = event.target as Element;
             const control = target.closest("button,input");
-            if (selectable && event.currentTarget.contains(target) && (control === null || control.hasAttribute("data-select-row"))) selectRow(item);
+            if (!selectable || !event.currentTarget.contains(target) || (control !== null && !control.hasAttribute("data-select-row"))) return;
+            selectRow(item);
+            if (onOpenEditor && !event.altKey && event.detail <= 1 && !isDir) openFile(path, entry.name, true);
           }}
           onDoubleClick={(event) => {
             if (event.shiftKey || event.ctrlKey || event.metaKey) return;
@@ -804,7 +899,7 @@ export function RemoteBrowser({
             const control = target.closest("button,input");
             if (!event.currentTarget.contains(target) || (control !== null && !control.hasAttribute("data-activate-row"))) return;
             if (isDir) toggleExpand(path);
-            else if (!onCompare?.(path, entry)) openFile(path, entry.name);
+            else openFile(path, entry.name);
           }}
           onPointerDown={(event) => {
             if (event.pointerType !== "mouse") setContextEntry({ entry, path });
@@ -838,7 +933,7 @@ export function RemoteBrowser({
             aria-label={entry.name}
             className={cn(fileTreeName, "rounded-sm text-left pointer-coarse:min-h-9 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring")}
             aria-expanded={isDir ? isOpen : undefined}
-            title={isDir ? `${isOpen ? "Collapse" : "Expand"} ${entry.name}` : onCompare && mapped ? `Compare ${entry.name}` : `Edit ${entry.name}`}
+            title={isDir ? `${isOpen ? "Collapse" : "Expand"} ${entry.name}` : `Edit ${entry.name}`}
           >
             <FileTreeIcon>
               {entry.kind === "file" && entry.size > 0 && entry.size <= PHP_ICON_READ_BYTES && isPhpFile(entry.name)
@@ -953,11 +1048,14 @@ export function RemoteBrowser({
       <div className="flex shrink-0 items-center gap-1 border-b border-border/70 bg-card/30 p-1">
         <div className="flex min-w-0 flex-1 items-center gap-1">
           <nav aria-label="Server path" className="flex h-6 min-w-0 flex-1 items-center overflow-hidden rounded-md border border-input/80 bg-background/60 px-0.5 pointer-coarse:h-9">
+            <Button type="button" variant="ghost" size="icon" className="size-5 shrink-0 pointer-coarse:size-8"
+              aria-label="Edit path" title="Go to server folder" aria-haspopup="dialog" onClick={() => setPathPickerOpen(true)}>
+              <Icon name="Terminal" aria-hidden="true" />
+            </Button>
             <Button variant="ghost" size="sm" className="h-5 shrink-0 gap-0.5 px-1 text-xs pointer-coarse:h-8"
               onClick={() => navigate("")} aria-label="Mount root"
               aria-current={cwd === "" ? "location" : undefined}>
-              <Icon name="Terminal" className="mr-1 size-3.5" />
-              <span className={cn("truncate @lg:max-w-24", cwd === "" ? "max-w-32" : "hidden @lg:block")}>{mount}</span>
+              <span className="max-w-24 truncate">{mount}</span>
             </Button>
             {crumbs.length > 1 && (
               <Button type="button" variant="ghost" size="icon" className="size-5 shrink-0 pointer-coarse:size-8 @lg:hidden"
@@ -980,10 +1078,6 @@ export function RemoteBrowser({
               );
             })}
           </nav>
-          <Button type="button" variant="ghost" size="icon" className="size-6 shrink-0 pointer-coarse:size-9"
-            aria-label="Edit path" title="Go to server folder" aria-haspopup="dialog" onClick={() => setPathPickerOpen(true)}>
-            <Icon name="FolderOpen" aria-hidden="true" />
-          </Button>
         </div>
         <div className="flex min-w-0 items-center gap-1 has-[input]:flex-1">
           <FileNameSearch {...search} switchTree={switchTree} />
@@ -1002,6 +1096,27 @@ export function RemoteBrowser({
           </Button>
         </div>
       </div>
+
+      {selection.length > 0 ? (
+        <div className="flex shrink-0 items-center justify-between gap-1 bg-card/30 px-2 py-0.5">
+          <span className="text-xs text-muted-foreground" aria-live="polite">{selection.length} selected</span>
+          {mappedTransferMode ? (
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-6 px-2 text-xs pointer-coarse:h-9"
+              disabled={!onDownloadToLocal || copying || !canTransferItems(selection)}
+              onClick={() => setConfirmMappedDownload(selection)}
+            >
+              {copying ? "Downloading…" : "Download to local"}
+            </Button>
+          ) : (
+            <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={!canCopyToLocal || copying} onClick={() => void copySelection(selection)}>
+              {copying ? "Copying…" : "Copy to local folder"}
+            </Button>
+          )}
+        </div>
+      ) : null}
 
       {pathPickerOpen && (
         <FolderPathDialog side="server" initialPath={cwd} rootName={mount}
@@ -1027,7 +1142,7 @@ export function RemoteBrowser({
               toggleFolder: ({ path }) => toggleExpand(path),
               activate: ({ path, entry }) => {
                 if (entry.kind === "dir") toggleExpand(path);
-                else if (!onCompare?.(path, entry)) openFile(path, entry.name);
+                else openFile(path, entry.name);
               },
               select: selectRow,
               revealParent: () => {
@@ -1099,18 +1214,9 @@ export function RemoteBrowser({
           </div>
         </ContextMenuTrigger>
         <ContextMenuContent>
-          {actions.map(({ label, run, disabled }) => <ContextMenuItem key={label} onSelect={run} disabled={disabled}>{label}</ContextMenuItem>)}
+          <FileMenuItems groups={groups} />
         </ContextMenuContent>
       </ContextMenu>
-
-      {canCopyToLocal && selection.length > 0 ? (
-        <div className="flex shrink-0 items-center justify-between gap-1 border-t border-border/70 px-2 py-0.5">
-          <span className="text-xs text-muted-foreground" aria-live="polite">{selection.length} selected</span>
-          <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={copying} onClick={() => void copySelection()}>
-            {copying ? "Copying…" : "Copy to local folder"}
-          </Button>
-        </div>
-      ) : null}
 
       <Dialog open={actionsOpen} onOpenChange={setActionsOpen}>
         <DialogContent className="max-h-[85dvh] max-w-sm overflow-y-auto">
@@ -1118,12 +1224,15 @@ export function RemoteBrowser({
             <DialogTitle className="break-all pr-8">{contextEntry?.entry.name ?? "Folder actions"}</DialogTitle>
           </DialogHeader>
           <div className="grid gap-1">
-            {actions.map(({ label, run, disabled }) => (
-              <Button key={label} type="button" variant="ghost" className="h-10 justify-start px-2" disabled={disabled} onClick={() => {
-                setActionsOpen(false);
-                run();
-              }}>{label}</Button>
-            ))}
+            {groups.map((group, index) => <div key={group.label ?? index} className="grid gap-0.5">
+              {group.label && <span className="px-2 text-xs text-muted-foreground">{group.label}</span>}
+              {group.actions.map(({ label, run, disabled }) => (
+                <Button key={label} type="button" variant="ghost" className="h-9 justify-start px-2" disabled={disabled} onClick={() => {
+                  setActionsOpen(false);
+                  run();
+                }}>{label}</Button>
+              ))}
+            </div>)}
           </div>
         </DialogContent>
       </Dialog>
@@ -1192,7 +1301,7 @@ export function RemoteBrowser({
         open={confirmDownload !== null}
         title={`Download ${
           confirmDownload?.entry?.name ??
-          (cwd === "" ? mount : cwd.slice(cwd.lastIndexOf("/") + 1))
+          (confirmDownload?.path ? confirmDownload.path.slice(confirmDownload.path.lastIndexOf("/") + 1) : mount)
         }?`}
         description={
           confirmDownload === null ? undefined : confirmDownload.entry === null ||
@@ -1218,6 +1327,19 @@ export function RemoteBrowser({
           if (confirmDownload !== null) void downloadTarget(confirmDownload);
         }}
         onClose={() => setConfirmDownload(null)}
+      />
+      <ConfirmDialog
+        open={confirmMappedDownload !== null}
+        title="Download to local?"
+        description="Matching server files will replace local copies in the selection."
+        confirmLabel="Download"
+        confirmVariant="default"
+        onConfirm={() => {
+          if (confirmMappedDownload !== null) {
+            void runMappedTransfer(onDownloadToLocal, confirmMappedDownload, "Download failed");
+          }
+        }}
+        onClose={() => setConfirmMappedDownload(null)}
       />
       <ConfirmDialog
         open={deleteTarget !== null}

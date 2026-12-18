@@ -88,6 +88,7 @@ const uploadQuerySchema = z.object({
   createOnly: z.literal("true").optional(),
   staging: z.uuid().optional(),
   final: z.literal("true").optional(),
+  commit: z.literal("true").optional(),
   keepExisting: z.literal("true").optional(),
   discard: z.literal("true").optional(),
 });
@@ -124,11 +125,14 @@ function streamResponse(
   contentType: string,
   size: number | null,
   release: () => void,
+  signal: AbortSignal,
 ): Response {
   let released = false;
+  const cancel = () => body.destroy();
   const done = () => {
     if (released) return;
     released = true;
+    signal.removeEventListener("abort", cancel);
     release();
   };
   body.once("end", done);
@@ -141,10 +145,10 @@ function streamResponse(
     "x-content-type-options": "nosniff",
   });
   if (size !== null) headers.set("content-length", String(size));
-  return new Response(
-    Readable.toWeb(body) as unknown as ReadableStream<Uint8Array>,
-    { headers },
-  );
+  const response = new Response(Readable.toWeb(body) as unknown as ReadableStream<Uint8Array>, { headers });
+  signal.addEventListener("abort", cancel, { once: true });
+  if (signal.aborted) cancel();
+  return response;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -392,6 +396,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   // A browser download cannot use RPC: the response is a file, not JSON. This
   // route streams a file as-is or a folder as a ZIP, holding the mount lease
   // until the body finishes so the idle timer cannot close it mid-transfer.
+  const zipProgress = new Map<string, string>();
   bb.http.route("GET", DOWNLOAD_ROUTE, async (request) => {
     const params = new URL(request.req.url).searchParams;
     const parsed = downloadQuerySchema.safeParse({
@@ -402,6 +407,12 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       return jsonResponse(400, "Download requires a valid mount and path");
     }
     const { mount: name, path } = parsed.data;
+    const transferId = params.get("transfer");
+    const transferKey = transferId && z.uuid().safeParse(transferId).success
+      ? JSON.stringify([name, path, transferId]) : undefined;
+    if (params.get("progress") === "true") {
+      return jsonValueResponse(200, { file: transferKey ? zipProgress.get(transferKey) ?? null : null });
+    }
     const { configs, secrets } = await loadState();
     const config = configs.find((candidate) => candidate.name === name);
     if (config === undefined) {
@@ -449,13 +460,19 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         }
       }
       if (stat.kind === "dir") {
-        const body = createFolderZip(lease.session, abs);
+        const body = createFolderZip(lease.session, abs, (file) => {
+          if (transferKey) zipProgress.set(transferKey, file);
+        });
         return streamResponse(
           body,
           downloadName(name, path, "dir"),
           "application/zip",
           null,
-          lease.release,
+          () => {
+            if (transferKey) zipProgress.delete(transferKey);
+            lease.release();
+          },
+          request.req.raw.signal,
         );
       }
       if (stat.kind !== "file" && stat.kind !== "link") {
@@ -470,6 +487,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         // at, so let the response use chunked encoding for links.
         stat.kind === "file" ? stat.size : null,
         lease.release,
+        request.req.raw.signal,
       );
     } catch (error) {
       lease.release();
@@ -481,9 +499,8 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   //
   // RPC carries JSON only and multipart would trip the local-route content
   // type guard, so the frontend posts one base64 chunk at a time as JSON.
-  // Offset 0 truncates/creates the file; later chunks land at their offset.
-  // Missing parent directories are created defensively, so a target inside a
-  // folder that is not in the current listing still lands.
+  // Managed transfers send chunks to a staging file in the destination's
+  // directory and publish it only after the complete size has been verified.
   bb.http.route("POST", UPLOAD_ROUTE, async (request) => {
     const params = new URL(request.req.url).searchParams;
     const parsed = uploadQuerySchema.safeParse({
@@ -493,14 +510,15 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       createOnly: params.get("createOnly") ?? undefined,
       staging: params.get("staging") ?? undefined,
       final: params.get("final") ?? undefined,
+      commit: params.get("commit") ?? undefined,
       keepExisting: params.get("keepExisting") ?? undefined,
       discard: params.get("discard") ?? undefined,
     });
     if (!parsed.success) {
       return jsonResponse(400, "Upload requires a valid mount and path");
     }
-    const { mount: name, path, offset, createOnly, staging, final, keepExisting, discard } = parsed.data;
-    if (staging === undefined && (final || keepExisting || discard)) {
+    const { mount: name, path, offset, createOnly, staging, final, keepExisting, discard, commit } = parsed.data;
+    if (staging === undefined && (final || keepExisting || discard || commit)) {
       return jsonResponse(400, "A staged upload ID is required");
     }
     const { configs, secrets } = await loadState();
@@ -527,9 +545,13 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         `${slash < 0 ? "" : path.slice(0, slash + 1)}.sshfs-upload-${staging}`,
       );
       if (discard && stagedPath !== undefined) {
-        const info = await lease.session.stat(stagedPath);
-        if (info.kind !== "file") return jsonResponse(400, "Invalid staged upload");
-        await lease.session.delete(stagedPath);
+        try {
+          const info = await lease.session.stat(stagedPath);
+          if (info.kind !== "file") return jsonResponse(400, "Invalid staged upload");
+          await lease.session.delete(stagedPath);
+        } catch (cause) {
+          if (!(cause instanceof Error && cause.message.endsWith(": not found"))) throw cause;
+        }
         return jsonValueResponse(200, { discarded: true });
       }
       await ensureRemoteDir(lease.session, parentAbs);
@@ -552,26 +574,24 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         );
       }
       if (stagedPath !== undefined) {
-        if (offset > 0) {
-          const current = await lease.session.stat(stagedPath);
-          if (current.kind !== "file" || current.size !== offset) return jsonResponse(409, "Staged upload has a different offset");
+        if (commit && chunk.byteLength !== 0) return jsonResponse(400, "Commit must not contain upload data");
+        const current = commit || offset > 0 ? await lease.session.stat(stagedPath) : undefined;
+        if (current && (current.kind !== "file" || current.size !== offset)) {
+          return jsonResponse(409, "Staged upload has a different offset");
         }
-        const written = await lease.session.writeChunk(stagedPath, chunk, offset, offset === 0, offset === 0, 0o600);
-        if (final) {
-          if (keepExisting) {
-            try {
-              await lease.session.stat(abs);
-              return jsonResponse(409, `File already exists: ${path}`);
-            } catch (cause) {
-              if (!(cause instanceof Error && cause.message.endsWith(": not found"))) throw cause;
-            }
-            await lease.session.setPermissions?.(stagedPath, 0o644);
-          } else {
-            const existing = await lease.session.stat(abs);
-            if (existing.kind !== "file") return jsonResponse(409, "The server destination is not a regular file");
-            if (existing.mode !== undefined) await lease.session.setPermissions?.(stagedPath, existing.mode & 0o777);
+        const written = commit && current ? current
+          : await lease.session.writeChunk(stagedPath, chunk, offset, offset === 0, offset === 0, 0o600);
+        if (final || commit) {
+          let existing;
+          try {
+            existing = await lease.session.stat(abs);
+          } catch (cause) {
+            if (!(cause instanceof Error && cause.message.endsWith(": not found"))) throw cause;
           }
-          await lease.session.rename(stagedPath, abs, !keepExisting);
+          if (existing && keepExisting) return jsonResponse(409, `File already exists: ${path}`);
+          if (existing && existing.kind !== "file") return jsonResponse(409, "The server destination is not a regular file");
+          await lease.session.setPermissions?.(stagedPath, (existing?.mode ?? 0o644) & 0o777);
+          await lease.session.rename(stagedPath, abs, !keepExisting && existing !== undefined);
           fileChanged(name, [path]);
         }
         return jsonValueResponse(200, { size: written.size, mtimeMs: written.mtimeMs });
@@ -589,9 +609,11 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   });
 
   function configView(config: SshFsConfig, secrets: ConfigSecrets): ConfigView {
+    const resolvedRoot = manager.resolvedRoot(config.name);
     return {
       ...config,
       connected: manager.isConnected(config.name),
+      ...(resolvedRoot && resolvedRoot !== config.root ? { resolvedRoot } : {}),
       connectionState: manager.connectionState(config.name),
       hasPassword: secrets[config.name]?.password !== undefined,
     };

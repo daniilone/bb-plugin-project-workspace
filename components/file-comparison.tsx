@@ -9,7 +9,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
 import { errorMessage, parentRel } from "./utils";
 import { copyRemoteToLocal, downloadUrl, lookupLocalDirectory, type LocalFolderHandle, type LocalFileHandle } from "./local-files";
-import { uploadFile } from "./upload";
+import { runDownload, uploadWithProgress } from "./upload-store";
 import { RemoteCodeEditor } from "./code-editor";
 import { clearDirtyDraft, getDirtyDraft } from "./draft-store";
 import { ConfirmDialog } from "./confirm-dialog";
@@ -74,8 +74,10 @@ function Preview({ file, path }: { file: FilePreview; path: string }) {
 
 export type ComparableFileView = FileComparisonTarget["initialView"] | "git";
 
-export function ComparableFile({ target, onDirty, onFilesChanged, inlineView }: {
+export function ComparableFile({ projectId, target, excluded = false, onDirty, onFilesChanged, inlineView }: {
+  projectId?: string;
   target: FileComparisonTarget;
+  excluded?: boolean;
   onDirty: (dirty: boolean) => void;
   onFilesChanged: () => void;
   inlineView?: { view: ComparableFileView; select: (view: ComparableFileView) => void };
@@ -189,10 +191,10 @@ export function ComparableFile({ target, onDirty, onFilesChanged, inlineView }: 
   };
 
   const exists = (file: FilePreview) => file.kind === "text" || file.kind === "binary" || file.kind === "large";
-  const canUpload = target.server !== undefined && exists(local) && (exists(remote) || remote.kind === "missing");
-  const canDownload = target.server !== undefined && target.localRoot != null && target.relative !== undefined && exists(remote) && (exists(local) || local.kind === "missing");
+  const canUpload = !excluded && target.server !== undefined && exists(local) && (exists(remote) || remote.kind === "missing");
+  const canDownload = !excluded && target.server !== undefined && target.localRoot != null && target.relative !== undefined && exists(remote) && (exists(local) || local.kind === "missing");
   const transfer = async (direction: "upload" | "download", replace: boolean) => {
-    if (busy || target.server === undefined) return;
+    if (busy || excluded || target.server === undefined) return;
     setBusy(true);
     setActionError(null);
     try {
@@ -200,18 +202,19 @@ export function ComparableFile({ target, onDirty, onFilesChanged, inlineView }: 
       if (direction === "upload") {
         const handle = await resolveLocalFile(target);
         if (handle === null) throw new Error("The local file is unavailable.");
-        await uploadFile({ pluginId, mount: server.mount, target: parentRel(server.path), file: await handle.getFile(), createOnly: !replace, staged: true });
+        await uploadWithProgress({ pluginId, projectId, mount: server.mount, target: parentRel(server.path), file: await handle.getFile(), createOnly: !replace });
       } else {
         if (target.localRoot == null || target.relative === undefined) return;
         const directory = await lookupLocalDirectory(target.localRoot, parentRel(target.relative), true);
         if (directory === null) throw new Error("The local folder is unavailable.");
-        await copyRemoteToLocal(directory, target.name, downloadUrl(pluginId, server.mount, server.path), replace ? "replace" : "create");
+        await runDownload({ mount: server.mount, projectId, name: target.name, path: server.path, target: parentRel(target.relative) }, (progress) =>
+          copyRemoteToLocal(directory, target.name, downloadUrl(pluginId, server.mount, server.path), replace ? "replace" : "create", progress));
       }
       reload();
       onFilesChanged();
       toast.success(direction === "upload" ? `Uploaded ${path} to the server` : `Downloaded ${path} to the project folder`);
     } catch (cause) {
-      setActionError(errorMessage(cause));
+      if (!(cause instanceof DOMException && cause.name === "AbortError")) setActionError(errorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -232,7 +235,12 @@ export function ComparableFile({ target, onDirty, onFilesChanged, inlineView }: 
 
   const editor = local.kind === "text" ? {
     value: draft ?? local.text, path, ariaLabel: `${inlineView === undefined && draft === null ? "View" : "Edit"} local ${path}`,
-    theme: codeTheme.theme, themeMode: codeTheme.mode, readOnly: busy || (inlineView === undefined && draft === null), showSearchButton: inlineView !== undefined, onChange: setDraft, onSave: () => void saveLocal(),
+    theme: codeTheme.theme, themeMode: codeTheme.mode, readOnly: busy || (inlineView === undefined && draft === null), showSearchButton: inlineView !== undefined,
+    onChange: (text: string) => {
+      setDraft(text);
+      onDirtyRef.current(text !== local.text || serverDirty);
+    },
+    onSave: () => void saveLocal(),
   } : null;
   const showGit = target.git !== undefined && revision?.kind !== "outside";
 
@@ -267,7 +275,7 @@ export function ComparableFile({ target, onDirty, onFilesChanged, inlineView }: 
           <Button variant="outline" size="sm" disabled={!canUpload || hasChanges || busy} onClick={() => exists(remote) ? setConfirm("upload") : void transfer("upload", false)}>Upload to server</Button>
         )}
         {target.relative !== undefined && (
-          <Button variant="outline" size="sm" disabled={!canDownload || hasChanges || busy} onClick={() => exists(local) ? setConfirm("download") : void transfer("download", false)}>Download to project</Button>
+          <Button variant="outline" size="sm" disabled={!canDownload || hasChanges || busy} onClick={() => exists(local) ? setConfirm("download") : void transfer("download", false)}>Download to local</Button>
         )}
         <Button className="ml-auto" variant="outline" size="sm" disabled={busy} onClick={() => hasChanges ? setConfirm("reload") : reload()}>Reload file</Button>
       </div>
@@ -298,7 +306,10 @@ export function ComparableFile({ target, onDirty, onFilesChanged, inlineView }: 
             themeMode={codeTheme.mode}
             readOnly={busy}
             showSearchButton
-            onChange={setServerDraft}
+            onChange={(text) => {
+              setServerDraft(text);
+              onDirtyRef.current(text !== remote.text || dirty);
+            }}
             onSave={requestServerSave}
           />
         ) : <Preview file={remote} path={path} /> : patch?.text ? (

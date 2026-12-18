@@ -1,4 +1,6 @@
 import { DOWNLOAD_ROUTE } from "../contract";
+import { openDownload, readDownload, trackZipFile } from "./download";
+import type { DownloadProgress } from "./upload-store";
 
 const permission = { mode: "readwrite" } as const;
 
@@ -126,28 +128,69 @@ export function copyRemoteToLocal(
   fileName: string,
   url: string,
   mode: "keep-both" | "create" | "replace" = "keep-both",
+  progress?: DownloadProgress,
+  aggregate = false,
+  zip = false,
 ): Promise<string> {
+  const signal = progress?.control.signal;
+  const waiting = Promise.withResolvers<never>();
+  const cancelWaiting = () => waiting.reject(signal?.reason);
+  signal?.addEventListener("abort", cancelWaiting, { once: true });
   const copy = localWriteQueue.then(async () => {
-    const response = await fetch(url);
-    if (!response.ok) {
-      const body = await response.json().catch(() => null) as { error?: string } | null;
-      throw new Error(body?.error ?? `Download failed (${response.status})`);
-    }
-    if (response.body === null) throw new Error("Download stream is unavailable");
+    signal?.removeEventListener("abort", cancelWaiting);
+    await progress?.control.checkpoint();
+    const requestUrl = zip && progress ? `${url}&transfer=${crypto.randomUUID()}` : url;
+    const response = await openDownload(requestUrl, signal);
+    const stopTracking = zip && progress ? trackZipFile(requestUrl, progress) : undefined;
     try {
+      if (!progress) {
+        const name = mode === "replace" ? fileName : await unusedLocalName(directory, fileName);
+        if (mode === "create" && name !== fileName) throw new Error(`${fileName} already exists locally`);
+        const file = await directory.getFileHandle(name, { create: mode !== "replace" });
+        await response.body!.pipeTo(await file.createWritable());
+        return name;
+      }
+
+      const { control } = progress;
+      const parts: Uint8Array<ArrayBuffer>[] = [];
+      if (mode !== "replace") {
+        // A browser directory creates an empty entry as soon as it is opened
+        // with create enabled. Open it only after the full response arrives.
+        for await (const chunk of readDownload(response, progress, aggregate)) parts.push(chunk);
+        await control.checkpoint();
+      }
       const name = mode === "replace" ? fileName : await unusedLocalName(directory, fileName);
       if (mode === "create" && name !== fileName) throw new Error(`${fileName} already exists locally`);
+      await control.checkpoint();
+      if (mode !== "replace") control.beginCommit();
       const file = await directory.getFileHandle(name, { create: mode !== "replace" });
-      const writer = await file.createWritable();
-      await response.body.pipeTo(writer);
+      const writer = (await file.createWritable()).getWriter();
+      try {
+        if (mode === "replace") {
+          for await (const chunk of readDownload(response, progress, aggregate)) await writer.write(chunk);
+          await control.checkpoint();
+          control.beginCommit();
+        } else {
+          for (const chunk of parts) await writer.write(chunk);
+        }
+        await writer.close();
+      } catch (cause) {
+        await writer.abort().catch(() => {});
+        throw cause;
+      } finally {
+        writer.releaseLock();
+      }
       return name;
     } catch (cause) {
-      if (!response.body.locked) await response.body.cancel().catch(() => {});
+      if (!response.body!.locked) await response.body!.cancel().catch(() => {});
       throw cause;
+    } finally {
+      stopTracking?.();
+      if (aggregate && progress?.control.committing) progress.control.endCommit();
     }
   });
   localWriteQueue = copy.then(() => {}, () => {});
-  return copy;
+  return signal ? Promise.race([copy, waiting.promise]) : copy;
 }
 
 export async function lookupLocalDirectory(root: LocalFolderHandle, relative: string, create = false): Promise<LocalFolderHandle | null> {

@@ -1,5 +1,5 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode, type RefObject } from "react";
-import { useRpc, useSdk } from "@get-bb/plugin-sdk/app";
+import { Fragment, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type DragEvent, type ReactNode, type RefObject } from "react";
+import { experimental_copyToClipboard, useRpc, useSdk } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
@@ -42,7 +42,8 @@ import { ConfirmDialog } from "./confirm-dialog";
 import { ProjectFolderPicker } from "./project-folder-picker";
 import { FolderPathDialog } from "./folder-path-dialog";
 import { focusFileTree, navigateFileTree, revealTreeRow, useFileTreeRefreshShortcut } from "./file-tree-keyboard";
-import { FileTreeIcon, fileTreeColumns, fileTreeName, fileTreeRowStyle, fileTreeSlot } from "./file-tree-layout";
+import type { FileAction as MenuAction, FileMenuGroup as MenuGroup } from "./file-menu";
+import { fileRowSurface, fileRowTint, FileTreeIcon, fileTreeColumns, fileTreeName, fileTreeRowStyle, fileTreeSlot } from "./file-tree-layout";
 import { createFileNameSearch, FileNameSearch, fileNamePattern, highlightFileName } from "./file-name-search";
 import { ProjectSelectionDiff } from "./project-selection-diff";
 import { baseName, errorMessage, joinRel, parentRel, parsePathInput, segmentsRel } from "./utils";
@@ -53,8 +54,7 @@ export type SelectedProjectEntry = { entry: LocalEntry; path: string };
 type LocalTreeRow = SelectedProjectEntry & { depth: number };
 type TransferMode = "move" | "copy";
 type Transfer = { mode: TransferMode; sources: LocalTreeRow[]; destination?: string };
-type MenuAction = { label: string; disabled?: boolean; run: () => void };
-type MenuGroup = { label?: string; actions: MenuAction[] };
+export type LocalFileActions = (items: SelectedProjectEntry[], directory?: string) => MenuGroup[];
 type Confirmation = { title: string; description: string; label: string; danger?: boolean; run: () => void };
 type NameOperation = { kind: "file" | "folder"; parent: string } | { kind: "rename"; parent: string; from: string };
 
@@ -65,6 +65,9 @@ const fileMenuItem = "cursor-pointer rounded-sm px-2 py-1.5 text-sm outline-none
 
 export function LocalBrowser({
   treeRef,
+  actionRef,
+  onFilesChanged,
+  projectPathPrefix = "",
   switchTree,
   remoteConnected,
   refreshVersion,
@@ -89,8 +92,12 @@ export function LocalBrowser({
   comparisonRuleSaving,
   onSetComparisonExcluded,
   onOpenFile,
+  onPreviewFile,
 }: {
   treeRef?: RefObject<HTMLDivElement | null>;
+  actionRef?: RefObject<LocalFileActions | null>;
+  onFilesChanged?: () => void;
+  projectPathPrefix?: string;
   switchTree?: (backward: boolean) => boolean;
   remoteConnected: boolean;
   refreshVersion: number;
@@ -115,6 +122,7 @@ export function LocalBrowser({
   comparisonRuleSaving?: boolean;
   onSetComparisonExcluded?: (paths: string[], excluded: boolean) => void;
   onOpenFile: (file: LocalFileHandle, path: string, view?: "local") => void;
+  onPreviewFile?: (file: LocalFileHandle, path: string) => void;
 }) {
   const [contextPath, setContextPath] = useState<string | null>(null);
   const sdk = useSdk();
@@ -493,6 +501,7 @@ export function LocalBrowser({
       setOperationError(errorMessage(cause));
     } finally {
       setMutationRefresh((value) => value + 1);
+      onFilesChanged?.();
       mutating.current = false;
       setOperationBusy(false);
     }
@@ -512,10 +521,10 @@ export function LocalBrowser({
     }
   };
 
-  const startCreate = (kind: "file" | "folder") => {
+  const startCreate = (kind: "file" | "folder", parent = viewRoot) => {
     setOperationError(null);
     setNewName("");
-    setCreate({ kind, parent: viewRoot });
+    setCreate({ kind, parent });
   };
 
   const forgetPath = (source: string) => {
@@ -632,7 +641,12 @@ export function LocalBrowser({
   const sendSelected = async (items: LocalTreeRow[]) => {
     const files: SelectedLocalFile[] = [];
     const emptyFolders: string[] = [];
-    const visit = async ({ path, entry }: SelectedProjectEntry) => {
+    const visit = async ({ path, entry }: SelectedProjectEntry, rootItem = false) => {
+      const match = matchMapping(mappings, "local", path);
+      if (match !== undefined && isExcluded(match)) {
+        if (rootItem) throw new Error(`Excluded from mapping: ${path}`);
+        return;
+      }
       if (entry.kind === "file") {
         files.push({ handle: entry.handle, path });
         return;
@@ -646,7 +660,7 @@ export function LocalBrowser({
         await visit({ path: joinRel(path, child.handle.name), entry: child });
       }
     };
-    for (const item of topEntries(items)) await visit(item);
+    for (const item of topEntries(items)) await visit(item, true);
     await onUpload(files, emptyFolders);
   };
 
@@ -702,14 +716,15 @@ export function LocalBrowser({
         label: "Delete", danger: true, run: () => removeEntries(topEntries(items)),
       }) },
     );
+    const hasExcluded = mapped.some((entry) => entry.excluded);
     const server: MenuAction[] = [
-      { label: "Download from server", disabled: !remoteConnected || onDownload === undefined || mapped.length !== items.length,
+      { label: "Download from server", disabled: !remoteConnected || onDownload === undefined || mapped.length !== items.length || hasExcluded,
         run: () => setConfirmation({
           title: "Download from server?",
           description: "Matching server files will replace local copies in the selection.",
           label: "Download", run: () => void runOperation(async () => { await onDownload?.(topEntries(items)); }),
         }) },
-      { label: "Upload to server", disabled: !remoteConnected, run: () => void runOperation(() => sendSelected(items)) },
+      { label: "Upload to server", disabled: !remoteConnected || hasExcluded, run: () => void runOperation(() => sendSelected(items)) },
     ];
     if (onCheckStatuses !== undefined && items.some(({ path }) => statuses?.has(path) && statuses.get(path) !== "excluded")) {
       server.unshift({ label: "Refresh comparison status", run: () => onCheckStatuses(items.map(({ path }) => path)) });
@@ -746,9 +761,34 @@ export function LocalBrowser({
       }
     }
     if (onOpenGit !== undefined) git.push({ label: "Open Git", run: onOpenGit });
-    return [{ actions: main }, { label: "Server", actions: server }, { label: "Git", actions: git }];
+    const paths: MenuAction[] = [];
+    if (single && rootPath !== undefined) {
+      const addPath = (label: string, value: string) => paths.push({
+        label, run: () => void experimental_copyToClipboard({ text: value || "." }),
+      });
+      addPath("Copy full path", projectFilePath(rootPath, single.path));
+      const projectPath = joinRel(projectPathPrefix, single.path);
+      addPath("Copy project-relative path", projectPath);
+      const match = matchMapping(mappings, "local", single.path);
+      if (match) {
+        const originalRoot = match.mapping.checkoutLocalRoot;
+        const relative = originalRoot === undefined ? match.relative : mappingRelative(originalRoot, projectPath) ?? match.relative;
+        addPath("Copy mapping-relative path", relative);
+      }
+    }
+    return [{ actions: main }, { label: "Deployment", actions: server },
+      ...(paths.length ? [{ label: "Copy path", actions: paths }] : []), { label: "Git", actions: git }];
   };
 
+  useImperativeHandle(actionRef, () => (items, directory) => {
+    if (!canManage || operationBusy) return [];
+    if (items.length > 0) return menuGroups(items.map((item) => ({ ...item, depth: 0 })));
+    if (directory === undefined) return [];
+    return [{ actions: [
+      { label: "New file", run: () => startCreate("file", directory) },
+      { label: "New folder", run: () => startCreate("folder", directory) },
+    ] }];
+  });
   const activeMenu = menuGroups(contextRows);
   const transferDestination = transfer?.destination;
   const contextFilePath = rootPath === undefined ? undefined : projectFilePath(rootPath,
@@ -787,10 +827,13 @@ export function LocalBrowser({
           <div className="flex items-center gap-1">
             <div className="flex min-w-0 flex-1 items-center gap-1">
               <nav aria-label="Local path" className="flex h-6 min-w-0 flex-1 items-center overflow-hidden rounded-md border border-input/80 bg-background/60 px-0.5 pointer-coarse:h-9">
+                <Button type="button" variant="ghost" size="icon" className="size-5 shrink-0 pointer-coarse:size-8" aria-label="Choose local path"
+                  title="Go to local folder" aria-haspopup="dialog" onClick={() => setPathPickerOpen(true)}>
+                  <Icon name="FolderOpen" aria-hidden="true" />
+                </Button>
                 <Button variant="ghost" size="sm" className={cn("h-5 shrink-0 gap-0.5 px-1 text-xs pointer-coarse:h-8", dropPath === "" && "bg-accent ring-1 ring-ring")}
                   aria-label="Local root" aria-current={breadcrumbs.length === 0 ? "location" : undefined} title={checkoutBrowser?.rootPath ?? rootPath ?? root.name}
                   onClick={() => goToCrumb(0)} {...(canManage && checkoutDepth === 0 ? dropTarget("") : {})}>
-                  <Icon name="FolderOpen" className="size-3.5" />
                   <span>Root</span>
                 </Button>
                 {breadcrumbs.length > 1 && (
@@ -816,14 +859,28 @@ export function LocalBrowser({
                   );
                 })}
               </nav>
-              <Button type="button" variant="ghost" size="icon" className="size-6 shrink-0 pointer-coarse:size-9" aria-label="Choose local path"
-                title="Go to local folder" aria-haspopup="dialog" onClick={() => setPathPickerOpen(true)}>
-                <Icon name="FolderOpen" aria-hidden="true" />
-              </Button>
             </div>
             <FileNameSearch {...search} switchTree={switchTree} />
           </div>
         )}
+      {folder !== null && selectedRows.length > 0 ? (
+        <div className="flex shrink-0 items-center justify-between gap-1 px-1 py-0.5">
+          <span className="shrink-0 text-xs text-muted-foreground" aria-live="polite">{selectedRows.length} selected</span>
+          <div className="flex min-w-0 overflow-x-auto justify-end gap-1">
+            {canManage ? <>
+              <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={operationBusy} onClick={() => startTransfer("move", selectedRows)}>Move</Button>
+              <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={operationBusy} onClick={() => startTransfer("copy", selectedRows)}>Copy</Button>
+            </> : null}
+            <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={!remoteConnected || operationBusy || selectedRows.some(({ path }) => {
+              const match = matchMapping(mappings, "local", path);
+              return match !== undefined && isExcluded(match);
+            })}
+              onClick={() => void runOperation(() => sendSelected(selectedRows))}>
+              Upload to server
+            </Button>
+          </div>
+        </div>
+      ) : null}
       </div>
       {pathPickerRoot !== null && pathPickerOpen && (
         <FolderPathDialog side="local" initialPath={breadcrumbs.join("/")}
@@ -892,6 +949,11 @@ export function LocalBrowser({
               const match = matchMapping(mappings, "local", path);
               const mapped = match !== undefined;
               const status = statuses?.get(path);
+              const tint = remoteConnected && status === "excluded"
+                ? "excluded"
+                : remoteConnected && relativePath !== undefined && !mapped
+                  ? "unmapped"
+                  : undefined;
               const checkSelection = selected.has(path) && selectedRows.length > 1;
               const git = gitInfo(path);
               const gitTitle = git === undefined ? undefined : `Git: ${gitStatusLabels[git]}`;
@@ -907,7 +969,9 @@ export function LocalBrowser({
                   onClick={(event) => {
                     const target = event.target as Element;
                     const control = target.closest("button,input");
-                    if (event.currentTarget.contains(target) && (control === null || control.hasAttribute("data-select-row"))) selectRow(path, event);
+                    if (!event.currentTarget.contains(target) || (control !== null && !control.hasAttribute("data-select-row"))) return;
+                    selectRow(path, event);
+                    if (!event.altKey && event.detail <= 1 && entry.kind === "file") onPreviewFile?.(entry.handle, path);
                   }}
                   onDoubleClick={(event) => {
                     if (event.shiftKey || event.ctrlKey || event.metaKey) return;
@@ -926,12 +990,10 @@ export function LocalBrowser({
                   }}
                   onDragEnd={() => { dragging.current = null; setDropPath(null); }}
                   {...(canManage && entry.kind === "directory" ? dropTarget(path) : {})} data-mapped={mapped || undefined} title={status === "excluded" ? comparisonLabels.excluded : undefined} className={cn(
-                  "relative flex min-h-[22px] items-center gap-1 pr-1 text-xs leading-4 hover:bg-accent/40 pointer-coarse:min-h-10 pointer-coarse:text-sm",
-                  remoteConnected && relativePath !== undefined && !mapped && "bg-orange-500/5 hover:bg-orange-500/10",
-                  remoteConnected && status === "excluded" && "bg-violet-500/10 hover:bg-violet-500/15",
-                  "data-[selected=true]:bg-blue-500/15 data-[selected=true]:hover:bg-blue-500/20",
+                  "relative flex min-h-[22px] items-center gap-1 pr-1 text-xs leading-4 pointer-coarse:min-h-10 pointer-coarse:text-sm",
+                  fileRowSurface(tint),
                   dropPath === path && "bg-accent ring-1 ring-inset ring-ring",
-                )} style={fileTreeRowStyle(depth)}>
+                )} style={{ ...fileTreeRowStyle(depth), ...fileRowTint(tint) }}>
                   <input type="checkbox" className="peer sr-only" aria-label={`Select ${name}`} checked={selected.has(path)}
                     onClick={(event) => { if (!(event.shiftKey || event.ctrlKey || event.metaKey)) selectRow(path, event, true); }}
                     onChange={() => { /* Click and keyboard activation share the selection handler. */ }} />
@@ -1027,21 +1089,6 @@ export function LocalBrowser({
           </ContextMenu>
         ) : null}
       </div>
-      {folder !== null && selectedRows.length > 0 ? (
-        <div className="flex shrink-0 items-center justify-between gap-1 border-t border-border/70 px-2 py-0.5">
-          <span className="shrink-0 text-xs text-muted-foreground" aria-live="polite">{selectedRows.length} selected</span>
-          <div className="flex flex-wrap justify-end gap-1">
-            {canManage ? <>
-              <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={operationBusy} onClick={() => startTransfer("move", selectedRows)}>Move</Button>
-              <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={operationBusy} onClick={() => startTransfer("copy", selectedRows)}>Copy</Button>
-            </> : null}
-            <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={!remoteConnected || operationBusy}
-              onClick={() => void runOperation(() => sendSelected(selectedRows))}>
-              Upload to server
-            </Button>
-          </div>
-        </div>
-      ) : null}
       {transfer !== null && transfer.destination === undefined && projectRoot !== null ? (
         <ProjectFolderPicker
           root={projectRoot}

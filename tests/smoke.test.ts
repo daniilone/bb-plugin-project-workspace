@@ -398,17 +398,38 @@ describe("end-to-end over a real SSH transport", () => {
       const partial = await send("&offset=0", "new ");
       expect(await partial.json()).toMatchObject({ size: 4 });
       expect(await readFile(destination, "utf8")).toBe("previous version");
-      const final = await send("&offset=4&final=true", "version");
+      expect((await send("&discard=true", "")).status).toBe(200);
+      expect(await readFile(destination, "utf8")).toBe("previous version");
+      expect(await readdir(server.home)).toEqual(["project.txt"]);
+
+      expect((await send("&offset=0", "new ")).status).toBe(200);
+      expect((await send("&offset=4", "version")).status).toBe(200);
+      expect(await readFile(destination, "utf8")).toBe("previous version");
+      expect((await send("&offset=4&commit=true", "")).status).toBe(409);
+
+      const final = await send("&offset=11&commit=true", "");
       expect(await final.json()).toMatchObject({ size: 11 });
       expect(await readFile(destination, "utf8")).toBe("new version");
       expect((await stat(destination)).mode & 0o777).toBe(originalPermissions);
       expect(await readdir(server.home)).toEqual(["project.txt"]);
 
-      const conflict = await send("&offset=0&final=true&keepExisting=true", "must not replace");
+      const other = "must not replace";
+      expect((await send("&offset=0&keepExisting=true", other)).status).toBe(200);
+      const conflict = await send(`&offset=${other.length}&commit=true&keepExisting=true`, "");
       expect(conflict.status).toBe(409);
       expect(await readFile(destination, "utf8")).toBe("new version");
       expect((await send("&discard=true", "")).status).toBe(200);
       expect(await readdir(server.home)).toEqual(["project.txt"]);
+
+      const created = join(server.home, "new.txt");
+      const create = (extra: string, content: string) => harness.behavior.fetchHttp("POST", base.replace("project.txt", "new.txt") + extra, {
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ data: Buffer.from(content).toString("base64") }),
+      });
+      expect((await create("&offset=0", "created")).status).toBe(200);
+      expect(await readdir(server.home)).not.toContain("new.txt");
+      expect((await create("&offset=7&commit=true", "")).status).toBe(200);
+      expect(await readFile(created, "utf8")).toBe("created");
     } finally {
       await harness.lifecycle.dispose();
     }

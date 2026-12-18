@@ -1,7 +1,7 @@
 // SSH connections page: mount list on the left (add/edit/delete/connect), remote file
 // browser on the right. Configuration is stored in the plugin's `configs`
 // setting (JSON); secrets stay server-side.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import {
   experimental_saveFile,
   experimental_useAppPanel,
@@ -29,14 +29,15 @@ import { LocalRepositoryControls } from "./local-repository-controls";
 import { parseWorkspaceRoute, projectViewPath, workspaceViews, type WorkspaceView, WORKSPACE_PATH } from "./workspace-route";
 import { PROJECT_PICKER_PATH, readWorkspaceFolders, rememberWorkspaceFolder, rememberWorkspaceSubPath } from "./workspace-state";
 import { SshTerminal } from "./ssh-terminal";
-import { copyRemoteToLocal, downloadUrl, lookupLocalDirectory, type LocalFileHandle, type LocalFolderHandle } from "./local-files";
-import { LocalBrowser, type SelectedLocalFile, type SelectedProjectEntry } from "./local-browser";
-import { clearDirtyDraft } from "./draft-store";
+import { copyRemoteToLocal, downloadUrl, listLocalDirectory, lookupLocalDirectory, type LocalFileHandle, type LocalFolderHandle } from "./local-files";
+import { HybridBrowser } from "./hybrid-browser";
+import { LocalBrowser, type LocalFileActions, type SelectedLocalFile, type SelectedProjectEntry } from "./local-browser";
+import { clearDirtyDraft, getDirtyDraft } from "./draft-store";
 import { ComparableFile, type FileComparisonTarget, type ComparableFileView } from "./file-comparison";
 import { isWindowsProjectPath, openProjectFile, projectFolderHandle, validProjectEntryName, type ProjectFolderHandle } from "./project-files";
-import { comparisonLabels, mappingsInRepository, matchMapping, setComparisonExcluded, useMappedComparison, type RemoteListing, type VisibleComparisonEntry } from "./compare-files";
+import { comparisonLabels, isExcluded, mappingsInRepository, matchMapping, setComparisonExcluded, useMappedComparison, type RemoteListing, type VisibleComparisonEntry } from "./compare-files";
 import { FolderMappingDialog, mappingPath, mappingRelative, projectWorkspace, readProjectBindings, storeProjectBindings, type FolderMapping } from "./project-folders";
-import { RemoteBrowser } from "./remote-browser";
+import { RemoteBrowser, type RemoteFileActions, type RemoteSelection } from "./remote-browser";
 import { ConfigDialog, type PasswordAction } from "./config-dialog";
 import { ConfirmDialog } from "./confirm-dialog";
 import { EmptyState, LoadingState } from "./empty-state";
@@ -58,13 +59,16 @@ import {
 } from "./session-store";
 import { baseName, errorMessage, formatBytes, joinRel, parentRel } from "./utils";
 import {
-  cancelAllUploads,
-  cancelUpload,
-  clearFinishedUploads,
+  cancelAllTransfers,
+  cancelTransfer,
+  clearFinishedTransfers,
   enqueueUploads,
   isActive,
-  useUploads,
-  type UploadView,
+  pauseTransfer,
+  resumeTransfer,
+  runDownload,
+  useTransfers,
+  type TransferView,
 } from "./upload-store";
 
 function useConfigs() {
@@ -96,6 +100,7 @@ type OpenFileTab = {
   project: string;
   target: OpenFileTarget;
   view: ComparableFileView;
+  preview: boolean;
   dirty: boolean;
 };
 
@@ -130,6 +135,7 @@ function repositoryPrefix({ checkoutPath, rootPath }: GitFileLocation): string {
 }
 
 export function SshFsPage({ subPath, projectName }: { subPath: string; projectName?: string }) {
+  const transferGroup = useId();
   const rpc = useRpc<typeof rpcContract>();
   const { configs, error, reload } = useConfigs();
   const sdk = useSdk();
@@ -162,11 +168,18 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
   const routeThread = project?.threadId;
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>(project?.view ?? "files");
   const [showMountsOnNarrowLayout, setShowMountsOnNarrowLayout] = useState(true);
-  const [fileSide, setFileSide] = useState<"local" | "server">(() => project === null ? "server" : "local");
+  const [fileSide, setFileSide] = useState<"local" | "hybrid" | "server">(() => project === null ? "server" : "local");
   const localTree = useRef<HTMLDivElement>(null);
   const serverTree = useRef<HTMLDivElement>(null);
-  const focusTree = useCallback((side: "local" | "server") => {
-    const tree = side === "local" ? localTree : serverTree;
+  const hybridTree = useRef<HTMLDivElement>(null);
+  const localActions = useRef<LocalFileActions | null>(null);
+  const remoteActions = useRef<RemoteFileActions | null>(null);
+  const [navigatorWidth, setNavigatorWidth] = useState(() => Math.min(65, Math.max(20, loadNumber("navigatorWidth", 35))));
+  useEffect(() => {
+    try { window.localStorage.setItem("project-workspace:navigatorWidth", String(navigatorWidth)); } catch { /* Storage may be unavailable. */ }
+  }, [navigatorWidth]);
+  const focusTree = useCallback((side: "local" | "hybrid" | "server") => {
+    const tree = side === "local" ? localTree : side === "hybrid" ? hybridTree : serverTree;
     if (tree.current === null) return false;
     setFileSide(side);
     tree.current.focus({ preventScroll: true });
@@ -191,6 +204,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
   const [projectTool, setProjectTool] = useState<{ kind: "terminal"; mount: string; path: string; name: string } | null>(null);
   const [bindings, setBindings] = useState(readProjectBindings);
   const workspaceWrites = useRef(new Map<string, number>());
+  const [mappingToDelete, setMappingToDelete] = useState<{ projectId: string; id: string; name: string }>();
   const [mappingDialog, setMappingDialog] = useState<"add" | "edit" | null>(null);
   const [comparisonRuleSaving, setComparisonRuleSaving] = useState(false);
   const savingComparisonRule = useRef(false);
@@ -225,6 +239,8 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
   const activeFile = projectTabs.find((tab) => tab.id === activeFileId) ?? projectTabs.at(-1);
   const [confirmGitUpload, setConfirmGitUpload] = useState<{ mount: string; uploads: PreparedUpload[] }>();
   const [filesRefresh, setFilesRefresh] = useState(0);
+  const [hybridRefresh, setHybridRefresh] = useState(0);
+  const refreshHybrid = useCallback(() => setHybridRefresh((value) => value + 1), []);
   const [remoteRefresh, setRemoteRefresh] = useState(0);
   const binding = fileProject === "" ? undefined : bindings[fileProject];
   const mapping = binding?.mappings.find((entry) => entry.id === binding.activeMapping);
@@ -234,6 +250,11 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     (a, b) => Number(b.id === binding?.activeMapping) - Number(a.id === binding?.activeMapping),
   ), [binding]);
   const mappings = useMemo(() => mappingsInRepository(checkoutMappings, prefix), [checkoutMappings, prefix]);
+  const hybridMapping = mappings.find((entry) => entry.id === mapping?.id && entry.localRoot !== undefined)
+    ?? mappings.find((entry) => entry.id === mapping?.id);
+  useEffect(() => {
+    if (fileSide === "hybrid" && !hybridMapping) setFileSide("local");
+  }, [fileSide, hybridMapping]);
   const mappedLocalPath = mappings.find(({ id, localRoot }) => id === binding?.activeMapping && localRoot !== undefined)?.localRoot;
   const relativePath = (localFolderKey === undefined ? undefined : projectFolders[localFolderKey])
     ?? (checkout && location?.rootPath === checkout.path && checkout.key === defaultCheckout?.key ? projectFolders.local : undefined)
@@ -929,6 +950,24 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     }
   };
 
+  const deleteMapping = async () => {
+    if (mappingToDelete?.projectId !== fileProject || binding === undefined || savingComparisonRule.current) return;
+    const remaining = binding.mappings.filter(({ id }) => id !== mappingToDelete.id);
+    if (remaining.length === binding.mappings.length) return;
+    savingComparisonRule.current = true;
+    setComparisonRuleSaving(true);
+    try {
+      const activeMapping = binding.activeMapping === mappingToDelete.id ? remaining[0]?.id ?? "" : binding.activeMapping;
+      await persistWorkspace(fileProject, { ...binding, mappings: remaining, activeMapping });
+      toast.success(`Removed mapping ${mappingToDelete.name}`);
+    } catch (cause) {
+      toast.error(errorMessage(cause));
+    } finally {
+      savingComparisonRule.current = false;
+      setComparisonRuleSaving(false);
+    }
+  };
+
   const updateComparisonRule = async (side: "local" | "remote", paths: string[], excluded: boolean) => {
     if (binding === undefined || savingComparisonRule.current) return;
     const changes = paths.map((path) => matchMapping(checkoutMappings, side, side === "local" ? joinRel(prefix, path) : path));
@@ -966,19 +1005,37 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     return match === undefined ? undefined : mappingPath(match.mapping.remoteRoot, match.relative);
   };
 
-  const openFileTab = (target: OpenFileTarget, path: string) => {
+  const openFileTab = (target: OpenFileTarget, path: string, preview = false) => {
     const id = JSON.stringify([fileProject, target.repositoryKey, target.server ?? path]);
-    setFileTabs((tabs) => tabs.some((tab) => tab.id === id)
-      ? tabs.map((tab) => tab.id === id ? { ...tab, view: target.initialView } : tab)
-      : [...tabs, { id, project: fileProject, target, view: target.initialView, dirty: false }]);
+    const hasDraft = target.server !== undefined && getDirtyDraft(target.server.mount, target.server.path) !== undefined;
+    setFileTabs((tabs) => {
+      const retained = tabs.filter((tab) => tab.project !== fileProject || tab.id === id || !tab.preview || tab.dirty);
+      const existing = retained.find((tab) => tab.id === id);
+      if (existing) {
+        return retained.map((tab) => tab.id === id
+          ? { ...tab, view: target.initialView, preview: tab.preview && preview && !hasDraft }
+          : tab);
+      }
+      return [...retained, { id, project: fileProject, target, view: target.initialView, preview: preview && !hasDraft, dirty: false }];
+    });
     setActiveFileId(id);
-    if (target.initialView !== "diff") setFileSide(target.initialView);
     if (workspaceView !== "files") showWorkspaceView("files");
+  };
+
+  const pinFileTab = (id: string) => {
+    setFileTabs((tabs) => tabs.map((tab) => tab.id === id && tab.preview ? { ...tab, preview: false } : tab));
+  };
+
+  const updateFileDirty = (id: string, dirty: boolean) => {
+    setFileTabs((tabs) => {
+      const tab = tabs.find((entry) => entry.id === id);
+      if (!tab || (tab.dirty === dirty && (!dirty || !tab.preview))) return tabs;
+      return tabs.map((entry) => entry.id === id ? { ...entry, dirty, preview: entry.preview && !dirty } : entry);
+    });
   };
 
   const selectFileTab = (tab: OpenFileTab, view = tab.view) => {
     setActiveFileId(tab.id);
-    if (view === "server" || view === "local") setFileSide(view);
     if (view !== tab.view) {
       setFileTabs((tabs) => tabs.map((entry) => entry.id === tab.id ? { ...entry, view } : entry));
     }
@@ -996,16 +1053,18 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     setFileTabs((tabs) => tabs.filter((tab) => tab.id !== id));
   };
 
-  const openLocalFile = (path: string, browserFile?: LocalFileHandle, view?: "local") => {
+  const openLocalFile = (path: string, browserFile?: LocalFileHandle, view?: "local", available?: readonly FolderMapping[], preview = false) => {
     const file = comparisonRoot?.fileAt(path) ?? browserFile;
     if (file === undefined) return;
-    const serverPath = mappedServerPath(path);
+    const serverPath = mappedServerPath(path, available);
     const server = serverPath !== undefined && selectedConfig?.connected
       ? { mount: selectedConfig.name, path: serverPath }
       : undefined;
-    if (server !== undefined && !canCheck && repositoryKey !== undefined) {
-      pendingFileCheck.current = { key: repositoryKey, path };
-    } else checkPath("local", path);
+    if (!preview) {
+      if (server !== undefined && !canCheck && repositoryKey !== undefined) {
+        pendingFileCheck.current = { key: repositoryKey, path };
+      } else checkPath("local", path);
+    }
     openFileTab({
       name: file.name,
       localFile: file,
@@ -1015,14 +1074,14 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
       relative: serverPath === undefined ? undefined : path,
       server,
       initialView: view ?? (server === undefined ? "local" : "diff"),
-    }, path);
+    }, path, preview);
   };
 
-  const openServerComparison = (path: string, entry: Pick<FsEntry, "name" | "kind">, view?: "server"): boolean => {
+  const openServerComparison = (path: string, entry: Pick<FsEntry, "name" | "kind">, view?: "server", available = mappings, preview = false): boolean => {
     if (selectedConfig === null) return false;
-    const match = matchMapping(mappings, "remote", path);
+    const match = matchMapping(available, "remote", path);
     if (match === undefined) return false;
-    if (entry.kind === "file") checkPath("remote", path);
+    if (!preview && entry.kind === "file") checkPath("remote", path);
     const localPath = match.mapping.localRoot === undefined ? undefined : mappingPath(match.mapping.localRoot, match.relative);
     openFileTab({
       name: entry.name,
@@ -1032,7 +1091,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
       relative: localPath,
       server: { mount: selectedConfig.name, path },
       initialView: view ?? (comparisonRoot === null || localPath === undefined ? "server" : "diff"),
-    }, path);
+    }, path, preview);
     return true;
   };
 
@@ -1047,63 +1106,158 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
       groups.set(key, group);
     }
     for (const group of groups.values()) {
-      enqueueUploads({ pluginId, mount: mountName, ...group, staged: fileProject !== "", projectId: fileProject || undefined });
+      enqueueUploads({ pluginId, mount: mountName, ...group, projectId: fileProject || undefined });
     }
     toast.success(`Queued ${uploads.length} ${uploads.length === 1 ? "file" : "files"} for the server`);
   };
 
-  const downloadLocalSelection = async (selection: SelectedProjectEntry[]) => {
+  type MappedDownloadTarget = {
+    label: string;
+    path: string;
+    kind: "file" | "directory";
+    side: "local" | "remote";
+  };
+
+  const downloadMappedSelection = async (targets: MappedDownloadTarget[]) => {
     if (!selectedConfig?.connected || comparisonRoot === null || location === undefined) throw new Error("The project or its SSH connection is unavailable.");
     const root = comparisonRoot;
     const windows = isWindowsProjectPath(location.rootPath);
     const mountName = selectedConfig.name;
 
-    const downloadFile = async (local: string, remote: string) => {
-      const directory = await lookupLocalDirectory(root, parentRel(local), true);
-      if (directory === null) throw new Error(`The local folder for ${local} is unavailable.`);
-      const name = baseName(local);
-      let mode: "replace" | "create" = "replace";
-      try {
-        await directory.getFileHandle(name);
-      } catch (cause) {
-        if (!(cause instanceof DOMException) || cause.name !== "NotFoundError") throw cause;
-        mode = "create";
-      }
-      await copyRemoteToLocal(directory, name, downloadUrl(pluginId, mountName, remote), mode);
-    };
+    const first = targets[0];
+    if (!first) return;
+    const aggregate = targets.length > 1 || first.kind === "directory";
+    const name = targets.length === 1 ? first.label : `${targets.length} selected items`;
+    await runDownload({ mount: mountName, projectId: fileProject || undefined, path: first.path, name, target: parentRel(first.path) }, async (progress) => {
+      const downloadFile = async (local: string, remote: string) => {
+        await progress.control.checkpoint();
+        progress.current(local);
+        const directory = await lookupLocalDirectory(root, parentRel(local), true);
+        if (directory === null) throw new Error(`The local folder for ${local} is unavailable.`);
+        const name = baseName(local);
+        let mode: "replace" | "create" = "replace";
+        try {
+          await directory.getFileHandle(name);
+        } catch (cause) {
+          if (!(cause instanceof DOMException) || cause.name !== "NotFoundError") throw cause;
+          mode = "create";
+        }
+        await copyRemoteToLocal(directory, name, downloadUrl(pluginId, mountName, remote), mode, progress, aggregate);
+      };
 
-    const downloadFolder = async (local: string, remote: string, mappingId: string): Promise<void> => {
-      const listing = await rpc.call("fs_list", { mount: mountName, path: remote || "." });
-      if (listing.truncated) throw new Error(`Server listing is incomplete for ${remote || "/"}.`);
-      if (await lookupLocalDirectory(root, local, true) === null) throw new Error(`Folder unavailable: ${local}`);
-      const entries = listing.entries.filter(({ kind }) => kind === "file" || kind === "dir");
-      const names = new Set(entries.map(({ name }) => windows ? name.toLowerCase() : name));
-      if (names.size !== entries.length || entries.some(({ name }) => !validProjectEntryName(name, windows))) {
-        throw new Error("The server folder contains names that conflict or are invalid on this machine.");
+      const downloadFolder = async (local: string, remote: string, mappingId: string): Promise<void> => {
+        await progress.control.checkpoint();
+        const listing = await rpc.call("fs_list", { mount: mountName, path: remote || "." });
+        if (listing.truncated) throw new Error(`Server listing is incomplete for ${remote || "/"}.`);
+        if (await lookupLocalDirectory(root, local, true) === null) throw new Error(`Folder unavailable: ${local}`);
+        const entries = listing.entries.filter(({ kind }) => kind === "file" || kind === "dir");
+        const names = new Set(entries.map(({ name }) => windows ? name.toLowerCase() : name));
+        if (names.size !== entries.length || entries.some(({ name }) => !validProjectEntryName(name, windows))) {
+          throw new Error("The server folder contains names that conflict or are invalid on this machine.");
+        }
+        for (const entry of entries) {
+          const localChild = joinRel(local, entry.name);
+          const childMatch = matchMapping(mappings, "local", localChild);
+          if (childMatch?.mapping.id !== mappingId || isExcluded(childMatch)) continue;
+          const remoteChild = joinRel(remote, entry.name);
+          if (entry.kind === "dir") await downloadFolder(localChild, remoteChild, mappingId);
+          else if (entry.kind === "file") await downloadFile(localChild, remoteChild);
+        }
+      };
+
+      const failures: string[] = [];
+      for (const { path, kind, side } of targets) {
+        try {
+          const match = matchMapping(mappings, side, path);
+          if (match === undefined || match.mapping.localRoot === undefined) {
+            throw new Error(side === "local" ? "Map this item to a server folder first." : "Map this item to a local folder first.");
+          }
+          if (isExcluded(match)) throw new Error("Excluded from mapping.");
+          const local = side === "local" ? path : mappingPath(match.mapping.localRoot, match.relative);
+          const remote = side === "remote" ? path : mappingPath(match.mapping.remoteRoot, match.relative);
+          if (kind === "directory") await downloadFolder(local, remote, match.mapping.id);
+          else await downloadFile(local, remote);
+          checkPath(side, path);
+        } catch (cause) {
+          progress.control.signal.throwIfAborted();
+          failures.push(path + ": " + errorMessage(cause));
+        }
       }
-      for (const entry of entries) {
-        const localChild = joinRel(local, entry.name);
-        if (matchMapping(mappings, "local", localChild)?.mapping.id !== mappingId) continue;
-        const remoteChild = joinRel(remote, entry.name);
-        if (entry.kind === "dir") await downloadFolder(localChild, remoteChild, mappingId);
-        else if (entry.kind === "file") await downloadFile(localChild, remoteChild);
+      if (failures.length > 0) throw new Error(failures.join(" • "));
+    }).catch((cause) => {
+      if (!(cause instanceof DOMException && cause.name === "AbortError")) throw cause;
+    });
+  };
+
+  const downloadLocalSelection = async (selection: SelectedProjectEntry[]) => {
+    await downloadMappedSelection(selection.map(({ path, entry }) => ({
+      label: baseName(path),
+      path,
+      kind: entry.kind === "directory" ? "directory" : "file",
+      side: "local",
+    })));
+  };
+
+  const downloadRemoteSelection = async (selection: RemoteSelection[]) => {
+    try {
+      await downloadMappedSelection(selection.map(({ path, entry }) => ({
+        label: entry.name || baseName(path) || selectedConfig?.name || "folder",
+        path,
+        kind: entry.kind === "dir" ? "directory" : "file",
+        side: "remote",
+      })));
+    } finally {
+      setLocalRefresh((value) => value + 1);
+      refreshHybrid();
+    }
+  };
+
+  const uploadRemoteSelection = async (selection: RemoteSelection[]) => {
+    if (!selectedConfig?.connected || comparisonRoot === null || location === undefined) {
+      throw new Error("The project or its SSH connection is unavailable.");
+    }
+    const root = comparisonRoot;
+    const files: SelectedLocalFile[] = [];
+    const emptyFolders: string[] = [];
+    const visitLocalFolder = async (localPath: string) => {
+      const directory = await lookupLocalDirectory(root, localPath);
+      if (directory === null) throw new Error(`Local folder not found: ${localPath || "/"}`);
+      const children = await listLocalDirectory(directory);
+      if (children.length === 0) {
+        emptyFolders.push(localPath);
+        return;
+      }
+      for (const child of children) {
+        const childPath = joinRel(localPath, child.handle.name);
+        const childMatch = matchMapping(mappings, "local", childPath);
+        if (childMatch !== undefined && isExcluded(childMatch)) continue;
+        if (child.kind === "file") files.push({ handle: child.handle, path: childPath });
+        else await visitLocalFolder(childPath);
       }
     };
-
-    const failures: string[] = [];
     for (const { path, entry } of selection) {
-      try {
-        const match = matchMapping(mappings, "local", path);
-        if (match === undefined) throw new Error("Map this item to a server folder first.");
-        const remote = mappingPath(match.mapping.remoteRoot, match.relative);
-        if (entry.kind === "directory") await downloadFolder(path, remote, match.mapping.id);
-        else await downloadFile(path, remote);
-        checkPath("local", path);
-      } catch (cause) {
-        failures.push(path + ": " + errorMessage(cause));
+      const match = matchMapping(mappings, "remote", path);
+      if (match === undefined || match.mapping.localRoot === undefined) throw new Error("Map this item to a local folder first.");
+      if (isExcluded(match)) throw new Error("Excluded from mapping.");
+      const localPath = mappingPath(match.mapping.localRoot, match.relative);
+      if (entry.kind === "dir") {
+        await visitLocalFolder(localPath);
+      } else {
+        const directory = await lookupLocalDirectory(root, parentRel(localPath));
+        if (directory === null) throw new Error(`Local file not found: ${localPath}`);
+        let handle: LocalFileHandle;
+        try {
+          handle = await directory.getFileHandle(baseName(localPath));
+        } catch (cause) {
+          if (cause instanceof DOMException && cause.name === "NotFoundError") {
+            throw new Error(`Local file not found: ${localPath}`);
+          }
+          throw cause;
+        }
+        files.push({ handle, path: localPath });
       }
     }
-    if (failures.length > 0) throw new Error(failures.join(" • "));
+    await uploadLocalFiles(files, emptyFolders);
   };
 
   const uploadLocalFiles = async (selection: SelectedLocalFile[], emptyFolders: string[] = []) => {
@@ -1112,6 +1266,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     const fallback = fileProject === "" ? getMountCwd(mountName) : getProjectCwd();
     for (const path of emptyFolders) {
       const match = matchMapping(mappings, "local", path);
+      if (match !== undefined && isExcluded(match)) throw new Error(`Excluded from mapping: ${path}`);
       const target = match === undefined ? joinRel(fallback, path) : mappingPath(match.mapping.remoteRoot, match.relative);
       if (target !== "") await rpc.call("fs_mkdir", { mount: mountName, path: target, recursive: true });
     }
@@ -1136,6 +1291,8 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     const prefix = repositoryPrefix(location);
     const targets = paths.map((path) => {
       const relativePath = joinRel(prefix, path);
+      const match = matchMapping(checkoutMappings, "local", relativePath);
+      if (match !== undefined && isExcluded(match)) throw new Error(`Excluded from mapping: ${relativePath}`);
       return mappedServerPath(relativePath, checkoutMappings) ?? joinRel(getProjectCwd(), relativePath);
     });
     const duplicate = targets.find((target, index) => targets.indexOf(target) !== index);
@@ -1591,7 +1748,6 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
             </div>
           )}
         </div>
-        <UploadStatusPanel />
         <details className="group border-t border-border/70 px-3 py-2 text-[11px] text-muted-foreground">
           <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
             <span className="font-medium text-foreground/80">Secrets &amp; CLI</span>
@@ -1664,41 +1820,6 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
             kind: "terminal", mount: selectedConfig.name, path: mapping.remoteRoot || ".", name: "Git terminal",
           }) : undefined} /> : null}
         <div className={cn("min-h-0 min-w-0 flex-1 flex-col", workspaceView === "files" ? "flex" : "hidden")}>
-        <div className={cn("flex shrink-0 flex-wrap items-center gap-1 border-b border-border p-1", activeFile === undefined && "@2xl:hidden")} role="group" aria-label="File browser">
-          {(["local", "server"] as const).map((side) => (
-            <Button key={side} size="sm" className="h-6 px-2 pointer-coarse:h-9" variant={fileSide === side ? "secondary" : "ghost"} aria-pressed={fileSide === side} onClick={() => { if (!focusTree(side)) setFileSide(side); }}>
-              {side === "local" ? "Local files" : "Server files"}
-            </Button>
-          ))}
-        </div>
-        {mapping !== undefined ? (
-          <div className="flex min-h-6 shrink-0 flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-border px-2 py-0.5 text-xs" aria-live="polite">
-            <span className="break-all font-mono">{binding?.mount}:/{mapping.remoteRoot}</span>
-            {comparisonCounts.length === 0 ? <span className="text-muted-foreground">Visible files are checked by size. Check all to include subfolders.</span> : (
-              (["changed", "local", "server", "same", "pending", "unknown", "excluded"] as const).map((status) => {
-                const count = comparisonCounts.filter((value) => value === status).length;
-                return count === 0 ? null : <span key={status}>{count} {comparisonLabels[status].toLowerCase()}</span>;
-              })
-            )}
-            <div className="ml-auto flex items-center gap-1">
-              <Button
-                variant={backgroundSync ? "secondary" : "outline"}
-                size="sm"
-                className="h-6 gap-1.5 px-2 text-xs pointer-coarse:h-9"
-                aria-pressed={backgroundSync}
-                disabled={!backgroundSync && (!canCheck || !mappings.some((entry) => entry.localRoot !== undefined))}
-                onClick={() => setBackgroundSync((value) => !value)}
-                title={backgroundSync ? "Stop background sync" : "Start background sync"}
-              >
-                <span className={cn("size-1.5 rounded-full", backgroundSync ? (indexing ? "animate-pulse bg-amber-500" : "bg-emerald-500") : "bg-muted-foreground/50")} aria-hidden="true" />
-                Background sync
-              </Button>
-              <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={!canCheck || checkingAll || !mappings.some((entry) => entry.localRoot !== undefined)} onClick={checkAll}>
-                {checkingAll ? "Checking…" : "Check all"}
-              </Button>
-            </div>
-          </div>
-        ) : null}
         {fileProject === "" && connectedTabs.length > 0 ? (
           <div
             className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border/70 bg-muted/30 px-2 pt-1.5"
@@ -1729,25 +1850,105 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
             })}
           </div>
         ) : null}
-        <div className={cn("grid min-h-0 min-w-0 flex-1", activeFile === undefined
-          ? "grid-rows-1 @2xl:grid-cols-2"
-          : "grid-rows-[minmax(0,3fr)_minmax(0,7fr)] @2xl:grid-cols-[minmax(0,3fr)_minmax(0,7fr)] @2xl:grid-rows-1")} onFocus={(event) => {
-          if (event.target === localTree.current) {
-            lastFocusedFileTree.current = localTree.current;
-            setFileSide("local");
-          }
-          if (event.target === serverTree.current) {
-            lastFocusedFileTree.current = serverTree.current;
-            setFileSide("server");
-          }
-        }}>
-          <div className={cn("min-h-0 min-w-0 @2xl:border-r @2xl:border-border", fileSide !== "local" &&
-            (activeFile === undefined ? "hidden @2xl:block" : "hidden"))}>
+        <div className="grid min-h-0 min-w-0 flex-1 grid-rows-[minmax(0,3fr)_minmax(0,7fr)] @2xl:grid-cols-[minmax(0,var(--navigator-width))_0.25rem_minmax(0,1fr)] @2xl:grid-rows-1"
+          style={{ "--navigator-width": navigatorWidth + "%" } as CSSProperties}
+          onFocus={(event) => {
+            if (event.target === localTree.current || event.target === serverTree.current || event.target === hybridTree.current) {
+              lastFocusedFileTree.current = event.target as HTMLDivElement;
+            }
+          }}>
+          <div className="flex min-h-0 min-w-0 flex-col">
+            <div className="relative flex min-h-8 shrink-0 items-center gap-1 border-b border-border px-1 py-0.5">
+              <div role="group" aria-label="File browser" className="flex min-w-0 items-center gap-0.5">
+                {(fileProject === "" ? ["local", "server"] as const : ["local", "hybrid", "server"] as const).map((side) => (
+                  <Button key={side} type="button" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9"
+                    variant={fileSide === side ? "secondary" : "ghost"} aria-pressed={fileSide === side}
+                    disabled={side === "hybrid" && !hybridMapping}
+                    title={side === "hybrid" && !hybridMapping ? "Create a folder mapping to use Hybrid" : undefined}
+                    onClick={() => setFileSide(side)}>
+                    {{ local: "Local", hybrid: "Hybrid", server: "Server" }[side]}
+                  </Button>
+                ))}
+              </div>
+              {fileProject !== "" && workspaceView === "files" && (
+                <details className="ml-auto min-w-0">
+                  <summary title="Connection, mapping and comparison" className="flex h-6 cursor-pointer list-none items-center gap-1 rounded px-1.5 text-xs hover:bg-state-hover [&::-webkit-details-marker]:hidden">
+                    <Icon name="Settings" className="size-3.5 shrink-0" />
+                    <span className="truncate">{mapping?.name ?? "File settings"}</span>
+                  </summary>
+                  <div className="absolute inset-x-1 top-full z-40 space-y-2 rounded-md border border-border bg-popover p-2 shadow-md">
+                    <div role="group" aria-label="Server file settings" className="flex min-w-0 flex-col gap-2 py-1">
+                      <div role="group" aria-label="Connection" className="flex flex-wrap items-center gap-1">
+                        <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" onClick={() => setConfigDialog(selectedConfig === null ? { mode: "add" } : { mode: "edit", config: selectedConfig })}>SSH connection</Button>
+                        {selectedConfig !== null && (
+                          <>
+                            <span className="max-w-32 truncate text-muted-foreground" title={selectedConfig.host}>{selectedConfig.host}</span>
+                            <Button variant="ghost" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={busyName === selectedConfig.name} onClick={() => void (selectedConfig.connected ? disconnect(selectedConfig.name) : connect(selectedConfig.name))}>
+                              {selectedConfig.connected ? "Disconnect" : "Connect"}
+                            </Button>
+                          </>
+                        )}
+                      </div>
+                      <div role="group" aria-label="Mappings" className="flex flex-wrap items-center gap-1">
+                        {binding !== undefined && binding.mappings.length > 0 && (
+                          <label className="flex items-center gap-1.5">
+                            Mapping
+                            <select aria-label="Folder mapping" disabled={comparisonRuleSaving} value={mapping?.id ?? ""} onChange={(event) => void chooseMapping(event.target.value)} className="h-6 min-w-0 max-w-32 rounded-md border border-input bg-background px-1.5 text-xs pointer-coarse:h-9">
+                              {binding.mappings.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+                            </select>
+                          </label>
+                        )}
+                        <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={selectedConfig === null || comparisonRuleSaving} onClick={() => setMappingDialog("add")}>Add mapping</Button>
+                        {mapping !== undefined && <Button variant="ghost" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={comparisonRuleSaving} onClick={() => setMappingDialog("edit")}>Edit mapping</Button>}
+                        {mapping !== undefined && (
+                          <Button variant="ghost" size="sm" className="h-6 px-2 text-xs text-destructive pointer-coarse:h-9"
+                            disabled={comparisonRuleSaving} onClick={() => setMappingToDelete({ projectId: fileProject, id: mapping.id, name: mapping.name })}>
+                            Delete mapping
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                    {mapping !== undefined ? (
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs" aria-live="polite">
+                        <span className="break-all font-mono">{binding?.mount}:/{mapping.remoteRoot}</span>
+                        {comparisonCounts.length === 0 ? <span className="text-muted-foreground">Visible files are checked by size. Check all to include subfolders.</span> : (
+                          (["changed", "local", "server", "same", "pending", "unknown", "excluded"] as const).map((status) => {
+                            const count = comparisonCounts.filter((value) => value === status).length;
+                            return count === 0 ? null : <span key={status}>{count} {comparisonLabels[status].toLowerCase()}</span>;
+                          })
+                        )}
+                        <div className="flex flex-wrap items-center gap-1">
+                          <Button
+                            variant={backgroundSync ? "secondary" : "outline"}
+                            size="sm"
+                            className="h-6 gap-1.5 px-2 text-xs pointer-coarse:h-9"
+                            aria-pressed={backgroundSync}
+                            disabled={!backgroundSync && (!canCheck || !mappings.some((entry) => entry.localRoot !== undefined))}
+                            onClick={() => setBackgroundSync((value) => !value)}
+                            title={backgroundSync ? "Stop background sync" : "Start background sync"}
+                          >
+                            <span className={cn("size-1.5 rounded-full", backgroundSync ? (indexing ? "animate-pulse bg-amber-500" : "bg-emerald-500") : "bg-muted-foreground/50")} aria-hidden="true" />
+                            Background sync
+                          </Button>
+                          <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={!canCheck || checkingAll || !mappings.some((entry) => entry.localRoot !== undefined)} onClick={checkAll}>
+                            {checkingAll ? "Checking…" : "Check all"}
+                          </Button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                </details>
+              )}
+            </div>
+            <div className={cn("min-h-0 min-w-0 flex-1", fileSide !== "local" && "hidden")}>
             <LocalBrowser
               treeRef={localTree}
               switchTree={(backward) => !backward && focusTree("server")}
+              actionRef={localActions}
+              onFilesChanged={refreshHybrid}
               key={JSON.stringify([fileProject, treeKey])}
               projectId={fileProject || undefined}
+              projectPathPrefix={prefix}
               repository={location}
               gitDestination={destination}
               relativePath={fileProject === "" ? undefined : relativePath}
@@ -1756,13 +1957,14 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
               checkoutBrowser={checkoutBrowser === undefined ? undefined : { ...checkoutBrowser, navigate: navigateCheckout }}
               initialSelection={entryOnCheckoutOpen?.key === repositoryKey ? entryOnCheckoutOpen?.path : undefined}
               onProjectRootChange={setLocalRoot}
-              onVisibleEntries={fileProject === "" ? undefined : setLocalEntries}
+              onVisibleEntries={fileProject === "" || fileSide === "hybrid" ? undefined : setLocalEntries}
               mappings={mappings}
               statuses={statuses.local}
               onCheckStatuses={canCheck ? (paths) => checkPaths("local", paths) : undefined}
               comparisonRuleSaving={comparisonRuleSaving}
               onSetComparisonExcluded={fileProject === "" ? undefined : (paths, excluded) => void updateComparisonRule("local", paths, excluded)}
-              onOpenFile={(file, path, view) => openLocalFile(path, file, view)}
+              onOpenFile={(file, path) => openLocalFile(path, file, "local")}
+              onPreviewFile={(file, path) => openLocalFile(path, file, "local", undefined, true)}
               onOpenGit={fileProject === "" ? undefined : () => showWorkspaceView("git")}
               renderRepositoryControls={fileProject === "" || workspaceView !== "files" ? undefined : (path, clearSelection, refresh) => (
                 <LocalRepositoryControls repositories={repositories} path={path} refresh={refresh}
@@ -1776,38 +1978,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
               onUpload={uploadLocalFiles}
             />
           </div>
-          <section aria-label="Server files" className={cn("min-h-0 min-w-0 flex-col", fileSide === "server" ? "flex" : activeFile === undefined ? "hidden @2xl:flex" : "hidden")}>
-            <header className={cn("shrink-0 items-center gap-2 border-b border-border/70 bg-card/30 px-2 text-xs",
-              fileProject !== "" ? "flex" : activeFile === undefined ? "hidden py-1 @2xl:flex" : "hidden")}>
-              <h2 className="shrink-0 whitespace-nowrap font-medium" onClick={() => focusTree("server")}>Server files</h2>
-              {fileProject !== "" && workspaceView === "files" && (
-                <div role="group" aria-label="Server file settings" className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto py-1">
-                  <div role="group" aria-label="Connection" className="flex shrink-0 items-center gap-1">
-                    <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" onClick={() => setConfigDialog(selectedConfig === null ? { mode: "add" } : { mode: "edit", config: selectedConfig })}>SSH connection</Button>
-                    {selectedConfig !== null && (
-                      <>
-                        <span className="max-w-32 truncate text-muted-foreground" title={selectedConfig.host}>{selectedConfig.host}</span>
-                        <Button variant="ghost" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={busyName === selectedConfig.name} onClick={() => void (selectedConfig.connected ? disconnect(selectedConfig.name) : connect(selectedConfig.name))}>
-                          {selectedConfig.connected ? "Disconnect" : "Connect"}
-                        </Button>
-                      </>
-                    )}
-                  </div>
-                  <div role="group" aria-label="Mappings" className="flex shrink-0 items-center gap-1 border-l border-border pl-2">
-                    {binding !== undefined && binding.mappings.length > 0 && (
-                      <label className="flex items-center gap-1.5">
-                        Mapping
-                        <select aria-label="Folder mapping" disabled={comparisonRuleSaving} value={mapping?.id ?? ""} onChange={(event) => void chooseMapping(event.target.value)} className="h-6 min-w-0 max-w-32 rounded-md border border-input bg-background px-1.5 text-xs pointer-coarse:h-9">
-                          {binding.mappings.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
-                        </select>
-                      </label>
-                    )}
-                    <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={selectedConfig === null || comparisonRuleSaving} onClick={() => setMappingDialog("add")}>Add mapping</Button>
-                    {mapping !== undefined && <Button variant="ghost" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={comparisonRuleSaving} onClick={() => setMappingDialog("edit")}>Edit mapping</Button>}
-                  </div>
-                </div>
-              )}
-            </header>
+          <section aria-label="Server files" className={cn("min-h-0 min-w-0 flex-1 flex-col", fileSide === "server" ? "flex" : "hidden")}>
             <div className={cn("min-h-0 flex-1", !selectedConfig?.connected && "overflow-y-auto")}>
               {selectedConfig?.connectionState === "reconnecting" && <div role="status" className="px-3 py-1 text-xs text-muted-foreground">Reconnecting to {selectedConfig.name}…</div>}
               {selectedConfig === null || (!selectedConfig.connected && selectedConfig.connectionState !== "reconnecting") ? (
@@ -1842,6 +2013,8 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
                 <RemoteBrowser
                   treeRef={serverTree}
                   switchTree={() => focusTree("local")}
+                  actionRef={remoteActions}
+                  onFilesChanged={refreshHybrid}
                   // Remount on connect/disconnect so the tree starts fresh from
                   // the remembered directory.
                   key={JSON.stringify([selectedConfig.name, treeKey])}
@@ -1853,15 +2026,14 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
                     else changeFolder("server", cwd);
                   }}
                   mappings={mappings}
-                  onVisibleEntries={fileProject === "" ? undefined : setRemoteEntries}
+                  onVisibleEntries={fileProject === "" || fileSide === "hybrid" ? undefined : setRemoteEntries}
                   comparisonRuleSaving={comparisonRuleSaving}
                   onSetComparisonExcluded={fileProject === "" ? undefined : (paths, excluded) => void updateComparisonRule("remote", paths, excluded)}
-                  onCompare={fileProject === "" ? undefined : openServerComparison}
                   projectId={fileProject || undefined}
                   isEditorOpen={(mount, path) => projectTabs.some(({ target }) => target.server?.mount === mount && target.server.path === path)}
-                  onOpenEditor={({ mount, path, name }) => {
-                    if (mount === selectedConfig.name && openServerComparison(path, { name, kind: "file" }, "server")) return;
-                    openFileTab({ name, repositoryKey, server: { mount, path }, initialView: "server" }, path);
+                  onOpenEditor={({ mount, path, name, preview }) => {
+                    if (mount === selectedConfig.name && openServerComparison(path, { name, kind: "file" }, "server", undefined, preview)) return;
+                    openFileTab({ name, repositoryKey, server: { mount, path }, initialView: "server" }, path, preview);
                   }}
                   onProjectTool={fileProject === "" ? undefined : setProjectTool}
                   statuses={statuses.remote}
@@ -1870,50 +2042,105 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
                   localDirectory={localDirectory}
                   mappedLocalRoot={fileProject === "" ? undefined : localRoot}
                   onLocalCopy={() => setLocalRefresh((value) => value + 1)}
+                  onDownloadToLocal={fileProject === "" ? undefined : downloadRemoteSelection}
+                  onUploadFromLocal={fileProject === "" ? undefined : uploadRemoteSelection}
                 />
               )}
             </div>
           </section>
-          {activeFile !== undefined && (
-            <section aria-label="File editor" className="flex min-h-0 min-w-0 flex-col border-t border-border @2xl:border-l @2xl:border-t-0">
-              <div role="tablist" aria-label="Open files" className="flex shrink-0 overflow-x-auto border-b border-border bg-muted/30">
-                {projectTabs.map((tab) => {
-                  const path = tab.target.git?.path ?? tab.target.relative ?? tab.target.server?.path ?? tab.target.name;
-                  return (
-                    <div key={tab.id} className={cn("flex min-w-0 shrink-0 items-center border-r border-border", tab.id === activeFile.id && "bg-background")}>
-                      <Button type="button" role="tab" aria-selected={tab.id === activeFile.id} variant="ghost" size="sm"
-                        title={path} className="max-w-48 rounded-none" onClick={() => selectFileTab(tab)}>
-                        <span className="truncate">{tab.target.name}</span>
-                        {tab.dirty && <span aria-label="Unsaved changes" className="size-1.5 shrink-0 rounded-full bg-amber-500" />}
-                      </Button>
-                      <Button type="button" aria-label={`Close ${tab.target.name}`} variant="ghost" size="icon" className="mr-1 size-6"
-                        onClick={() => tab.dirty ? setDiscardFileId(tab.id) : closeFileTab(tab.id)}>
-                        <span aria-hidden="true">&times;</span>
-                      </Button>
-                    </div>
-                  );
-                })}
-              </div>
-              {projectTabs.map((tab) => (
-                <div key={tab.id} role="tabpanel" aria-label={tab.target.git?.path ?? tab.target.relative ?? tab.target.name}
-                  hidden={tab.id !== activeFile.id} className={cn("min-h-0 flex-1 flex-col", tab.id === activeFile.id && "flex")}>
-                  <ComparableFile target={tab.target} inlineView={{ view: tab.view, select: (view) => selectFileTab(tab, view) }}
-                    onDirty={(dirty) => setFileTabs((tabs) => tabs.some((entry) => entry.id === tab.id && entry.dirty !== dirty)
-                      ? tabs.map((entry) => entry.id === tab.id ? { ...entry, dirty } : entry) : tabs)}
-                    onFilesChanged={() => {
-                      setFilesRefresh((value) => value + 1);
-                      if (tab.target.server !== undefined && tab.target.repositoryKey === repositoryKey &&
-                          tab.target.server.mount === selectedConfig?.name) checkPath("remote", tab.target.server.path);
-                    }} />
-                </div>
-              ))}
-            </section>
+          {fileSide === "hybrid" && hybridMapping && (
+            <div className="min-h-0 min-w-0 flex-1">
+              <HybridBrowser key={JSON.stringify([treeKey, selectedConfig?.name, hybridMapping.id, hybridMapping.localRoot, hybridMapping.remoteRoot])}
+                localRoot={comparisonRoot} mapping={hybridMapping} readRemote={selectedConfig?.connected ? readRemoteFolder : undefined}
+                refreshVersion={localRefresh + filesRefresh + remoteRefresh + hybridRefresh}
+                treeRef={hybridTree} localActions={localActions} remoteActions={remoteActions}
+                localStatuses={statuses.local} remoteStatuses={statuses.remote}
+                onLocalEntries={setLocalEntries} onRemoteEntries={setRemoteEntries} onCheck={checkPath}
+                onOpen={(local, remote, preview) => {
+                  if (local?.entry.kind === "file") openLocalFile(local.path, local.entry.handle, undefined, [hybridMapping], preview);
+                  else if (remote && selectedConfig && remote.entry.kind !== "other") {
+                    if (!openServerComparison(remote.path, remote.entry, undefined, [hybridMapping], preview)) {
+                      openFileTab({ name: remote.entry.name, repositoryKey, server: { mount: selectedConfig.name, path: remote.path }, initialView: "server" }, remote.path, preview);
+                    }
+                  }
+                }} />
+            </div>
           )}
+          </div>
+            <div role="separator" aria-label="Resize file navigator" aria-orientation="vertical"
+              aria-valuemin={20} aria-valuemax={65} aria-valuenow={navigatorWidth} tabIndex={0}
+              className="hidden cursor-col-resize touch-none border-l border-border hover:bg-primary/30 focus-visible:bg-primary/30 @2xl:block"
+              onPointerDown={(event) => {
+                if (event.button !== 0) return;
+                event.preventDefault();
+                event.currentTarget.focus();
+                event.currentTarget.setPointerCapture(event.pointerId);
+              }}
+              onPointerMove={(event) => {
+                if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+                const bounds = event.currentTarget.parentElement!.getBoundingClientRect();
+                if (bounds.width > 0) setNavigatorWidth(Math.max(20, Math.min(65, Math.round((event.clientX - bounds.left) / bounds.width * 100))));
+              }}
+              onKeyDown={(event) => {
+                if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                event.preventDefault();
+                setNavigatorWidth((width) => Math.max(20, Math.min(65, width + (event.key === "ArrowLeft" ? -5 : 5))));
+              }} />
+            <section aria-label="File editor" className="flex min-h-0 min-w-0 flex-col border-t border-border @2xl:border-t-0">
+              {activeFile === undefined ? (
+                <EmptyState icon="FileText" title="No file open" description="Click a file to preview it. Double-click to keep it open." className="min-h-0 flex-1 overflow-auto" />
+              ) : (
+                <>
+                  <div role="tablist" aria-label="Open files" className="flex shrink-0 overflow-x-auto border-b border-border bg-muted/30">
+                    {projectTabs.map((tab) => {
+                      const path = tab.target.git?.path ?? tab.target.relative ?? tab.target.server?.path ?? tab.target.name;
+                      return (
+                        <div key={tab.id} className={cn("flex min-w-0 shrink-0 items-center border-r border-border", tab.id === activeFile.id && "bg-background")}>
+                          <Button type="button" role="tab" aria-selected={tab.id === activeFile.id} variant="ghost" size="sm"
+                            title={tab.preview ? `${path} · Double-click to keep open` : path}
+                            data-preview={tab.preview || undefined} className="max-w-48 rounded-none"
+                            onClick={() => selectFileTab(tab)} onDoubleClick={() => pinFileTab(tab.id)}>
+                            <span className={cn("truncate", tab.preview && "italic")}>{tab.target.name}</span>
+                            {tab.dirty && <span aria-label="Unsaved changes" className="size-1.5 shrink-0 rounded-full bg-amber-500" />}
+                          </Button>
+                          <Button type="button" aria-label={`Close ${tab.target.name}`} variant="ghost" size="icon" className="mr-1 size-6"
+                            onClick={() => tab.dirty ? setDiscardFileId(tab.id) : closeFileTab(tab.id)}>
+                            <span aria-hidden="true">&times;</span>
+                          </Button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {projectTabs.map((tab) => (
+                    <div key={tab.id} role="tabpanel" aria-label={tab.target.git?.path ?? tab.target.relative ?? tab.target.name}
+                      hidden={tab.id !== activeFile.id} className={cn("min-h-0 flex-1 flex-col", tab.id === activeFile.id && "flex")}>
+                      <ComparableFile projectId={fileProject || undefined} target={tab.target} excluded={(() => {
+                        const remoteMatch = tab.target.server && tab.target.server.mount === selectedConfig?.name
+                          ? matchMapping(mappings, "remote", tab.target.server.path)
+                          : undefined;
+                        if (remoteMatch !== undefined && isExcluded(remoteMatch)) return true;
+                        const localMatch = tab.target.relative !== undefined && tab.target.repositoryKey === repositoryKey
+                          ? matchMapping(mappings, "local", tab.target.relative)
+                          : undefined;
+                        return localMatch !== undefined && isExcluded(localMatch);
+                      })()} inlineView={{ view: tab.view, select: (view) => selectFileTab(tab, view) }}
+                        onDirty={(dirty) => updateFileDirty(tab.id, dirty)}
+                        onFilesChanged={() => {
+                          setFilesRefresh((value) => value + 1);
+                          if (tab.target.server !== undefined && tab.target.repositoryKey === repositoryKey &&
+                              tab.target.server.mount === selectedConfig?.name) checkPath("remote", tab.target.server.path);
+                        }} />
+                    </div>
+                  ))}
+                </>
+              )}
+            </section>
         </div>
         </div>
-        {fileProject !== "" && <div className={cn("shrink-0", workspaceView !== "files" && workspaceView !== "git" && "hidden")}>
-          <UploadStatusPanel projectId={fileProject} />
-        </div>}
+        <div className={cn("relative shrink-0", workspaceView !== "files" && workspaceView !== "git" && "hidden")}>
+          <TransferStatusPanel group={transferGroup} projectId={fileProject || undefined} direction="upload" />
+          <TransferStatusPanel group={transferGroup} projectId={fileProject || undefined} direction="download" />
+        </div>
       </main>
 
       <FolderMappingDialog
@@ -1925,6 +2152,9 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
         onClose={() => setMappingDialog(null)}
         onSave={saveMapping}
       />
+      <ConfirmDialog open={mappingToDelete?.projectId === fileProject} title="Delete folder mapping?"
+        description={mappingToDelete ? `Remove “${mappingToDelete.name}” from this project’s mappings. Your files stay in place.` : undefined}
+        confirmLabel="Delete mapping" onConfirm={() => void deleteMapping()} onClose={() => setMappingToDelete(undefined)} />
       <ConfirmDialog open={discardFileId !== undefined} title="Discard unsaved changes?" confirmLabel="Discard changes"
         onConfirm={() => { if (discardFileId !== undefined) closeFileTab(discardFileId); }}
         onClose={() => setDiscardFileId(undefined)} />
@@ -2001,203 +2231,178 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
   );
 }
 
-/** Left-sidebar upload progress: one row per file, with cancel + clear. */
-function UploadStatusPanel({ projectId }: { projectId?: string }) {
-  const uploads = useUploads().filter((job) => job.projectId === projectId);
-  const [open, setOpen] = useState(false);
-  const [confirmClear, setConfirmClear] = useState(false);
-  const activeCount = uploads.filter((job) => isActive(job.status)).length;
-  const finishedCount = uploads.length - activeCount;
+function transferPercent(job: TransferView): number | undefined {
+  if (job.status === "done") return 100;
+  if (job.size === null) return undefined;
+  return job.size === 0 ? 0 : Math.min(100, Math.floor(job.transferred / job.size * 100));
+}
 
-  // Surface the panel automatically while something is uploading.
-  useEffect(() => {
-    if (activeCount > 0) setOpen(true);
-  }, [activeCount]);
+function TransferProgress({ job, className }: { job: TransferView; className?: string }) {
+  const percent = transferPercent(job);
+  return (
+    <div
+      className={cn("h-1 overflow-hidden rounded-full bg-muted", className)}
+      role="progressbar"
+      aria-label={`${job.direction === "upload" ? "Upload" : "Download"} progress for ${job.name}`}
+      aria-valuenow={percent}
+      aria-valuetext={transferBytes(job)}
+    >
+      <div
+        className={cn(
+          "h-full rounded-full transition-[width] duration-150",
+          job.status === "error" ? "bg-destructive" : job.status === "done" ? "bg-emerald-500" : "bg-primary",
+          percent === undefined && job.status === "downloading" && "animate-pulse",
+        )}
+        style={{ width: `${percent ?? (isActive(job.status) ? 35 : 0)}%` }}
+      />
+    </div>
+  );
+}
+
+function transferBytes(job: TransferView): string {
+  return job.size === null ? formatBytes(job.transferred) : `${formatBytes(job.transferred)} / ${formatBytes(job.size)}`;
+}
+
+function TransferStatusPanel({ group, projectId, direction }: {
+  group: string;
+  projectId?: string;
+  direction: TransferView["direction"];
+}) {
+  const transfers = useTransfers().filter((job) => job.projectId === projectId && job.direction === direction);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const active = transfers.filter((job) => isActive(job.status));
+  const current = active.find(({ status }) => status !== "queued") ?? active[0] ?? transfers.at(-1);
+  const finishedCount = transfers.length - active.length;
+  const canCancel = active.some(({ status }) => status !== "committing" && status !== "canceling");
+  const label = direction === "upload" ? "Upload Status" : "Download Status";
 
   return (
-    <>
-    <details
-      open={open}
-      onToggle={(event) => setOpen(event.currentTarget.open)}
-      className="group border-t border-border/70 px-3 py-2 text-[11px] text-muted-foreground"
-    >
-      <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
-        <span className="font-medium text-foreground/80">Upload Status</span>
-        {activeCount > 0 ? (
-          <span className="rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-primary">
-            {activeCount}
+    <div className="flex min-w-0 items-center gap-1.5 border-t border-border/70 px-3 py-2 text-[11px] text-muted-foreground">
+      <details
+        name={group}
+        className="group min-w-0 flex-1"
+        onKeyDown={(event) => {
+          const details = event.currentTarget;
+          if (event.key !== "Escape" || !details.open) return;
+          event.stopPropagation();
+          details.open = false;
+          details.querySelector("summary")?.focus();
+        }}
+      >
+        <summary className="cursor-pointer list-none rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+          <span className="flex h-4 items-center gap-1.5">
+            <span className="shrink-0 font-medium text-foreground/80">{label}</span>
+            <span className="min-w-0 flex-1 truncate text-primary">{active.length > 0 ? active.length : null}</span>
+            {current && <span className="min-w-0 max-w-[50%] shrink truncate text-right tabular-nums">{transferBytes(current)}</span>}
+            <Icon name="ChevronDown" className="size-3 shrink-0 group-open:rotate-180" />
           </span>
-        ) : null}
-        {finishedCount > 0 ? (
+          {current ? <TransferProgress job={current} className="mt-1.5" /> : <div className="mt-1.5 h-1 rounded-full bg-muted" />}
+        </summary>
+        <div className="absolute inset-x-2 bottom-full z-30 ml-auto flex h-[min(16rem,40dvh)] max-w-sm flex-col rounded-md border border-border bg-popover p-2 text-popover-foreground shadow-lg">
+          {transfers.length === 0 ? (
+            <p className="flex-1 text-muted-foreground">No {direction}s yet.</p>
+          ) : (
+            <ul className="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-0.5">
+              {transfers.map((job) => <TransferStatusRow key={job.id} job={job} />)}
+            </ul>
+          )}
+          <div className="mt-1 h-5 shrink-0">
+            {canCancel && (
+              <button
+                type="button"
+                className="h-full rounded-sm px-1 text-[10px] text-muted-foreground underline-offset-2 hover:text-destructive hover:underline"
+                onClick={() => cancelAllTransfers(projectId, direction)}
+              >
+                Cancel all
+              </button>
+            )}
+          </div>
+        </div>
+      </details>
+      <div className="size-5 shrink-0">
+        {finishedCount > 0 && (
           <button
             type="button"
             aria-label="Clear finished transfers"
             title="Clear finished transfers"
-            className="ml-auto flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-state-hover hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            onClick={(event) => {
-              // Keep the click from toggling the section.
-              event.preventDefault();
-              event.stopPropagation();
-              setConfirmClear(true);
-            }}
+            className="flex size-full items-center justify-center rounded hover:bg-state-hover hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            onClick={() => setConfirmClear(true)}
           >
             <Icon name="Trash2" className="size-3" />
           </button>
-        ) : null}
-        <Icon
-          name="ChevronDown"
-          className={cn(
-            "size-3 shrink-0 transition-transform group-open:rotate-180",
-            finishedCount === 0 && "ml-auto",
-          )}
-        />
-      </summary>
-      <div className="mt-2 space-y-2">
-        {uploads.length === 0 ? (
-          <p className="leading-relaxed">
-            No uploads yet.{projectId === undefined && <> Open a folder’s menu in the server file browser and choose
-              <span className="font-medium text-foreground/80"> Upload file</span>.</>}
-          </p>
-        ) : (
-          <>
-            <ul className="max-h-56 space-y-1.5 overflow-y-auto pr-0.5">
-              {uploads.map((job) => (
-                <UploadStatusRow key={job.id} job={job} />
-              ))}
-            </ul>
-            <div className="flex items-center justify-between gap-1">
-              <span className="leading-relaxed">
-                {finishedCount > 0
-                  ? "Use the trash icon above to clear finished entries."
-                  : null}
-              </span>
-              {activeCount > 0 ? (
-                <button
-                  type="button"
-                  className="rounded-sm text-[10px] text-muted-foreground underline-offset-2 hover:text-destructive hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  onClick={() => cancelAllUploads(projectId)}
-                >
-                  Cancel all
-                </button>
-              ) : null}
-            </div>
-          </>
         )}
       </div>
-    </details>
-    <ConfirmDialog
-      open={confirmClear}
-      title="Clear finished uploads?"
-      description="Removes the finished entries (done, failed, canceled) from this list only. The files stay on the server; uploads still running are kept."
-      confirmLabel="Clear"
-      confirmVariant="default"
-      onConfirm={() => {
-        clearFinishedUploads(projectId);
-        setConfirmClear(false);
-      }}
-      onClose={() => setConfirmClear(false)}
-    />
-    </>
+      <ConfirmDialog
+        open={confirmClear}
+        title={`Clear finished ${direction}s?`}
+        description="Removes completed, failed, and canceled entries from this list."
+        confirmLabel="Clear"
+        confirmVariant="default"
+        onConfirm={() => {
+          clearFinishedTransfers(projectId, direction);
+          setConfirmClear(false);
+        }}
+        onClose={() => setConfirmClear(false)}
+      />
+    </div>
   );
 }
 
-function UploadStatusRow({ job }: { job: UploadView }) {
-  const percent =
-    job.size === 0
-      ? job.status === "done"
-        ? 100
-        : 0
-      : Math.min(100, Math.round((job.uploaded / job.size) * 100));
-  const running = isActive(job.status);
-  const tone =
-    job.status === "done"
-      ? "text-emerald-600 dark:text-emerald-400"
-      : job.status === "error"
-        ? "text-destructive"
-        : running
-          ? "text-primary"
-          : "text-muted-foreground";
-  const icon =
-    job.status === "done"
-      ? "Check"
-      : job.status === "error"
-        ? "AlertCircle"
-        : job.status === "canceled"
-          ? "X"
-          : "Spinner";
-
+function TransferStatusRow({ job }: { job: TransferView }) {
+  const running = job.status === "uploading" || job.status === "downloading";
+  const paused = job.status === "paused";
+  const canControl = running || paused || job.status === "queued";
+  const percent = transferPercent(job);
+  const status = {
+    done: "Done", error: "Failed", canceled: "Canceled", paused: "Paused",
+    committing: "Saving…", canceling: "Canceling…", queued: "Queued",
+    uploading: percent === undefined ? "Uploading…" : `${percent}%`,
+    downloading: percent === undefined ? "Downloading…" : `${percent}%`,
+  }[job.status];
+  const buttonClass = "flex size-5 shrink-0 items-center justify-center rounded hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
   return (
     <li className="rounded-md border border-border/60 bg-card/60 px-2 py-1.5">
-      <div className="flex items-center gap-1.5">
-        <Icon
-          name={icon}
-          className={cn("size-3 shrink-0", tone, job.status === "uploading" && "animate-spin")}
-        />
-        <span className="min-w-0 flex-1 truncate text-xs text-foreground" title={job.path}>
-          {job.name}
-        </span>
-        {running ? (
-          <button
-            type="button"
-            aria-label={`Cancel upload of ${job.name}`}
-            title="Cancel upload"
-            className="flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            onClick={() => cancelUpload(job.id)}
-          >
-            <Icon name="X" className="size-3" />
-          </button>
-        ) : null}
+      <div className="flex h-5 items-center gap-1.5">
+        <span className="min-w-0 flex-1 truncate text-xs text-foreground" title={job.path}>{job.name}</span>
+        {canControl && (
+          <>
+            <button
+              type="button"
+              aria-label={`${paused ? "Resume" : "Pause"} ${job.direction} of ${job.name}`}
+              title={paused ? "Resume" : "Pause"}
+              className={buttonClass}
+              onClick={() => paused ? resumeTransfer(job.id) : pauseTransfer(job.id)}
+            >
+              <Icon name={paused ? "Play" : "Pause"} className="size-3" />
+            </button>
+            <button
+              type="button"
+              aria-label={`Cancel ${job.direction} of ${job.name}`}
+              title="Cancel"
+              className={buttonClass}
+              onClick={() => cancelTransfer(job.id)}
+            >
+              <Icon name="X" className="size-3" />
+            </button>
+          </>
+        )}
       </div>
-      <div
-        className="mt-1 h-1 overflow-hidden rounded-full bg-muted"
-        role="progressbar"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={percent}
-        aria-label={`Upload progress for ${job.name}`}
-      >
-        <div
-          className={cn(
-            "h-full rounded-full transition-[width] duration-150",
-            job.status === "error"
-              ? "bg-destructive"
-              : job.status === "done"
-                ? "bg-emerald-500"
-                : "bg-primary",
-          )}
-          style={{ width: `${percent}%` }}
-        />
-      </div>
+      {job.currentFile && <p className="truncate" title={job.currentFile}>{job.currentFile}</p>}
+      <TransferProgress job={job} className="mt-1" />
       <p className="mt-1 flex items-center gap-1 text-[10px] tabular-nums">
-        <span className={tone}>
-          {job.status === "done"
-            ? "Done"
-            : job.status === "error"
-              ? "Failed"
-              : job.status === "canceled"
-                ? "Canceled"
-                : job.status === "uploading"
-                  ? `${percent}%`
-                  : "Queued"}
-        </span>
-        <span className="text-muted-foreground/60">·</span>
-        <span>
-          {formatBytes(job.uploaded)} / {formatBytes(job.size)}
-        </span>
-        <span className="text-muted-foreground/60">·</span>
-        <span className="truncate font-mono" title={job.target === "" ? "/" : job.target}>
-          {job.target === "" ? "/" : job.target}
-        </span>
+        <span className={cn(job.status === "error" && "text-destructive", job.status === "done" && "text-emerald-600 dark:text-emerald-400")}>{status}</span>
+        <span>·</span>
+        <span>{transferBytes(job)}</span>
+        <span>·</span>
+        <span className="truncate font-mono" title={job.target || "/"}>{job.target || "/"}</span>
       </p>
-      {job.error === null ? null : (
-        <p className="mt-0.5 text-[10px] leading-snug text-destructive">{job.error}</p>
-      )}
+      {job.error && <p className="mt-0.5 text-[10px] leading-snug text-destructive">{job.error}</p>}
     </li>
   );
 }
 
 function stripConnected(config: ConfigView): SshFsConfig {
-  const { connected: _connected, connectionState: _connectionState, hasPassword: _hasPassword, ...rest } = config;
+  const { connected: _connected, connectionState: _connectionState, hasPassword: _hasPassword, resolvedRoot: _resolvedRoot, ...rest } = config;
   return rest;
 }
 

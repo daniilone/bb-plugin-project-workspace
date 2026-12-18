@@ -2,10 +2,12 @@
 // Upload queue: sequential draining, progress, cancel, and clearing.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  cancelUpload,
-  clearFinishedUploads,
+  cancelTransfer,
+  clearFinishedTransfers,
   enqueueUploads,
   getUploads,
+  pauseTransfer,
+  resumeTransfer,
   resetUploadStore,
   subscribeUploads,
   type UploadView,
@@ -42,7 +44,9 @@ describe("upload store", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
-        const path = new URL(url, "http://plugin.test").searchParams.get("path");
+        const params = new URL(url, "http://plugin.test").searchParams;
+        if (params.has("commit")) return okResponse();
+        const path = params.get("path");
         events.push(`start:${path}`);
         await Promise.resolve();
         events.push(`end:${path}`);
@@ -81,30 +85,44 @@ describe("upload store", () => {
     await vi.waitFor(() => {
       expect(getUploads()[0]?.status).toBe("done");
     });
-    expect(getUploads()[0]?.uploaded).toBe(11);
+    expect(getUploads()[0]?.transferred).toBe(11);
   });
 
-  it("cancels a running upload and aborts its request", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(
-        (_url: string, init: RequestInit) =>
-          new Promise((_resolve, reject) => {
-            init.signal?.addEventListener("abort", () =>
-              reject(new DOMException("aborted", "AbortError")),
-            );
-          }),
-      ),
-    );
-    enqueueUploads({
-      pluginId: "project-workspace",
-      mount: "prod",
-      target: "docs",
-      files: [file("big.bin", "0123456789")],
-    });
-    await vi.waitFor(() => expect(getUploads()[0]?.status).toBe("uploading"));
-    cancelUpload(getUploads()[0]!.id);
+  it("pauses before publishing and resumes without sending the chunk again", async () => {
+    const chunk = Promise.withResolvers<ReturnType<typeof okResponse>>();
+    const fetchUpload = vi.fn((url: string) => url.includes("commit=true") ? Promise.resolve(okResponse()) : chunk.promise);
+    vi.stubGlobal("fetch", fetchUpload);
+    enqueueUploads({ pluginId: "project-workspace", mount: "prod", target: "", files: [file("a.txt")] });
+    await vi.waitFor(() => expect(fetchUpload).toHaveBeenCalledTimes(1));
+    const id = getUploads()[0]!.id;
+    pauseTransfer(id);
+    chunk.resolve(okResponse());
+    await vi.waitFor(() => expect(getUploads()[0]?.transferred).toBe(1));
+    expect(getUploads()[0]?.status).toBe("paused");
+    expect(fetchUpload).toHaveBeenCalledTimes(1);
+    resumeTransfer(id);
+    await vi.waitFor(() => expect(getUploads()[0]?.status).toBe("done"));
+    expect(fetchUpload).toHaveBeenCalledTimes(2);
+    expect(fetchUpload.mock.calls[1]?.[0]).toContain("commit=true");
+  });
+
+  it("waits for the in-flight chunk, then discards it without publishing the file", async () => {
+    const chunk = Promise.withResolvers<ReturnType<typeof okResponse>>();
+    const fetchUpload = vi.fn((url: string) => url.includes("discard=true") ? Promise.resolve(okResponse()) : chunk.promise);
+    vi.stubGlobal("fetch", fetchUpload);
+    enqueueUploads({ pluginId: "project-workspace", mount: "prod", target: "docs", files: [file("big.bin")] });
+    await vi.waitFor(() => expect(fetchUpload).toHaveBeenCalledTimes(1));
+    cancelTransfer(getUploads()[0]!.id);
+    expect(getUploads()[0]?.status).toBe("canceling");
+    expect(fetchUpload).toHaveBeenCalledTimes(1);
+    chunk.resolve(okResponse());
     await vi.waitFor(() => expect(getUploads()[0]?.status).toBe("canceled"));
+    const request = new URL(fetchUpload.mock.calls[0]![0], "http://plugin.test").searchParams;
+    const cleanup = new URL(fetchUpload.mock.calls[1]![0], "http://plugin.test").searchParams;
+    expect(request.has("final")).toBe(false);
+    expect(cleanup.get("discard")).toBe("true");
+    expect(cleanup.get("staging")).toBe(request.get("staging"));
+    expect(fetchUpload).toHaveBeenCalledTimes(2);
   });
 
   it("marks a failed upload with the server's message", async () => {
@@ -128,7 +146,7 @@ describe("upload store", () => {
       enqueueUploads({ pluginId: "project-workspace", mount: "prod", target: "", files: [file("a.txt")], projectId });
     }
     await vi.waitFor(() => expect(getUploads().map((upload) => upload.status)).toEqual(["done", "done"]));
-    clearFinishedUploads("proj_one");
+    clearFinishedTransfers("proj_one");
     expect(getUploads().map((upload) => upload.projectId)).toEqual(["proj_two"]);
   });
 
@@ -136,7 +154,7 @@ describe("upload store", () => {
     vi.stubGlobal("fetch", vi.fn(async () => okResponse()));
     enqueueUploads({ pluginId: "project-workspace", mount: "prod", target: "", files: [file("a.txt")] });
     await vi.waitFor(() => expect(getUploads()[0]?.status).toBe("done"));
-    clearFinishedUploads();
+    clearFinishedTransfers();
     expect(getUploads()).toEqual([]);
   });
 });
