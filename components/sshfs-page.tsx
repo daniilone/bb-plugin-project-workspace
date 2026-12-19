@@ -21,12 +21,36 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import { ProjectThreads } from "./project-threads";
-import { ProjectAgents } from "./project-agents";
 import { ProjectAiUsagePage } from "./project-ai-usage";
 import { ProjectGit, type GitFileLocation } from "./project-git";
 import { useProjectRepositories } from "./project-repositories";
 import { LocalRepositoryControls } from "./local-repository-controls";
-import { parseWorkspaceRoute, projectViewPath, workspaceViews, type WorkspaceView, WORKSPACE_PATH } from "./workspace-route";
+import {
+  formatWorkspacePluginTabKey,
+  parseWorkspacePluginTabKey,
+  type WorkspaceTabContext,
+} from "../lib/workspace-extensions";
+import {
+  EMPTY_WORKSPACE_HIERARCHY,
+  defaultSpaceForHierarchy,
+  isGlobalPluginEnabled,
+  isSpacePluginEnabled,
+  type HierarchyAction,
+  type WorkspaceHierarchy,
+} from "../lib/workspace-hierarchy";
+import {
+  parseWorkspaceRoute,
+  projectPluginTabPath,
+  projectViewPath,
+  workspaceViews,
+  type WorkspacePluginTabRef,
+  type WorkspaceView,
+  WORKSPACE_PATH,
+} from "./workspace-route";
+import {
+  useWorkspaceExtensionTabs,
+  WorkspacePluginTabHost,
+} from "./workspace-plugin-tab";
 import { PROJECT_PICKER_PATH, readWorkspaceFolders, rememberWorkspaceFolder, rememberWorkspaceSubPath } from "./workspace-state";
 import { SshTerminal } from "./ssh-terminal";
 import { copyRemoteToLocal, downloadUrl, listLocalDirectory, lookupLocalDirectory, type LocalFileHandle, type LocalFolderHandle } from "./local-files";
@@ -134,7 +158,16 @@ function repositoryPrefix({ checkoutPath, rootPath }: GitFileLocation): string {
   return nested ? repository.slice(-nested.length) : "";
 }
 
-export function SshFsPage({ subPath, projectName }: { subPath: string; projectName?: string }) {
+export function SshFsPage({
+  subPath,
+  projectName,
+  hierarchy = EMPTY_WORKSPACE_HIERARCHY,
+}: {
+  subPath: string;
+  projectName?: string;
+  hierarchy?: WorkspaceHierarchy;
+  onMutateHierarchy?: (action: HierarchyAction) => Promise<unknown>;
+}) {
   const transferGroup = useId();
   const rpc = useRpc<typeof rpcContract>();
   const { configs, error, reload } = useConfigs();
@@ -164,11 +197,50 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
         (path) => gitRpc.call("project_directory", { ...checkoutDestination, path })),
     };
   }, [location, destination, prefix, sdk, gitRpc]);
-  const toast = useWorkspaceToast(project !== null);
+  const toast = useWorkspaceToast(true);
   const routeThread = project?.threadId;
-  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>(project?.view ?? "files");
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceView | "plugin">(project?.view ?? "files");
+  const [activePluginTab, setActivePluginTab] = useState<WorkspacePluginTabRef | null>(project?.pluginTab ?? null);
+  const registeredProjectTabs = useWorkspaceExtensionTabs("project");
+  const registeredProjectTabByKey = useMemo(
+    () => new Map(registeredProjectTabs.map((tab) => [tab.key, tab])),
+    [registeredProjectTabs],
+  );
+  const projectTabContext = useMemo<WorkspaceTabContext>(() => {
+    const assignedEnvId = fileProject ? hierarchy.projectAssignments[fileProject] ?? null : null;
+    const assignedEnv = assignedEnvId
+      ? hierarchy.environments.find((env) => env.id === assignedEnvId) ?? null
+      : null;
+    const fallbackSpace = assignedEnv ? null : defaultSpaceForHierarchy(hierarchy);
+    return {
+      scopeKind: "project",
+      scopeId: fileProject,
+      scopeName: heading ?? fileProject,
+      projectId: fileProject || null,
+      backingProjectId: fileProject || null,
+      spaceId: assignedEnv?.spaceId ?? fallbackSpace?.id ?? null,
+      environmentId: assignedEnv?.id ?? null,
+    };
+  }, [fileProject, heading, hierarchy]);
+  const isProjectPluginActive = useCallback((candidatePluginId: string) => (
+    projectTabContext.spaceId !== null
+      ? isSpacePluginEnabled(hierarchy, projectTabContext.spaceId, candidatePluginId)
+      : isGlobalPluginEnabled(hierarchy, candidatePluginId)
+  ), [hierarchy, projectTabContext.spaceId]);
+  const enabledProjectPluginTabs = useMemo(
+    () => (fileProject === ""
+      ? []
+      : registeredProjectTabs
+          .filter((tab) => isProjectPluginActive(tab.pluginId))
+          .map((tab) => tab.key)),
+    [fileProject, registeredProjectTabs, isProjectPluginActive],
+  );
+  const activeProjectPluginTabKey = workspaceView === "plugin" && activePluginTab !== null
+    ? formatWorkspacePluginTabKey(activePluginTab.pluginId, activePluginTab.tabId)
+    : null;
+  const activeProjectPluginDisabled = activePluginTab !== null && !isProjectPluginActive(activePluginTab.pluginId);
   const [showMountsOnNarrowLayout, setShowMountsOnNarrowLayout] = useState(true);
-  const [fileSide, setFileSide] = useState<"local" | "hybrid" | "server">(() => project === null ? "server" : "local");
+  const [fileSide, setFileSide] = useState<"local" | "hybrid" | "server">("local");
   const localTree = useRef<HTMLDivElement>(null);
   const serverTree = useRef<HTMLDivElement>(null);
   const hybridTree = useRef<HTMLDivElement>(null);
@@ -640,23 +712,6 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
   }, [configs, selected]);
 
   // Restore the last-visited mount when it is still connected (or fall back
-  // to the first connected one). Never park on a disconnected mount: after
-  // disconnecting everything, returning shows the neutral hint, not a
-  // connection prompt.
-  useEffect(() => {
-    if (fileProject !== "" || selected !== null || configs === null) return;
-    const remembered = getLastSelectedMount();
-    const connected = configs.filter((config) => config.connected);
-    const target =
-      remembered !== null && connected.some((config) => config.name === remembered)
-        ? remembered
-        : connected[0]?.name ?? null;
-    if (target !== null) {
-      setSelected(target);
-      setLastSelectedMount(target);
-    }
-  }, [fileProject, selected, configs]);
-
   // Session memory expires: once a disconnected mount's window has elapsed,
   // forget its directory so reconnecting lands on the mount root again
   // instead of a stale directory. Runs before the reconnect effect so a
@@ -712,7 +767,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     return () => window.removeEventListener("online", onOnline);
   }, [reload]);
 
-  const activeMount = fileProject === "" ? selected : binding?.mount;
+  const activeMount = binding?.mount;
   const selectedConfig = configs?.find((config) => config.name === activeMount) ?? null;
   // A disconnected mount whose session is still remembered will be retried by
   // the auto-reconnect effect above; say so instead of asking for a manual
@@ -724,34 +779,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
     rememberSeconds > 0 &&
     selectedSession?.lastConnectedAt != null &&
     selectedSession.lastConnectedAt >= Date.now() - rememberSeconds * 1000;
-  const workspaceConfigs = fileProject === "" ? configs : configs?.filter((config) => config.name === binding?.mount) ?? null;
-  const connectedTabs = configs === null ? [] : configs.filter((config) => config.connected || config.connectionState === "reconnecting");
-
-  // Load tmux sessions for the selected connected mount.
-  useEffect(() => {
-    if (!enableTmux || fileProject !== "") return;
-    if (selectedConfig === null || !selectedConfig.connected) return;
-    void loadTmuxSessions(selectedConfig.name);
-  }, [enableTmux, fileProject, selectedConfig, loadTmuxSessions]);
-
-  // Keep the expanded tmux session list honest: sessions can die outside
-  // bb (manual kill, ssh exit) and nothing publishes an event for that, so
-  // poll the local tmux server while a mount's session list is visible.
-  useEffect(() => {
-    if (!enableTmux || configs === null || fileProject !== "") return;
-    // Poll the selected mount even when its list is collapsed so a dropped
-    // tmux ssh still raises an informational toast; other mounts only poll
-    // while their list is visible.
-    const open = configs.filter(
-      (c) => c.connected && (c.name === selected || tmuxExpanded[c.name]),
-    );
-    if (open.length === 0) return;
-    for (const c of open) void loadTmuxSessions(c.name);
-    const timer = window.setInterval(() => {
-      for (const c of open) void loadTmuxSessions(c.name);
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [enableTmux, configs, selected, tmuxExpanded, loadTmuxSessions, fileProject]);
+  const workspaceConfigs = configs?.filter((config) => config.name === binding?.mount) ?? null;
 
   // Pointer-driven resize of the mounts panel (clamped, no layout thrash).
   const onResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -910,12 +938,22 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
 
   useEffect(() => {
     setWorkspaceView(project?.view ?? "files");
-  }, [project?.view, routeThread]);
+    setActivePluginTab(project?.pluginTab ?? null);
+  }, [project?.view, project?.pluginTab?.pluginId, project?.pluginTab?.tabId, routeThread]);
 
   const showWorkspaceView = (view: WorkspaceView) => {
     if (view === "files" && workspaceView === "files") focusActiveFileTree();
     setWorkspaceView(view);
+    setActivePluginTab(null);
     const path = projectViewPath(fileProject, view);
+    rememberWorkspaceSubPath(path);
+    navigate.toPluginPanel(WORKSPACE_PATH, { subPath: path });
+  };
+
+  const showProjectPluginTab = (pluginId: string, tabId: string) => {
+    setWorkspaceView("plugin");
+    setActivePluginTab({ pluginId, tabId });
+    const path = projectPluginTabPath(fileProject, pluginId, tabId);
     rememberWorkspaceSubPath(path);
     navigate.toPluginPanel(WORKSPACE_PATH, { subPath: path });
   };
@@ -1343,513 +1381,63 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
 
   return (
     <div className="@container/ssh-layout flex h-full min-h-0 min-w-0">
-      {/* Mount list (collapsible + resizable) */}
-      {fileProject === "" ? (
-        <>
-          <aside
-            style={{ "--mount-panel-width": `${panelWidth}px` } as CSSProperties}
-            aria-label="Mounts"
-            className={cn(
-              "min-h-0 w-full shrink-0 flex-col bg-card @3xl/ssh-layout:w-[var(--mount-panel-width)] @3xl/ssh-layout:max-w-[55%] @3xl/ssh-layout:border-r @3xl/ssh-layout:border-border/70",
-              showMountsOnNarrowLayout ? "flex" : "hidden",
-              panelOpen ? "@3xl/ssh-layout:flex" : "@3xl/ssh-layout:hidden",
-            )}
-          >
-        <div className="flex flex-wrap items-center gap-1 border-b border-border/70 px-2.5 py-2">
-          <h2 className="mr-auto flex items-center gap-1.5 text-sm font-medium">
-            Mounts
-            <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
-              {configs?.length ?? 0}
-            </span>
-          </h2>
-          <div className="flex items-center gap-0.5">
-            <Button
-              variant="ghost"
-              size="icon"
-              className="size-6 text-muted-foreground hover:text-foreground max-md:size-9"
-              aria-label="Add config"
-              title="Add config"
-              onClick={() => setConfigDialog({ mode: "add" })}
-            >
-              <Icon name="Plus" className="size-3.5" />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="size-6 text-muted-foreground hover:text-foreground max-md:size-9"
-              aria-label="Export configs"
-              title="Export configs as JSON"
-              onClick={() => void exportConfigs()}
-            >
-              <Icon name="Download" className="size-3.5" />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="size-6 text-muted-foreground hover:text-foreground max-md:size-9"
-              aria-label="Import configs"
-              title="Import configs from JSON"
-              onClick={() => setImportOpen(true)}
-            >
-              <Icon name="Upload" className="size-3.5" />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="hidden size-6 text-muted-foreground hover:text-foreground @3xl/ssh-layout:inline-flex"
-              aria-label="Hide mounts panel"
-              title="Hide mounts panel"
-              onClick={() => setPanelOpen(false)}
-            >
-              <Icon name="PanelLeft" className="size-3.5" />
-            </Button>
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center justify-between gap-1 border-b border-border px-2 @3xl/ssh-layout:hidden">
-          <Button variant="ghost" size="sm" onClick={() => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: PROJECT_PICKER_PATH })}>Back to projects</Button>
-          <Button variant="ghost" size="sm" onClick={() => setShowMountsOnNarrowLayout(false)}>Browse files <Icon name="ChevronRight" aria-hidden="true" /></Button>
-        </div>
-        <div className="min-h-0 flex-1 overflow-y-auto p-2">
-          {error !== null ? (
-            <EmptyState
-              icon="Terminal"
-              title="Could not load configs"
-              description={error}
-              className="min-h-40 p-4"
-            />
-          ) : workspaceConfigs === null ? (
-            <LoadingState label="Loading configs…" className="py-6" />
-          ) : workspaceConfigs.length === 0 ? (
-            <EmptyState
-              icon="Terminal"
-              title="No SSH connection configs yet"
-              description="Add one to mount a remote directory over SSH."
-              action={
-                <Button size="sm" onClick={() => setConfigDialog({ mode: "add" })}>
-                  Add config
-                </Button>
-              }
-              className="min-h-48 p-4"
-            />
-          ) : (
-            <div className="space-y-3">
-              {groupConfigs(workspaceConfigs).map((group) => {
-                const collapsed = collapsedGroups[group.name] !== false;
-                return (
-                  <section key={group.name} className="space-y-1.5">
-                    <button
-                      type="button"
-                      className="flex w-full items-center gap-1.5 rounded-sm px-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring max-md:min-h-10"
-                      aria-expanded={!collapsed}
-                      aria-label={
-                        collapsed ? `Expand group ${group.name}` : `Collapse group ${group.name}`
-                      }
-                      title={
-                        collapsed ? `Expand group ${group.name}` : `Collapse group ${group.name}`
-                      }
-                      onClick={() =>
-                        setCollapsedGroups((s) => ({ ...s, [group.name]: !collapsed }))
-                      }
-                    >
-                      <Icon
-                        name={collapsed ? "ChevronRight" : "ChevronDown"}
-                        className="size-3.5 shrink-0 text-muted-foreground"
-                      />
-                      <span className="truncate text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                        {group.name}
-                      </span>
-                      <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
-                        {group.configs.length}
-                      </span>
-                    </button>
-                    {collapsed ? null : (
-                      <ul className="space-y-1.5">
-                        {group.configs.map((config) => {
-                const active = activeMount === config.name;
-                const sessions = tmuxSessions[config.name] ?? [];
-                const busy = busyName === config.name;
-                return (
-                  <li key={config.name}>
-                    <div
-                      className={cn(
-                        "group rounded-lg border bg-card p-2.5 transition-colors",
-                        active
-                          ? "border-primary/50 bg-accent/30 shadow-sm"
-                          : "border-border/70 hover:border-border hover:bg-muted/30",
-                      )}
-                    >
-                      <button
-                        type="button"
-                        className="flex w-full items-start gap-2.5 rounded-sm text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                        onClick={() => {
-                          select(config.name);
-                          if (config.connected) {
-                            setFileSide("server");
-                            setShowMountsOnNarrowLayout(false);
-                          }
-                        }}
-                      >
-                        <span
-                          className={cn(
-                            "mt-1.5 size-2 shrink-0 rounded-full",
-                            config.connected ? "bg-emerald-500" : "bg-muted-foreground/40",
-                          )}
-                          title={config.connected ? "Connected" : "Disconnected"}
-                        />
-                        <span className="min-w-0 flex-1">
-                          <span className="flex min-w-0 items-center gap-1.5">
-                            <span className="truncate text-sm font-medium">{config.name}</span>
-                            <span
-                              className={cn(
-                                "shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none",
-                                config.connected
-                                  ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
-                                  : "bg-muted text-muted-foreground",
-                              )}
-                            >
-                              {busy
-                                ? config.connected
-                                  ? "Disconnecting"
-                                  : "Connecting"
-                                : config.connected
-                                  ? "Connected"
-                                  : "Offline"}
-                            </span>
-                          </span>
-                          <span
-                            className="mt-1 block truncate font-mono text-[11px] text-muted-foreground"
-                            title={`${config.host}:${config.port ?? 22}${config.root}`}
-                          >
-                            {config.host}
-                            {config.port === undefined || config.port === 22 ? "" : `:${config.port}`}
-                            <span className="px-1 text-muted-foreground/40">·</span>
-                            {config.root}
-                          </span>
-                        </span>
-                      </button>
-                      <div className="mt-2 flex items-center gap-1">
-                        <Button
-                          variant={config.connected ? "outline" : "default"}
-                          size="sm"
-                          className="h-7 min-w-0 flex-1 gap-1.5 px-2 text-xs"
-                          disabled={busy}
-                          aria-label={config.connected ? "Disconnect" : "Connect"}
-                          title={
-                            busy
-                              ? config.connected
-                                ? "Disconnecting…"
-                                : "Connecting…"
-                              : config.connected
-                                ? `Disconnect ${config.name}`
-                                : `Connect ${config.name}`
-                          }
-                          onClick={() => {
-                            if (config.connected) void disconnect(config.name);
-                            else void connect(config.name);
-                          }}
-                        >
-                          <Icon
-                            name={busy ? "Spinner" : config.connected ? "LinkOff" : "Link"}
-                            className={cn("size-3.5", busy && "animate-spin")}
-                          />
-                          <span className="truncate">
-                            {busy
-                              ? config.connected
-                                ? "Disconnecting…"
-                                : "Connecting…"
-                              : config.connected
-                                ? "Disconnect"
-                                : "Connect"}
-                          </span>
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="size-7 text-muted-foreground hover:text-foreground"
-                          disabled={testingName === config.name}
-                          aria-label={`Test ${config.name}`}
-                          title={`Test connection to ${config.name}`}
-                          onClick={() => void testConnection(config.name)}
-                        >
-                          <Icon
-                            name="Plug02"
-                            className={cn(
-                              "size-3.5",
-                              testingName === config.name && "animate-pulse text-foreground",
-                            )}
-                          />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="size-7 text-muted-foreground hover:text-foreground"
-                          aria-label={`Edit ${config.name}`}
-                          title={`Edit ${config.name}`}
-                          onClick={() => setConfigDialog({ mode: "edit", config })}
-                        >
-                          <Icon name="EditFile" className="size-3.5" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="size-7 text-muted-foreground hover:text-destructive"
-                          aria-label={`Delete ${config.name}`}
-                          title={`Delete ${config.name}`}
-                          onClick={() => setConfirmDelete(config)}
-                        >
-                          <Icon name="Trash2" className="size-3.5" />
-                        </Button>
-                      </div>
-                      {config.connected && enableTmux ? (
-                        <div className="mt-2 border-t border-border/60 pt-2">
-                          <div className="mb-1.5 flex items-center justify-between gap-1">
-                            <div className="flex min-w-0 items-center gap-1.5">
-                              <span className="truncate text-[11px] font-medium text-muted-foreground">
-                                Tmux sessions
-                              </span>
-                              <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
-                                {sessions.length}
-                              </span>
-                            </div>
-                            <div className="flex items-center gap-0.5">
-                              <Button
-                                variant="ghost"
-                                size="icon"
-                                className="size-6 text-muted-foreground hover:text-foreground"
-                                aria-label={`New tmux session for ${config.name}`}
-                                title={`New tmux session for ${config.name}`}
-                                onClick={() =>
-                                  setTmuxCreate({ mount: config.name, initial: defaultTmuxName(config.name) })
-                                }
-                              >
-                                <Icon name="Plus" className="size-3.5" />
-                              </Button>
-                              <Button
-                                variant="ghost"
-                                size="icon"
-                                className="size-6 text-muted-foreground hover:text-foreground"
-                                aria-label={
-                                  tmuxExpanded[config.name]
-                                    ? `Collapse tmux sessions for ${config.name}`
-                                    : `Expand tmux sessions for ${config.name}`
-                                }
-                                title={
-                                  tmuxExpanded[config.name] ? "Collapse tmux sessions" : "Expand tmux sessions"
-                                }
-                                onClick={() =>
-                                  setTmuxExpanded((s) => ({
-                                    ...s,
-                                    [config.name]: !tmuxExpanded[config.name],
-                                  }))
-                                }
-                              >
-                                <Icon
-                                  name={tmuxExpanded[config.name] ? "ChevronUp" : "ChevronDown"}
-                                  className="size-4"
-                                />
-                              </Button>
-                            </div>
-                          </div>
-                          {tmuxExpanded[config.name] ? (
-                            tmuxUnavailable[config.name] ? (
-                              <button
-                                type="button"
-                                className="w-full rounded-md bg-amber-500/10 px-2 py-1.5 text-left text-[11px] text-amber-700 hover:bg-amber-500/15 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring dark:text-amber-400"
-                                onClick={() => setTmuxMissing({ mount: config.name })}
-                              >
-                                tmux is not installed on this machine. Click for install steps.
-                              </button>
-                            ) : sessions.length === 0 ? (
-                              <p className="rounded-md bg-muted/30 px-2 py-1.5 text-[11px] text-muted-foreground">
-                                No tmux sessions
-                              </p>
-                            ) : (
-                              <ul className="space-y-0.5">
-                                {sessions.map((session) => (
-                                  <li
-                                    key={session.name}
-                                    className="flex items-center gap-1 rounded-md px-1 py-0.5 transition-colors hover:bg-accent/40"
-                                  >
-                                    <button
-                                      type="button"
-                                      className="flex min-w-0 flex-1 items-center gap-1.5 rounded-sm text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                                      onClick={() => void openTmuxPanel(config.name, session.name)}
-                                    >
-                                      <span className="truncate text-xs">{session.name}</span>
-                                      <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">
-                                        {session.windows}w
-                                      </span>
-                                      {session.attached ? (
-                                        <span className="shrink-0 rounded bg-emerald-500/10 px-1 py-0.5 text-[10px] leading-none text-emerald-600 dark:text-emerald-400">
-                                          attached
-                                        </span>
-                                      ) : null}
-                                      {session.health === "disconnected" ? (
-                                        <span
-                                          className="shrink-0 rounded bg-amber-500/10 px-1 py-0.5 text-[10px] leading-none text-amber-600 dark:text-amber-400"
-                                          title="SSH connection dropped (the session is still alive)"
-                                        >
-                                          ssh down
-                                        </span>
-                                      ) : null}
-                                    </button>
-                                    {session.health === "disconnected" ? (
-                                      <Button
-                                        variant="ghost"
-                                        size="icon"
-                                        className="size-6 text-amber-600 hover:text-amber-500 dark:text-amber-400"
-                                        disabled={tmuxReconnectBusy === `${config.name}:${session.name}`}
-                                        aria-label={`Reconnect SSH for tmux session "${session.name}"`}
-                                        title="Reconnect the dropped SSH connection (keeps the session)"
-                                        onClick={() => void reconnectTmuxSession(config.name, session.name)}
-                                      >
-                                        <Icon name="RefreshCw" className="size-3" />
-                                      </Button>
-                                    ) : null}
-                                    {session.ssh ? (
-                                      <Button
-                                        variant="ghost"
-                                        size="icon"
-                                        className="size-6 text-muted-foreground hover:text-foreground"
-                                        disabled={chatBusy === `${config.name}:${session.name}`}
-                                        aria-label={`Chat about ${config.name} via tmux session "${session.name}"`}
-                                        title="Chat in a new BB thread through this tmux session"
-                                        onClick={() => void startTmuxChat(config, session)}
-                                      >
-                                        <Icon name="MessageSquarePlus" className="size-3" />
-                                      </Button>
-                                    ) : null}
-                                    <Button
-                                      variant="ghost"
-                                      size="icon"
-                                      className="size-6 text-muted-foreground hover:text-destructive"
-                                      aria-label={`Delete tmux session "${session.name}"`}
-                                      title={`Delete tmux session "${session.name}"`}
-                                      onClick={() => setTmuxDelete({ mount: config.name, session: session.name })}
-                                    >
-                                      <Icon name="Trash2" className="size-3" />
-                                    </Button>
-                                  </li>
-                                ))}
-                              </ul>
-                            )
-                          ) : null}
-                        </div>
-                      ) : null}
-                    </div>
-                  </li>
-                );
-                        })}
-                      </ul>
-                    )}
-                  </section>
-                );
-              })}
-            </div>
-          )}
-        </div>
-        <details className="group border-t border-border/70 px-3 py-2 text-[11px] text-muted-foreground">
-          <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
-            <span className="font-medium text-foreground/80">Secrets &amp; CLI</span>
-            <Icon
-              name="ChevronDown"
-              className="ml-auto size-3 shrink-0 transition-transform group-open:rotate-180"
-            />
-          </summary>
-          <div className="mt-2 space-y-1.5 leading-relaxed">
-            <p>Passwords are stored server-side. Set one from the config dialog or the CLI:</p>
-            <code className="block overflow-x-auto rounded bg-muted px-2 py-1 font-mono text-[10px]">
-              bb plugin config project-workspace set secrets &#39;&#123;"name":&#123;"password":"…"&#125;&#125;&#39;
-            </code>
-          </div>
-        </details>
-          </aside>
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="Resize mounts panel"
-            className={cn("group/resizer relative hidden w-1 shrink-0 cursor-col-resize touch-none", panelOpen && "@3xl/ssh-layout:block")}
-            onPointerDown={onResizeStart}
-          >
-            <div className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-border transition-colors group-hover/resizer:bg-primary/50" />
-          </div>
-        </>
-      ) : null}
 
-      {/* Remote browser */}
-      <main className={cn("@container min-h-0 min-w-0 flex-1 flex-col", fileProject === "" && showMountsOnNarrowLayout ? "hidden @3xl/ssh-layout:flex" : "flex")}>
-        {!panelOpen && fileProject === "" ? (
-          <div className="hidden items-center border-b border-border px-2 py-1.5 @3xl/ssh-layout:flex">
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-7 gap-1 px-2 text-xs"
-              title="Show mounts panel"
-              onClick={() => setPanelOpen(true)}
-            >
-              <Icon name="PanelLeft" className="size-3.5" />
-              Mounts
-            </Button>
-          </div>
-        ) : null}
-        {fileProject === "" ? (
-          <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border px-2 py-1">
-            <Button variant="ghost" size="sm" className="@3xl/ssh-layout:hidden" onClick={() => setShowMountsOnNarrowLayout(true)}>
-              <Icon name="ChevronLeft" aria-hidden="true" /> Mounts
-            </Button>
-            <Button variant="ghost" size="sm" onClick={() => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: PROJECT_PICKER_PATH })}>Back to projects</Button>
-          </div>
-        ) : (
-          <header aria-label="Current project" className="min-w-0 shrink-0 border-b border-border bg-card/40 px-2 py-1.5 @3xl:px-4 @3xl:py-3">
+      {/* Project workspace */}
+      <main className="@container flex min-h-0 min-w-0 flex-1 flex-col">
+        <header aria-label="Current project" className="min-w-0 shrink-0 border-b border-border bg-card/40 px-2 py-1.5 @3xl:px-4 @3xl:py-3">
             <h1 className="min-w-0 truncate text-lg font-semibold" title={heading}>{heading ?? "Project workspace"}</h1>
-            <nav aria-label="Workspace sections" className="mt-1 flex gap-1 overflow-x-auto p-1 @3xl:mt-2 @3xl:flex-wrap @3xl:p-0">
+            <nav aria-label="Workspace sections" className="mt-1 flex items-center gap-1 overflow-x-auto p-1 @3xl:mt-2 @3xl:flex-wrap @3xl:p-0">
               {(Object.keys(workspaceViews) as WorkspaceView[]).map((view) => (
                 <Button key={view} variant={workspaceView === view ? "secondary" : "ghost"} aria-pressed={workspaceView === view} size="sm" className="h-9 shrink-0 px-2 text-xs @3xl:h-7 @3xl:px-3" onClick={(event) => {
                   event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
                   showWorkspaceView(view);
                 }}>{workspaceViews[view]}</Button>
               ))}
+              {enabledProjectPluginTabs.map((tabKey) => {
+                const parsed = parseWorkspacePluginTabKey(tabKey);
+                if (!parsed) return null;
+                const registered = registeredProjectTabByKey.get(tabKey);
+                const active = activeProjectPluginTabKey === tabKey;
+                return (
+                  <Button
+                    key={tabKey}
+                    variant={active ? "secondary" : "ghost"}
+                    aria-pressed={active}
+                    size="sm"
+                    className="h-9 shrink-0 gap-1.5 px-2 text-xs @3xl:h-7 @3xl:px-3"
+                    title={registered ? `${registered.title} (${parsed.pluginId})` : `${tabKey} (unavailable)`}
+                    onClick={(event) => {
+                      event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+                      showProjectPluginTab(parsed.pluginId, parsed.tabId);
+                    }}
+                  >
+                    {registered?.icon ? <Icon name={registered.icon} className="size-3.5 shrink-0" aria-hidden="true" /> : null}
+                    <span>{registered?.title ?? parsed.tabId}</span>
+                  </Button>
+                );
+              })}
             </nav>
           </header>
-        )}
+        {activeProjectPluginTabKey !== null && fileProject !== "" ? (
+          activeProjectPluginDisabled ? (
+            <div className="flex min-h-0 flex-1 flex-col overflow-auto p-6">
+              <EmptyState
+                icon="Blocks"
+                title="Plugin disabled"
+                description={`Plugin “${activePluginTab!.pluginId}” is disabled for this workspace or globally in Project Workspace settings.`}
+              />
+            </div>
+          ) : (
+            <WorkspacePluginTabHost tabKey={activeProjectPluginTabKey} context={projectTabContext} />
+          )
+        ) : null}
         {workspaceView === "threads" && fileProject !== "" ? <ProjectThreads key={`${fileProject}:${routeThread ?? ""}`} projectId={fileProject} initialThread={routeThread} /> : null}
-        {workspaceView === "agents" && fileProject !== "" ? <ProjectAgents key={fileProject} projectId={fileProject} /> : null}
         {workspaceView === "ai-usage" && fileProject !== "" ? <ProjectAiUsagePage key={fileProject} projectId={fileProject} /> : null}
         {workspaceView === "git" && fileProject !== "" ? <ProjectGit repositories={repositories} onOpenFile={openLocalFile} onUpload={selectedConfig?.connected ? uploadProjectFiles : undefined}
           onSshTerminal={selectedConfig?.connected && mapping !== undefined ? () => setProjectTool({
             kind: "terminal", mount: selectedConfig.name, path: mapping.remoteRoot || ".", name: "Git terminal",
           }) : undefined} /> : null}
         <div className={cn("min-h-0 min-w-0 flex-1 flex-col", workspaceView === "files" ? "flex" : "hidden")}>
-        {fileProject === "" && connectedTabs.length > 0 ? (
-          <div
-            className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border/70 bg-muted/30 px-2 pt-1.5"
-            role="tablist"
-            aria-label="Connected mounts"
-          >
-            {connectedTabs.map((config) => {
-              const active = selected === config.name;
-              return (
-                <button
-                  key={config.name}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => select(config.name)}
-                  title={`${config.host} :${config.root}`}
-                  className={cn(
-                    "flex h-8 shrink-0 items-center gap-2 rounded-t-md border border-b-0 px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                    active
-                      ? "border-border/80 bg-card text-foreground"
-                      : "border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground",
-                  )}
-                >
-                  <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" />
-                  <span className="max-w-40 truncate">{config.name}</span>
-                </button>
-              );
-            })}
-          </div>
-        ) : null}
         <div className="grid min-h-0 min-w-0 flex-1 grid-rows-[minmax(0,3fr)_minmax(0,7fr)] @2xl:grid-cols-[minmax(0,var(--navigator-width))_0.25rem_minmax(0,1fr)] @2xl:grid-rows-1"
           style={{ "--navigator-width": navigatorWidth + "%" } as CSSProperties}
           onFocus={(event) => {
@@ -1860,7 +1448,7 @@ export function SshFsPage({ subPath, projectName }: { subPath: string; projectNa
           <div className="flex min-h-0 min-w-0 flex-col">
             <div className="relative flex min-h-8 shrink-0 items-center gap-1 border-b border-border px-1 py-0.5">
               <div role="group" aria-label="File browser" className="flex min-w-0 items-center gap-0.5">
-                {(fileProject === "" ? ["local", "server"] as const : ["local", "hybrid", "server"] as const).map((side) => (
+                {(["local", "hybrid", "server"] as const).map((side) => (
                   <Button key={side} type="button" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9"
                     variant={fileSide === side ? "secondary" : "ghost"} aria-pressed={fileSide === side}
                     disabled={side === "hybrid" && !hybridMapping}

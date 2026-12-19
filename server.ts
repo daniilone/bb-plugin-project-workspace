@@ -6,6 +6,7 @@ import { cliCommand, defineCli, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { once } from "node:events";
 import { Readable } from "node:stream";
 import { z } from "zod";
@@ -49,32 +50,15 @@ import { ShellChannel, SftpManager, type MountInfo, type SftpSession } from "./l
 
 import { registerWorkspaceGit } from "./lib/git-server";
 import { registerProjectSections } from "./lib/project-sections-server";
+import { registerWorkspaceHierarchy } from "./lib/workspace-hierarchy-server";
 import { orchestratorUsage, registerOrchestratorClient } from "./lib/orchestrator-client";
 import { registerProjectAiUsage } from "./lib/project-ai-usage";
 
 export { rpcContract } from "./contract";
 
-const configsJsonSchema = z
-  .string()
-  .refine((value) => {
-    try {
-      JSON.parse(value);
-      return true;
-    } catch {
-      return false;
-    }
-  }, "Must be a valid JSON array of configs");
-
-const secretsJsonSchema = z
-  .string()
-  .refine((value) => {
-    try {
-      JSON.parse(value);
-      return true;
-    } catch {
-      return false;
-    }
-  }, "Must be a valid JSON object: { name: { password?, passphrase? } }");
+const SSH_CONFIGS_KV_KEY = "ssh-configs";
+const SSH_SECRETS_KV_KEY = "ssh-secrets";
+const SSH_SECRETS_FILE = "ssh-secrets.json";
 
 const downloadQuerySchema = z.object({
   mount: mountNameSchema,
@@ -244,60 +228,10 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   function fileChanged(name: string, paths: string[]) { indexCache.invalidate(name, paths); bb.realtime.publish(SSHF_CHANGED, { kind: "file", name, paths }); }
   registerWorkspaceGit(bb);
   registerProjectSections(bb);
+  registerWorkspaceHierarchy(bb);
   registerOrchestratorClient(bb);
   registerProjectAiUsage(bb, orchestratorUsage(bb));
   const settings = bb.settings.define({
-    configs: {
-      type: "string",
-      label: "SSH connection configs (JSON array)",
-      description:
-        '[{"name":"prod","host":"10.0.0.5","user":"deploy","root":"/srv/app",' +
-        '"port":22,"keyPath":"/home/me/.ssh/id_ed25519"}]. ' +
-        "Host is the host only — the SSH user has its own field. Root is the " +
-        "mounted directory (`/`, `~/path`, or any absolute POSIX path).",
-      experimental_multiline: true,
-      experimental_schema: configsJsonSchema,
-      default: "[]",
-    },
-    secrets: {
-      type: "string",
-      label: "Secrets (JSON, server-only)",
-      description:
-        'JSON object keyed by config name: {"prod":{"password":"…",' +
-        '"passphrase":"…"}}. Set with `bb plugin config project-workspace set secrets \'{"prod":{"password":"…"}}\'` ' +
-        "or from the SSH connection config dialog.",
-      secret: true,
-      experimental_schema: secretsJsonSchema,
-    },
-    idleTimeoutSeconds: {
-      type: "number",
-      label: "Close idle connections after (seconds, 0 = keep open)",
-      description:
-        "Each mount's SSH connection closes after this long without " +
-        "operations; the next browse or edit reconnects automatically.",
-      experimental_schema: z.number().int().min(0).max(3600),
-      default: 0,
-    },
-    sessionRememberSeconds: {
-      type: "number",
-      label: "Remember mount sessions (seconds, 0 = off)",
-      description:
-        "The SSH connections page remembers where each mount was and auto-reconnects " +
-        "mounts that were connected recently (idle-closed) when you return, " +
-        "restoring the last directory. Once a disconnected mount's window " +
-        "has elapsed its remembered directory is forgotten, so the next " +
-        "connect lands on the mount root. Manual disconnects always end the " +
-        "session. 0 disables auto-reconnect.",
-      experimental_schema: z.number().int().min(0).max(86400),
-      default: 600,
-    },
-    enableTmux: {
-      type: "boolean",
-      label: "Enable tmux sessions",
-      description:
-        "Show and manage local tmux sessions for connected SSH mounts in the sidebar.",
-      default: false,
-    },
     confirmDelete: {
       type: "boolean",
       label: "Confirm before deleting files and folders",
@@ -307,8 +241,62 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     },
   });
 
+  function secretsFilePath(): string | null {
+    try {
+      const dir = bb.storage.experimental_directory?.();
+      return dir ? join(dir, SSH_SECRETS_FILE) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function readStoredConfigs(): Promise<SshFsConfig[]> {
+    const raw = await bb.storage.kv.get<unknown>(SSH_CONFIGS_KV_KEY);
+    if (raw === undefined || raw === null) return [];
+    try {
+      return validateConfigs(typeof raw === "string" ? JSON.parse(raw) : raw);
+    } catch (error) {
+      bb.log.error(`Invalid stored SSH configs: ${error instanceof Error ? error.message : String(error)}`);
+      return [];
+    }
+  }
+
+  async function writeStoredConfigs(configs: SshFsConfig[]): Promise<void> {
+    await bb.storage.kv.set(SSH_CONFIGS_KV_KEY, configs);
+  }
+
+  async function readStoredSecrets(): Promise<ConfigSecrets> {
+    const filePath = secretsFilePath();
+    if (filePath !== null) {
+      try {
+        return parseSecrets(readFileSync(filePath, "utf8"));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          bb.log.error(`Invalid SSH secrets file: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
+    const raw = await bb.storage.kv.get<unknown>(SSH_SECRETS_KV_KEY);
+    if (raw === undefined || raw === null) return {};
+    try {
+      return parseSecrets(typeof raw === "string" ? raw : JSON.stringify(raw));
+    } catch (error) {
+      bb.log.error(`Invalid stored SSH secrets: ${error instanceof Error ? error.message : String(error)}`);
+      return {};
+    }
+  }
+
+  async function writeStoredSecrets(secrets: ConfigSecrets): Promise<void> {
+    const filePath = secretsFilePath();
+    if (filePath !== null) {
+      writeFileSync(filePath, JSON.stringify(secrets), { encoding: "utf8", mode: 0o600 });
+      return;
+    }
+    await bb.storage.kv.set(SSH_SECRETS_KV_KEY, secrets);
+  }
+
   const manager = new SftpManager({
-    idleTimeoutMs: 0, // replaced once settings load below
+    idleTimeoutMs: 0,
     log: (line) => bb.log.debug(line),
     resolveConnect: async (name) => {
       const { configs, secrets } = await loadState();
@@ -321,44 +309,33 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   /** Locally running tmux terminals, keyed by session ID (one client per tab). */
   const localTerminals = new Map<string, { proc: ChildProcess; tmuxSession: string }>();
 
-  /** Fresh configs + secrets + idle timeout from settings, normalized. */
+  /** Fresh configs + secrets from plugin storage, normalized. */
   async function loadState(): Promise<{
     configs: SshFsConfig[];
     secrets: ConfigSecrets;
     idleTimeoutMs: number;
   }> {
-    const values = await settings.get();
-    let configs: SshFsConfig[] = [];
-    try {
-      configs = validateConfigs(JSON.parse(values.configs));
-    } catch (error) {
-      bb.log.error(`Invalid configs setting: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    let secrets: ConfigSecrets = {};
-    try {
-      secrets = parseSecrets(values.secrets);
-    } catch (error) {
-      bb.log.error(`Invalid secrets setting: ${error instanceof Error ? error.message : String(error)}`);
-    }
+    const [configs, secrets] = await Promise.all([readStoredConfigs(), readStoredSecrets()]);
     return {
       configs,
       secrets,
-      idleTimeoutMs: (values.idleTimeoutSeconds ?? 0) * 1000,
+      idleTimeoutMs: 0,
     };
   }
 
-  manager.setIdleTimeoutMs((await loadState()).idleTimeoutMs);
-  settings.onChange(async () => {
+  async function reconcileSshState(): Promise<void> {
     indexCache.clear();
     const state = await loadState();
-    manager.setIdleTimeoutMs(state.idleTimeoutMs);
     for (const name of manager.trackedNames()) {
       const config = state.configs.find((candidate) => candidate.name === name);
       try { manager.reconcile(name, config ?? null, config ? sshConnectConfig(config, state.secrets) : undefined); }
       catch { await manager.disconnect(name); }
     }
     bb.realtime.publish(SSHF_CHANGED, { kind: "configs" });
-    void bb.log.info(`settings changed (${state.configs.length} configs)`);
+  }
+
+  settings.onChange(async () => {
+    bb.realtime.publish(SSHF_CHANGED, { kind: "configs" });
   });
 
   for (const method of ["GET", "POST"] as const) {
@@ -767,8 +744,9 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
     }
     const validated = validateConfigs(clean);
     const merged = mergeConfigLists(state.configs, validated);
-    await settings.experimental_set({ configs: JSON.stringify(normalizeConfigs(merged.configs)) });
-    await settings.experimental_set({ secrets: JSON.stringify(nextSecrets) });
+    await writeStoredConfigs(normalizeConfigs(merged.configs));
+    await writeStoredSecrets(nextSecrets);
+    await reconcileSshState();
     const after = await loadState();
     return {
       added: merged.added,
@@ -785,7 +763,8 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
     },
     configs_save: async ({ configs }) => {
       const normalized = normalizeConfigs(validateConfigs(configs));
-      await settings.experimental_set({ configs: JSON.stringify(normalized) });
+      await writeStoredConfigs(normalized);
+      await reconcileSshState();
       const state = await loadState();
       return { configs: state.configs.map((config) => configView(config, state.secrets)) };
     },
@@ -805,14 +784,15 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
       const next: ConfigSecrets = { ...state.secrets };
       if (entry.passphrase === undefined && entry.password === undefined) delete next[name];
       else next[name] = entry;
-      await settings.experimental_set({ secrets: JSON.stringify(next) });
+      await writeStoredSecrets(next);
+      await reconcileSshState();
       return { hasPassword: entry.password !== undefined };
     },
     settings_get: async () => {
       const values = await settings.get();
       return {
-        sessionRememberSeconds: values.sessionRememberSeconds ?? 600,
-        enableTmux: values.enableTmux ?? false,
+        sessionRememberSeconds: 0,
+        enableTmux: false,
         confirmDelete: values.confirmDelete !== false,
       };
     },
@@ -974,134 +954,15 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
       const closed = manager.shellClose(sessionId);
       return { closed };
     },
-    tmux_list: async ({ name }) => {
-      const values = await settings.get();
-      if (!values.enableTmux) return { sessions: [] };
-      const [result, panes] = await Promise.all([
-        runTmux(["list-sessions", "-F", "#{session_name}:#{session_windows}:#{session_attached}:#{session_created}"]),
-        runTmux(["list-panes", "-a", "-F", "#{session_name}:#{pane_current_command}:#{pane_dead}"]),
-      ]);
-      return { sessions: parseTmuxList(result, panes) };
+    tmux_list: async () => ({ sessions: [] }),
+    tmux_create: async () => {
+      throw new Error("tmux sessions are not supported");
     },
-    tmux_create: async ({ name, session: requested }) => {
-      const values = await settings.get();
-      if (!values.enableTmux) {
-        throw new Error("tmux sessions are disabled in Project Workspace settings");
-      }
-      const { configs, secrets } = await loadState();
-      const config = configs.find((candidate) => candidate.name === name);
-      if (config === undefined) throw new Error(`No SSH connection config named "${name}". Run "bb project-workspace list".`);
-      const session = requested ?? tmuxSessionNameForHost(config.host);
-      const port = config.port ?? 22;
-      const secret = secrets[config.name] ?? {};
-      const { sshCmd, probe } = buildTmuxSshCommand(config, secret);
-      try {
-        // Create a detached local tmux session, then respawn its pane with the
-        // `ssh` command. The window is created without a command first so
-        // `remain-on-exit` can be set BEFORE ssh starts (a fast auth failure
-        // would otherwise destroy the pane — and its output — before the
-        // option lands). `remain-on-exit` stays on afterwards: when ssh exits
-        // (a dropped connection), the pane and session survive as a dead pane
-        // that `tmux_reconnect` can respawn.
-        const create = await runTmux(["new-session", "-d", "-s", session]);
-        if (create.code !== 0) {
-          if (isTmuxMissing(create)) throw new Error(TMUX_MISSING_MESSAGE);
-          if (/duplicate session/.test(create.stderr ?? "")) {
-            throw new Error(`tmux session "${session}" already exists`);
-          }
-          throw new Error(
-            `tmux new-session failed (exit ${create.code}): ${create.stderr?.trim() ?? ""}`,
-          );
-        }
-        await runTmux(["set-option", "-w", "-t", session, "remain-on-exit", "on"]);
-        const respawn = await runTmux(["respawn-pane", "-k", "-t", session, sshCmd]);
-        if (respawn.code !== 0) {
-          await runTmux(["kill-session", "-t", session]);
-          throw new Error(
-            `tmux respawn-pane failed (exit ${respawn.code}): ${respawn.stderr?.trim() ?? ""}`,
-          );
-        }
-        const outcome = await waitForTmuxConnect(session, probe);
-        if (outcome === "dead") {
-          // Let ssh's final stderr ("Permission denied", ...) reach the pane
-          // before capturing it.
-          await sleep(200);
-          const detail = await capturePaneTail(session);
-          // Best-effort rollback; the session may already be gone.
-          await runTmux(["kill-session", "-t", session]);
-          throw new Error(
-            `Could not establish SSH connection to tmux session "${session}" (` +
-            `${config.user ? config.user + "@" : ""}${config.host}:${port}).${detail} ` +
-            "Check the mount's host, user, port, and key." +
-            (secret.password === undefined && secret.passphrase === undefined && config.keyPath === undefined
-              ? " No password or key is saved for this config."
-              : ""),
-          );
-        }
-        return { session, created: true };
-      } finally {
-        removeConnectProbe(probe);
-      }
+    tmux_reconnect: async () => {
+      throw new Error("tmux sessions are not supported");
     },
-    tmux_reconnect: async ({ name, session }) => {
-      const values = await settings.get();
-      if (!values.enableTmux) {
-        throw new Error("tmux sessions are disabled in Project Workspace settings");
-      }
-      const { configs, secrets } = await loadState();
-      const config = configs.find((candidate) => candidate.name === name);
-      if (config === undefined) throw new Error(`No SSH connection config named "${name}". Run "bb project-workspace list".`);
-      const exists = await runTmux(["has-session", "-t", session]);
-      if (exists.code !== 0) {
-        throw new Error(
-          `tmux session "${session}" no longer exists. Create it again from the mounts panel.`,
-        );
-      }
-      const port = config.port ?? 22;
-      const secret = secrets[config.name] ?? {};
-      const { sshCmd, probe } = buildTmuxSshCommand(config, secret);
-      try {
-        // Respawn the pane with the same ssh command, restarting the dropped
-        // connection without recreating the session (its window layout and
-        // other state survive).
-        await runTmux(["set-option", "-w", "-t", session, "remain-on-exit", "on"]);
-        const respawn = await runTmux(["respawn-pane", "-k", "-t", session, sshCmd]);
-        if (respawn.code !== 0) {
-          throw new Error(
-            `tmux respawn-pane failed (exit ${respawn.code}): ${respawn.stderr?.trim() ?? ""}`,
-          );
-        }
-        const outcome = await waitForTmuxConnect(session, probe);
-        if (outcome === "dead") {
-          await sleep(200);
-          const detail = await capturePaneTail(session);
-          throw new Error(
-            `Could not reconnect SSH in tmux session "${session}" (` +
-            `${config.user ? config.user + "@" : ""}${config.host}:${port}).${detail} ` +
-            "Check the network, the mount's host, user, port, and key.",
-          );
-        }
-        return { reconnected: true };
-      } finally {
-        removeConnectProbe(probe);
-      }
-    },
-    tmux_delete: async ({ name, session }) => {
-      const values = await settings.get();
-      if (!values.enableTmux) {
-        throw new Error("tmux sessions are disabled in Project Workspace settings");
-      }
-      const { configs } = await loadState();
-      const config = configs.find((candidate) => candidate.name === name);
-      if (config === undefined) throw new Error(`No SSH connection config named "${name}". Run "bb project-workspace list".`);
-      const result = await runTmux(["kill-session", "-t", session]);
-      if (result.code !== 0 && isTmuxSessionGone(result)) return { deleted: true };
-      if (result.code !== 0) {
-        throw new Error(
-          `tmux kill-session failed (exit ${result.code}): ${result.stderr?.trim() ?? ""}`,
-        );
-      }
-      return { deleted: true };
+    tmux_delete: async () => {
+      throw new Error("tmux sessions are not supported");
     },
   });
 

@@ -29,10 +29,17 @@ function makeConfig(overrides: Record<string, unknown> = {}) {
 }
 
 async function setup(settings: Record<string, string | number | boolean> = {}) {
+  const { configs, secrets, ...pluginSettings } = settings;
   const fake = createFakePluginHost({
     pluginId: "project-workspace",
-    settings: { configs: "[]", idleTimeoutSeconds: 60, ...settings },
+    settings: pluginSettings,
   });
+  if (typeof configs === "string") {
+    await fake.bb.storage.kv.set("ssh-configs", JSON.parse(configs));
+  }
+  if (typeof secrets === "string") {
+    await fake.bb.storage.kv.set("ssh-secrets", JSON.parse(secrets));
+  }
   await plugin(fake.bb);
   return fake;
 }
@@ -105,7 +112,7 @@ describe("RPC", () => {
     ).rejects.toThrow(/No SSH connection config named "ghost"/);
   });
 
-  it("reports settings including session-remember duration, enableTmux, and confirmDelete", async () => {
+  it("reports confirmDelete setting and keeps legacy session/tmux flags off", async () => {
     const { harness } = await setup();
     const result = await callRpc<{
       sessionRememberSeconds: number;
@@ -113,14 +120,12 @@ describe("RPC", () => {
       confirmDelete: boolean;
     }>(harness, "settings_get", null);
     expect(result).toEqual({
-      sessionRememberSeconds: 600,
+      sessionRememberSeconds: 0,
       enableTmux: false,
       confirmDelete: true,
     });
 
     const customized = await setup({
-      sessionRememberSeconds: 120,
-      enableTmux: true,
       confirmDelete: false,
     });
     const resultCustom = await callRpc<{
@@ -129,28 +134,28 @@ describe("RPC", () => {
       confirmDelete: boolean;
     }>(customized.harness, "settings_get", null);
     expect(resultCustom).toEqual({
-      sessionRememberSeconds: 120,
-      enableTmux: true,
+      sessionRememberSeconds: 0,
+      enableTmux: false,
       confirmDelete: false,
     });
   });
 
-  it("gates tmux operations when enableTmux is false", async () => {
-    const { harness } = await setup({ enableTmux: false });
+  it("keeps tmux operations disabled", async () => {
+    const { harness } = await setup();
     const listResult = await callRpc<{ sessions: unknown[] }>(harness, "tmux_list", { name: "prod" });
     expect(listResult).toEqual({ sessions: [] });
 
     await expect(
       callRpc(harness, "tmux_create", { name: "prod", session: "test" }),
-    ).rejects.toThrow(/tmux sessions are disabled in Project Workspace settings/);
+    ).rejects.toThrow(/tmux sessions are not supported/);
 
     await expect(
       callRpc(harness, "tmux_reconnect", { name: "prod", session: "test" }),
-    ).rejects.toThrow(/tmux sessions are disabled in Project Workspace settings/);
+    ).rejects.toThrow(/tmux sessions are not supported/);
 
     await expect(
       callRpc(harness, "tmux_delete", { name: "prod", session: "test" }),
-    ).rejects.toThrow(/tmux sessions are disabled in Project Workspace settings/);
+    ).rejects.toThrow(/tmux sessions are not supported/);
   });
 
   it("disconnects unknown mounts harmlessly and validates input", async () => {
@@ -411,9 +416,9 @@ describe("project workspace settings", () => {
   it("stores one project workspace independently of another project", async () => {
     const { bb, harness } = createFakePluginHost({
       pluginId: "project-workspace",
-      settings: { configs: JSON.stringify([makeConfig()]) },
       sdk: { projects: { get: async ({ projectId }) => ({ id: projectId }) as never } },
     });
+    await bb.storage.kv.set("ssh-configs", [makeConfig()]);
     await plugin(bb);
     try {
       const workspace = {

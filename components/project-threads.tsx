@@ -253,7 +253,8 @@ function ThreadRow({ thread, depth, hasChildren, hiddenChildren, badges, provide
   );
 }
 
-export function ProjectThreads({ projectId, initialThread }: { projectId: string; initialThread?: string }) {
+export function ProjectThreads({ projectId, initialThread, routeBase }: { projectId: string; initialThread?: string; routeBase?: string }) {
+  const effectiveRouteBase = routeBase ?? ("project/" + projectId);
   const sdk = useSdk();
   const { providers } = useProviders();
   const { error: teamsError } = useAgentTeams(projectId);
@@ -313,11 +314,11 @@ export function ProjectThreads({ projectId, initialThread }: { projectId: string
     if (invalidSelection) {
       setSelected(undefined);
       if (initialThread === selected) {
-        navigate.toPluginPanel(WORKSPACE_PATH, { subPath: "project/" + projectId + "/threads", replace: true });
+        navigate.toPluginPanel(WORKSPACE_PATH, { subPath: `${effectiveRouteBase}/threads`, replace: true });
       }
     }
     rememberWorkspaceThread(projectId, invalidSelection ? undefined : selected);
-  }, [initialThread, invalidSelection, navigate, projectId, selected]);
+  }, [effectiveRouteBase, initialThread, invalidSelection, navigate, projectId, selected]);
 
   const search = query.trim().toLocaleLowerCase();
   const threadGroups = useMemo(() => {
@@ -422,7 +423,10 @@ export function ProjectThreads({ projectId, initialThread }: { projectId: string
         toast.error("Thread started, but it could not be added to the section.");
       }
     }
-    navigate.toPluginPanel(WORKSPACE_PATH, { subPath: "project/" + request.projectId + "/thread/" + thread.id });
+    const nextSubPath = request.projectId === projectId
+      ? `${effectiveRouteBase}/thread/${thread.id}`
+      : `project/${request.projectId}/thread/${thread.id}`;
+    navigate.toPluginPanel(WORKSPACE_PATH, { subPath: nextSubPath });
   };
 
   const moveSection = (sectionId: string, targetId: string, after = false) => {

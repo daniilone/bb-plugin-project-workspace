@@ -4,11 +4,11 @@
 // @get-bb/plugin-sdk/app are provided by the BB app at load time (never bundled).
 import type { ComponentType } from "react";
 import { definePluginApp } from "@get-bb/plugin-sdk/app";
-import { LegacySshPage, WorkspacePage } from "./components/workspace-page";
+import { WorkspacePage } from "./components/workspace-page";
+import { WorkspaceSettingsSection } from "./components/workspace-settings";
 import { WorkspaceSidebar } from "./components/workspace-sidebar";
 import { WORKSPACE_PATH } from "./components/workspace-route";
-import { RemoteFileEditor } from "./components/file-editor";
-import { SshTerminal } from "./components/ssh-terminal";
+import { getWorkspaceExtensionRegistry } from "./lib/workspace-extensions";
 
 // Floppy-disk glyph the BB host icon set lacks; registered so the editor can
 // render `Icon name="Save"` (unknown names would fall back to the host's Zap).
@@ -114,21 +114,15 @@ const ReplaceAllGlyph: ComponentType<{ className?: string }> = ({ className }) =
 );
 
 export default definePluginApp((app) => {
+  // Ensure the extension registry is initialized and hydrates any early external registrations.
+  getWorkspaceExtensionRegistry();
+
   app.experimental_icons.register({ name: "Save", component: SaveGlyph });
   app.experimental_icons.register({ name: "Replace", component: ReplaceGlyph });
   app.experimental_icons.register({ name: "ReplaceAll", component: ReplaceAllGlyph });
   app.experimental_icons.register({ name: "Download", component: DownloadGlyph });
   app.experimental_icons.register({ name: "Upload", component: UploadGlyph });
   app.experimental_icons.register({ name: "LinkOff", component: LinkOffGlyph });
-
-  // SSH connections page: mount list + remote file browser.
-  app.slots.navPanel({
-    id: "project-workspace-ssh",
-    title: "SSH connections",
-    icon: "Terminal",
-    path: "mounts",
-    component: LegacySshPage,
-  });
 
   app.slots.navPanel({
     id: "project-workspace-projects",
@@ -137,6 +131,13 @@ export default definePluginApp((app) => {
     path: WORKSPACE_PATH,
     component: WorkspacePage,
     experimental_sidebar: WorkspaceSidebar,
+  });
+
+  app.slots.settingsSection({
+    id: "project-workspace-settings",
+    title: "Project Workspace",
+    description: "Manage external plugin tabs across workspaces, environments, and projects.",
+    component: WorkspaceSettingsSection,
   });
 
   app.slots.experimental_threadAction({
@@ -151,29 +152,5 @@ export default definePluginApp((app) => {
         run: () => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: `project/${thread.projectId}/thread/${thread.id}` }),
       };
     },
-  });
-
-  // "Remote file" editor tab, opened from the browser with
-  // `{ mount, path }` params or from a deep link subPath when a mount is
-  // connected.
-  app.slots.experimental_tab({
-    context: { kind: "nav-panel", panelId: "project-workspace-ssh" },
-    availability: "action",
-    id: "editor",
-    title: "Remote file",
-    // Matches the file tab BB renders for a CodeMirror file opener.
-    icon: "Code",
-    component: RemoteFileEditor,
-  });
-
-  // "Remote terminal" tab, opened from the browser's right-click context menu
-  // with `{ mount, path }` params. Starts a PTY shell on the SSH host.
-  app.slots.experimental_tab({
-    context: { kind: "nav-panel", panelId: "project-workspace-ssh" },
-    availability: "action",
-    id: "terminal",
-    title: "Terminal",
-    icon: "Terminal",
-    component: SshTerminal,
   });
 });

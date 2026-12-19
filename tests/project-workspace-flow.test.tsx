@@ -132,7 +132,7 @@ describe("Project Workspace end to end", () => {
       return { id: "thr_workspace" } as never;
     });
     const connectCalls: string[] = [];
-    let connected = false;
+    let connected = true;
     let remoteSize = 11;
     const serverDirectoryReads: string[] = [];
     const contract = { ...rpcContract, project_directory: workspaceGitContract.project_directory };
@@ -218,48 +218,9 @@ describe("Project Workspace end to end", () => {
           terminal_close: neverCalled,
         },
     };
-    const legacy = renderSlot(app.navPanels[0]!, { subPath: "" }, options);
-
-    await expandAllGroups();
-    await legacy.findByText("prod");
-
-    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
-    await waitFor(() => expect(connectCalls).toEqual(["prod"]));
-    await goToFolder(screen, "server", "docs");
-    showMode("Local");
-    fireEvent.click(await screen.findByRole("button", { name: "Choose folder" }));
-    expect(pickFolder).toHaveBeenCalledWith({ mode: "readwrite", id: "project-workspace-local" });
-
-    const legacyLocalRow = (await screen.findByRole("button", { name: "local.txt" })).closest("li")!;
-    fireEvent.click(legacyLocalRow);
-    expect(legacyLocalRow.getAttribute("data-selected")).toBe("true");
-    fireEvent.click(screen.getByRole("button", { name: "Upload to server" }));
-    await waitFor(() => expect(fetchTransfer).toHaveBeenCalledWith(
-      expect.stringContaining("/upload?mount=prod&path=docs%2Flocal.txt&offset=0&createOnly=true"),
-      expect.objectContaining({ method: "POST" }),
-    ));
-
-    showMode("Server");
-    const legacyServerFile = await screen.findByRole("button", { name: "remote.txt" });
-    const legacyServerRow = legacyServerFile.closest("li")!;
-    expect(within(legacyServerRow).getByRole("checkbox", { name: "Select remote.txt" }).classList.contains("sr-only")).toBe(true);
-    fireEvent.click(legacyServerFile, { metaKey: true });
-    expect(legacyServerRow.getAttribute("data-selected")).toBe("true");
-    const legacySibling = screen.getByRole("button", { name: "draft.txt" });
-    fireEvent.click(legacySibling, { shiftKey: true });
-    expect(screen.getByText("2 selected")).toBeTruthy();
-    fireEvent.click(legacyServerRow);
-    fireEvent.click(legacyServerRow);
-    expect(legacyServerRow.getAttribute("data-selected")).toBe("true");
-    expect(legacySibling.closest("li")?.hasAttribute("data-selected")).toBe(false);
-    fireEvent.click(screen.getByRole("button", { name: "Copy to local folder" }));
-    await waitFor(() => expect(saved).toBe(true));
-    expect(getFileHandle).toHaveBeenLastCalledWith("remote.txt", { create: true });
-    expect(fetchTransfer).toHaveBeenCalledWith(expect.stringContaining("/download?mount=prod&path=docs%2Fremote.txt"), expect.objectContaining({ signal: expect.any(AbortSignal) }));
-    legacy.lifecycle.unmount();
     vi.stubGlobal("File", NodeFile);
     projectSettings.set("proj_main", { mount: "prod", activeMapping: "", mappings: [] });
-    let slot = renderSlot(app.navPanels[1]!, { subPath: "" }, options);
+    let slot = renderSlot(app.navPanels[0]!, { subPath: "" }, options);
     fireEvent.click(await screen.findByRole("button", { name: "Main site" }));
     expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "project/proj_main/threads" } });
     expect(screen.getByRole("button", { name: "Other site" })).toBeTruthy();
@@ -301,7 +262,7 @@ describe("Project Workspace end to end", () => {
     expect(screen.queryByText("local.txt")).toBeNull();
     expect(await screen.findByRole("button", { name: "outside-mapping.txt" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Choose .*folder/ })).toBeNull();
-    expect(pickFolder).toHaveBeenCalledTimes(1);
+    expect(pickFolder).not.toHaveBeenCalled();
     expect(projectDirectory).toHaveBeenCalledWith(expect.objectContaining({ path: "/workspace/main" }));
     const localRoot = within(screen.getByRole("region", { name: "Local files" }));
     expect(document.activeElement).toBe(localRoot.getByRole("group", { name: "Local file tree" }));
@@ -724,7 +685,7 @@ describe("Project Workspace end to end", () => {
     // Opening the workspace from the navigation rail sends an empty subPath
     // after the previous workspace has unmounted.
     slot.lifecycle.unmount();
-    slot = renderSlot(app.navPanels[1]!, { subPath: "" }, options);
+    slot = renderSlot(app.navPanels[0]!, { subPath: "" }, options);
     expect(await screen.findByRole("heading", { name: "Main site" })).toBeTruthy();
     expect((await screen.findByTestId("bb-thread-chat")).getAttribute("data-thread-id")).toBe("thr_demo");
     expect(slot.navigateCalls).toContainEqual({
@@ -816,7 +777,7 @@ describe("Project Workspace end to end", () => {
     sidebarSlot.lifecycle.unmount();
     slot.lifecycle.unmount();
 
-    slot = renderSlot(app.navPanels[1]!, { subPath: "" }, options);
+    slot = renderSlot(app.navPanels[0]!, { subPath: "" }, options);
     expect(await screen.findByRole("button", { name: "Other discussion" })).toBeTruthy();
     expect(screen.queryByRole("navigation", { name: "Open projects" })).toBeNull();
     slot.lifecycle.unmount();
