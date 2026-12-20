@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties, type ReactElement, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactElement, type ReactNode } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import { toast } from "sonner";
@@ -167,7 +167,7 @@ function ThreadRow({ thread, depth, hasChildren, hiddenChildren, badges, provide
   const modelLabel = [catalogModel?.displayName || model, effortLabel].filter(Boolean).join(" ") || "Unavailable";
   const badgeFields: [label: string, value: string][] = [];
   if (profile?.kind === "orchestrator") {
-    badgeFields.push(["Coordinator", profile.name], ["Model", modelLabel]);
+    badgeFields.push(["Orchestrator", profile.name], ["Model", modelLabel]);
   } else if (badgeKind === "team" && badgeName) {
     const lead = agent?.role === "Team lead" && agent.team === badgeName ? agent : undefined;
     badgeFields.push(
@@ -267,6 +267,8 @@ export function ProjectThreads({ projectId, initialThread, routeBase }: { projec
   const [composing, setComposing] = useState(false);
   const [composeSection, setComposeSection] = useState<string | null>(null);
   const [archived, setArchived] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const searchButton = useRef<HTMLButtonElement>(null);
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(pageSize);
   const [selecting, setSelecting] = useState(false);
@@ -448,6 +450,17 @@ export function ProjectThreads({ projectId, initialThread, routeBase }: { projec
     void changeSection({ action: "assign", threadId, id: sectionId }).catch((cause) => setSectionError(errorMessage(cause)));
   };
 
+  const updateQuery = (value: string) => {
+    setQuery(value);
+    setLimit(pageSize);
+    setChecked(new Set());
+  };
+
+  const closeSearch = () => {
+    setSearchOpen(false);
+    if (query) updateQuery("");
+  };
+
   let remaining = limit;
   return (
     <section aria-label="Project threads" className="flex min-h-0 min-w-0 flex-1 flex-col @3xl:flex-row">
@@ -455,33 +468,62 @@ export function ProjectThreads({ projectId, initialThread, routeBase }: { projec
         <div className="shrink-0 space-y-2 border-b border-border p-2">
           <div className="flex flex-wrap items-center gap-1">
             <Button size="sm" onClick={() => startComposer(null)}>New thread</Button>
-            <Button size="sm" variant="ghost" aria-pressed={archived} onClick={() => {
-              setArchived(!archived);
-              setLimit(pageSize);
-              resetSelection();
-            }}>Archive</Button>
-            <Button size="sm" variant="ghost" aria-pressed={selecting} onClick={() => {
-              if (selecting) resetSelection();
-              else setSelecting(true);
-            }}>Select</Button>
+            <Button size="sm" variant="ghost" onClick={() => {
+              setArchived(false);
+              setSectionError(null);
+              setSectionEditor({ name: "" });
+            }}>New section</Button>
+            <Button
+              ref={searchButton}
+              size="icon"
+              variant="ghost"
+              className="size-8"
+              aria-label="Search threads"
+              aria-expanded={searchOpen}
+              onClick={() => {
+                if (searchOpen) closeSearch();
+                else setSearchOpen(true);
+              }}
+            >
+              <Icon name="Search" aria-hidden="true" />
+            </Button>
             <DropdownMenu.Root>
               <DropdownMenu.Trigger asChild>
                 <Button size="icon" variant="ghost" className="size-8" aria-label="Thread list options"><Icon name="MoreHorizontal" aria-hidden="true" /></Button>
               </DropdownMenu.Trigger>
               <DropdownMenu.Portal>
                 <DropdownMenu.Content {...portalScope} align="end" sideOffset={4} className="z-50 min-w-40 rounded-md border border-border bg-card p-1 text-foreground shadow-md">
-                  <DropdownMenu.Item className="cursor-pointer rounded-sm px-2 py-1.5 text-sm outline-none focus:bg-state-active" onSelect={() => { setArchived(false); setSectionError(null); setSectionEditor({ name: "" }); }}>New section</DropdownMenu.Item>
+                  <DropdownMenu.Item className="cursor-pointer rounded-sm px-2 py-1.5 text-sm outline-none focus:bg-state-active" onSelect={() => {
+                    setArchived(!archived);
+                    setLimit(pageSize);
+                    resetSelection();
+                  }}>{archived ? "Show active threads" : "Archive"}</DropdownMenu.Item>
+                  <DropdownMenu.Item className="cursor-pointer rounded-sm px-2 py-1.5 text-sm outline-none focus:bg-state-active" onSelect={() => {
+                    if (selecting) resetSelection();
+                    else setSelecting(true);
+                  }}>{selecting ? "Exit selection" : "Select"}</DropdownMenu.Item>
                 </DropdownMenu.Content>
               </DropdownMenu.Portal>
             </DropdownMenu.Root>
           </div>
           {sectionError === null || sectionEditor !== null ? null : <p role="alert" className="text-xs text-destructive">{sectionError}</p>}
           {sectionLoadError === null ? null : <div className="flex items-center gap-1"><p role="alert" className="text-xs text-destructive">{sectionLoadError}</p><Button size="sm" variant="ghost" onClick={refreshSections}>Retry</Button></div>}
-          <Input type="search" aria-label="Filter threads by title" placeholder="Filter by title" value={query} onChange={(event) => {
-            setQuery(event.target.value);
-            setLimit(pageSize);
-            setChecked(new Set());
-          }} />
+          {searchOpen ? (
+            <Input
+              type="search"
+              aria-label="Filter threads by title"
+              placeholder="Filter by title"
+              autoFocus
+              value={query}
+              onChange={(event) => updateQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key !== "Escape") return;
+                event.preventDefault();
+                closeSearch();
+                searchButton.current?.focus();
+              }}
+            />
+          ) : null}
           {bulkThreads.length > 0 ? (
             <div className="flex flex-wrap items-center gap-1" aria-label="Selected thread actions">
               <span className="mr-auto px-1 text-xs text-muted-foreground">{bulkThreads.length} selected</span>

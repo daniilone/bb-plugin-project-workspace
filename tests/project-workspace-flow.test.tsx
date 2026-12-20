@@ -178,6 +178,7 @@ describe("Project Workspace end to end", () => {
           },
           mounts_test: neverCalled,
           fs_index: () => { throw new Error("unexpected fs_index"); },
+          fs_search: neverCalled,
       fs_list: ({ path }) => {
             serverDirectoryReads.push(path);
             return {
@@ -236,16 +237,29 @@ describe("Project Workspace end to end", () => {
     fireEvent.click(screen.getByRole("button", { name: "Actions for Project discussion" }));
     fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
     expect(renameThread).toHaveBeenCalledWith("thr_demo");
-    fireEvent.change(screen.getByRole("searchbox", { name: "Filter threads by title" }), { target: { value: "Pinned" } });
+    const searchButton = screen.getByRole("button", { name: "Search threads" });
+    expect(screen.queryByRole("searchbox", { name: "Filter threads by title" })).toBeNull();
+    fireEvent.click(searchButton);
+    const searchInput = screen.getByRole("searchbox", { name: "Filter threads by title" });
+    expect(document.activeElement).toBe(searchInput);
+    fireEvent.change(searchInput, { target: { value: "Pinned" } });
     expect(screen.getByRole("button", { name: "Pinned discussion" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Project discussion" })).toBeNull();
-    fireEvent.change(screen.getByRole("searchbox", { name: "Filter threads by title" }), { target: { value: "" } });
-    fireEvent.click(screen.getByRole("button", { name: "Archive" }));
+    fireEvent.keyDown(searchInput, { key: "Escape" });
+    expect(screen.queryByRole("searchbox", { name: "Filter threads by title" })).toBeNull();
+    expect(document.activeElement).toBe(searchButton);
+    expect(screen.getByRole("button", { name: "Project discussion" })).toBeTruthy();
+
+    const chooseThreadListOption = async (name: string) => {
+      fireEvent.keyDown(screen.getByRole("button", { name: "Thread list options" }), { key: "Enter" });
+      fireEvent.click(await screen.findByRole("menuitem", { name }));
+    };
+    await chooseThreadListOption("Archive");
     expect(screen.getByRole("button", { name: "Archived discussion" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Other archived discussion" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Project discussion" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Archive" }));
-    fireEvent.click(screen.getByRole("button", { name: "Select" }));
+    await chooseThreadListOption("Show active threads");
+    await chooseThreadListOption("Select");
     fireEvent.click(screen.getByRole("checkbox", { name: "Select Project discussion" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "Select Work discussion" }));
     fireEvent.click(screen.getByRole("button", { name: "Archive selected" }));

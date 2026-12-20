@@ -57,7 +57,7 @@ it("uses the project selection for context actions, confirmed folder transfers, 
   ) }, {}, {
     experimental_rpcContract: workspaceGitContract,
     rpc: {
-      project_index: () => { throw new Error("unexpected project_index"); }, project_watch_start: () => { throw new Error("unexpected project_watch_start"); }, project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
+      project_index: () => { throw new Error("unexpected project_index"); }, project_search: () => { throw new Error("unexpected project_search"); }, project_watch_start: () => { throw new Error("unexpected project_watch_start"); }, project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
       project_directory: ({ path: relative }) => {
         const path = relative === "" ? rootPath : rootPath + "/" + relative;
         if (!directories.has(path)) throw new Error("ENOENT: " + path);
@@ -149,14 +149,18 @@ it("uses the project selection for context actions, confirmed folder transfers, 
     fireEvent.click(firstRow);
     expect(firstRow.getAttribute("data-selected")).toBe("true");
     fireEvent.click(browser.getByRole("button", { name: "c.txt" }), { ctrlKey: true });
-    expect(browser.getByText("2 selected")).toBeTruthy();
+    const selectedNames = () => browser.queryAllByRole("checkbox", { checked: true }).map((item) => item.getAttribute("aria-label"));
+    expect(selectedNames()).toEqual(["Select aa.txt", "Select c.txt"]);
+    expect(browser.queryByText(/^[0-9]+ selected$/)).toBeNull();
+    for (const name of ["Move", "Copy", "Upload to server"]) {
+      expect(browser.queryByRole("button", { name })).toBeNull();
+    }
     fireEvent.click(browser.getByRole("button", { name: "c.txt" }), { ctrlKey: true });
-    expect(browser.getByText("1 selected")).toBeTruthy();
+    expect(selectedNames()).toEqual(["Select aa.txt"]);
     fireEvent.click(browser.getByRole("button", { name: "aa.txt" }), { shiftKey: true });
-    expect(browser.getByText("3 selected")).toBeTruthy();
+    expect(selectedNames()).toEqual(["Select aa.txt", "Select b.txt", "Select c.txt"]);
     fireEvent.click(firstRow);
-    expect(browser.getByText("1 selected")).toBeTruthy();
-    expect(firstRow.getAttribute("data-selected")).toBe("true");
+    expect(selectedNames()).toEqual(["Select aa.txt"]);
     fireEvent.click(browser.getByRole("button", { name: "c.txt" }), { shiftKey: true });
     const multi = await context("b.txt");
     expect(multi.queryByRole("menuitem", { name: "View / Edit" })).toBeNull();
@@ -200,17 +204,17 @@ it("uses the project selection for context actions, confirmed folder transfers, 
     expect(copy).not.toHaveBeenCalled();
     fireEvent.click(copyConfirm.getByRole("button", { name: "Cancel" }));
     expect(copy).not.toHaveBeenCalled();
-    fireEvent.click(browser.getByRole("button", { name: "Copy" }));
+    fireEvent.click((await context("b.txt")).getByRole("menuitem", { name: "Copy" }));
     fireEvent.click((await destination("Copy", "copies")).getByRole("button", { name: "Copy" }));
     await waitFor(() => expect(copy).toHaveBeenCalledTimes(3));
     expect(copy).toHaveBeenCalledWith({ ...gitDestination, from: "b.txt", to: "copies/b.txt" });
     expect(files.has("/project/b.txt")).toBe(true);
-    fireEvent.click(browser.getByRole("button", { name: "Copy" }));
+    fireEvent.click((await context("b.txt")).getByRole("menuitem", { name: "Copy" }));
     fireEvent.click((await destination("Copy", "copies")).getByRole("button", { name: "Copy" }));
     expect((await browser.findByRole("alert")).textContent).toContain("already exists in the destination");
     expect(copy).toHaveBeenCalledTimes(3);
 
-    fireEvent.click(browser.getByRole("button", { name: "Move" }));
+    fireEvent.click((await context("b.txt")).getByRole("menuitem", { name: "Move" }));
     fireEvent.click((await destination("Move", "moves")).getByRole("button", { name: "Cancel" }));
     expect(move).not.toHaveBeenCalled();
 
@@ -258,7 +262,7 @@ it("opens files on double-click and toggles folders via arrow click or double-cl
   ) }, {}, {
     experimental_rpcContract: workspaceGitContract,
     rpc: {
-      project_index: () => { throw new Error("unexpected project_index"); }, project_watch_start: () => { throw new Error("unexpected project_watch_start"); }, project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
+      project_index: () => { throw new Error("unexpected project_index"); }, project_search: () => { throw new Error("unexpected project_search"); }, project_watch_start: () => { throw new Error("unexpected project_watch_start"); }, project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
       project_directory: ({ path: relative }) => {
         if (relative === "") {
           return {
@@ -346,7 +350,7 @@ it("blocks download and upload for excluded local files and skips excluded child
   ) }, {}, {
     experimental_rpcContract: workspaceGitContract,
     rpc: {
-      project_index: () => { throw new Error("unexpected project_index"); },
+      project_index: () => { throw new Error("unexpected project_index"); }, project_search: () => { throw new Error("unexpected project_search"); },
       project_watch_start: () => { throw new Error("unexpected project_watch_start"); },
       project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
       project_directory: ({ path: relative }) => {
@@ -382,26 +386,25 @@ it("blocks download and upload for excluded local files and skips excluded child
   });
   try {
     const browser = within(screen.getByRole("region", { name: "Local files" }));
-    const excludedBtn = await browser.findByRole("button", { name: "secret.env" });
-    fireEvent.click(excludedBtn);
-    expect((browser.getByRole("button", { name: "Upload to server" }) as HTMLButtonElement).disabled).toBe(true);
-
-    fireEvent.contextMenu(excludedBtn.closest("li")!);
-    const menu = within(await screen.findByRole("menu"));
-    const deploymentTrigger = menu.getByRole("menuitem", { name: "Deployment" });
-    fireEvent.pointerMove(deploymentTrigger);
-    fireEvent.click(deploymentTrigger);
-    await waitFor(() => expect(screen.getAllByRole("menu").length).toBeGreaterThan(1));
-    const deployment = within(screen.getAllByRole("menu").at(-1)!);
+    const deploymentFor = async (name: string) => {
+      const file = await browser.findByRole("button", { name });
+      fireEvent.contextMenu(file.closest("li")!);
+      const menu = within(await screen.findByRole("menu"));
+      const deploymentTrigger = menu.getByRole("menuitem", { name: "Deployment" });
+      fireEvent.pointerMove(deploymentTrigger);
+      fireEvent.click(deploymentTrigger);
+      await waitFor(() => expect(screen.getAllByRole("menu").length).toBeGreaterThan(1));
+      return within(screen.getAllByRole("menu").at(-1)!);
+    };
+    const deployment = await deploymentFor("secret.env");
     expect(deployment.getByRole("menuitem", { name: "Download from server" }).getAttribute("aria-disabled")).toBe("true");
     expect(deployment.getByRole("menuitem", { name: "Upload to server" }).getAttribute("aria-disabled")).toBe("true");
     fireEvent.keyDown(document.body, { key: "Escape" });
 
     // Uploading a non-excluded folder skips excluded children inside it.
-    fireEvent.click(browser.getByRole("button", { name: "src" }));
-    const toolbarUpload = browser.getByRole("button", { name: "Upload to server" }) as HTMLButtonElement;
-    expect(toolbarUpload.disabled).toBe(false);
-    fireEvent.click(toolbarUpload);
+    const uploadAction = (await deploymentFor("src")).getByRole("menuitem", { name: "Upload to server" });
+    expect(uploadAction.getAttribute("aria-disabled")).not.toBe("true");
+    fireEvent.click(uploadAction);
     await waitFor(() => expect(upload).toHaveBeenCalledWith([
       expect.objectContaining({ path: "src/index.ts" }),
     ], []));

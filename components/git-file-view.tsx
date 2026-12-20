@@ -1,9 +1,9 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { experimental_Diff as Diff } from "@get-bb/plugin-sdk/app";
 import { formatPatch, structuredPatch } from "diff";
 import { Button } from "./ui/button";
 import { useIsCompactViewport } from "./ui/hooks/use-compact-viewport";
-import { RemoteCodeEditor, type RemoteCodeEditorProps } from "./code-editor";
+import { RemoteCodeEditor, type EditorRevealTarget, type RemoteCodeEditorProps } from "./code-editor";
 import { gitEditorGutter } from "./git-editor-gutter";
 import { gitChangeLabels, gitLineChanges, type GitLineChange } from "./git-file-data";
 import type { GitFileRevision } from "../lib/git-contract";
@@ -20,7 +20,8 @@ function changeName(change: GitLineChange) {
 export function GitFileEditor({ revision, ...editor }: RemoteCodeEditorProps & { revision: TextRevision }) {
   const [line, setLine] = useState(1);
   const [selected, setSelected] = useState<number | null>(null);
-  const [reveal, setReveal] = useState<{ line: number }>();
+  const [reveal, setReveal] = useState<EditorRevealTarget | undefined>(editor.reveal);
+  useEffect(() => { setReveal(editor.reveal); }, [editor.reveal]);
   const model = useMemo(() => gitLineChanges(revision.baseline ?? "", editor.value, revision.annotations), [revision, editor.value]);
   const gutter = useMemo(() => model?.changes.length ? gitEditorGutter(model.changes, setSelected) : [], [model]);
   const change = selected === null ? undefined : model?.changes[selected];

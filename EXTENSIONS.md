@@ -121,6 +121,14 @@ export default definePluginApp((app) => {
 });
 ```
 
+## Tab icons
+
+Set `icon` on a tab contribution to a BB icon name such as `"Blocks"`. Project Workspace displays it alongside the tab title in each scope where the tab appears.
+
+For custom artwork, register a shared icon with `app.experimental_icons.register({ name: "my-plugin/board", component: BoardIcon })` during `definePluginApp` setup and set the tab's `icon` to `"my-plugin/board"`. The icon component receives a `className` for sizing. For an icon declared under `bb.branding.experimental_icons` in your plugin manifest, use `"<pluginId>/<name>"`.
+
+Omit `icon` to display the tab title by itself.
+
 ## Checking whether your plugin is enabled
 
 Plugins that contribute features outside Project Workspace tabs (such as BB composer buttons, thread banners, or background behaviors scoped to Project Workspace) **must** check whether they are enabled in Project Workspace and subscribe to changes so they react immediately when toggled globally or per workspace.

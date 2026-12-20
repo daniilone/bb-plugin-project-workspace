@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSdk } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
 import type { GitDestination } from "@/lib/git-contract";
 import { errorMessage } from "./utils";
 
@@ -23,7 +24,7 @@ type Selection = { checkoutKey: string; repository?: string };
 type RepositoryLocation = { hostId: string; checkoutPath: string; rootPath: string };
 
 const storageKey = (projectId: string) => `project-workspace:repositories:${projectId}`;
-const selectClass = "min-w-0 max-w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm";
+const selectClass = "h-7 min-w-0 max-w-56 rounded-md border border-input bg-background px-2 text-xs";
 
 function readSelection(projectId: string | undefined): Selection | undefined {
   if (!projectId) return undefined;
@@ -224,31 +225,33 @@ export function RepositorySelectors({ repositories }: {
     checkoutLoading, repositoryLoading, error, truncated, reload,
   } = repositories;
   return <>
-    {checkouts.length > 0 && <label className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
-      Checkout
-      <select className={selectClass} value={checkout?.key ?? ""} onChange={(event) => selectCheckout(event.target.value)}>
+    {checkouts.length > 0 && <label className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+      <span className="sr-only">Checkout</span>
+      <select aria-label="Checkout" className={selectClass} value={checkout?.key ?? ""} onChange={(event) => selectCheckout(event.target.value)}>
         {!checkout && <option value="" disabled>Select a checkout</option>}
         {checkouts.map(({ key, label, path, hostId }) =>
           <option key={key} value={key}>{label} · {path} ({hostId})</option>)}
       </select>
     </label>}
-    {(choices.length > 0 || selectedPath !== undefined) && <label className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
-      Repository
-      <select className={selectClass} value={selectedPath ?? ""} onChange={(event) => selectRepository(event.target.value)}>
+    {(choices.length > 0 || selectedPath !== undefined) && <label className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+      <span className="sr-only">Repository</span>
+      <select aria-label="Repository" className={selectClass} value={selectedPath ?? ""} onChange={(event) => selectRepository(event.target.value)}>
         <option value="">Main repository</option>
         {selectedPath !== undefined && !choices.some(({ path }) => path === selectedPath) &&
           <option value={selectedPath} disabled>{selectedPath}</option>}
         {choices.map(({ label, path }) => <option key={path} value={path}>{label || path}</option>)}
       </select>
     </label>}
-    {(checkoutLoading || repositoryLoading) && <span role="status" className="text-sm text-muted-foreground">
+    {(checkoutLoading || repositoryLoading) && <span role="status" className="text-xs text-muted-foreground">
       {checkoutLoading ? "Loading project checkouts…" : "Loading repositories…"}
     </span>}
-    {error && <div className="flex min-w-0 flex-wrap items-center gap-2">
-      <span role="alert" className="text-sm text-destructive">{error}</span>
-      <Button size="sm" variant="ghost" onClick={reload}>Retry</Button>
+    {error && <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+      <span role="alert" className="text-xs text-destructive">{error}</span>
+      <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={reload}>Retry</Button>
     </div>}
-    {!error && <Button size="sm" variant="ghost" onClick={reload}>Reload checkouts</Button>}
+    {!error && <Button size="icon" variant="ghost" className="size-7 shrink-0" aria-label="Reload checkouts" title="Reload checkouts" onClick={reload}>
+      <Icon name="RefreshCw" className="size-3.5" aria-hidden="true" />
+    </Button>}
     {truncated && <span className="text-xs text-muted-foreground">BB found more repositories than can be listed here.</span>}
   </>;
 }

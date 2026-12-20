@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { installTestPluginRuntime } from "@get-bb/plugin-sdk/testing/app";
+import { installTestPluginRuntime, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import {
   WORKSPACE_EXTENSIONS_REGISTRY_KEY,
   getWorkspaceExtensionRegistry,
@@ -12,10 +12,15 @@ import {
 } from "../lib/workspace-extensions";
 import {
   WORKSPACE_HIERARCHY_ROUTE,
+  isGlobalBuiltInTabEnabled,
   isGlobalPluginEnabled,
+  isSpaceBuiltInTabDisabledOverride,
+  isSpaceBuiltInTabEnabled,
   isSpacePluginDisabledOverride,
   isSpacePluginEnabled,
   pluginTabsForScope,
+  sortTabsByOrder,
+  tabOrderForScope,
   workspaceHierarchyResponseSchema,
   workspacePluginStateFromHierarchy,
 } from "../lib/workspace-hierarchy";
@@ -27,8 +32,11 @@ import {
   projectPluginTabPath,
   spacePluginsPath,
   spacePluginTabPath,
+  spaceSettingsPath,
 } from "../components/workspace-route";
 import { WorkspacePluginTabHost, WorkspacePluginTabsDialog } from "../components/workspace-plugin-tab";
+import { WorkspaceScopePage } from "../components/workspace-scope-page";
+import { WorkspaceTabOrderDialog } from "../components/workspace-tab-order-dialog";
 
 function clearGlobalRegistry() {
   const sym = Symbol.for(WORKSPACE_EXTENSIONS_REGISTRY_KEY);
@@ -90,6 +98,7 @@ describe("workspace extension registry", () => {
             pluginId: "early-plugin",
             id: "board",
             title: "Board",
+            icon: "early-plugin/board",
             component: EarlyComp,
           },
           disposed: false,
@@ -98,7 +107,7 @@ describe("workspace extension registry", () => {
     };
 
     const registry = getWorkspaceExtensionRegistry();
-    expect(registry.getTab("early-plugin:board")?.title).toBe("Board");
+    expect(registry.getTab("early-plugin:board")).toMatchObject({ title: "Board", icon: "early-plugin/board" });
   });
 
   it("supports general registerWorkspaceExtension with optional tabs and level scopes", () => {
@@ -183,10 +192,13 @@ describe("workspace extension registry", () => {
       },
       archivedBackingProjectIds: [],
       scopePluginTabs: {},
+      scopeTabOrders: {},
       enabledPlugins: ["orchestrator"],
       disabledSpacePlugins: {
         spc_a: ["orchestrator"],
       },
+      disabledBuiltInTabs: [],
+      disabledSpaceBuiltInTabs: {},
     });
 
     registry.setPluginState(state);
@@ -327,12 +339,31 @@ describe("workspace extension routes", () => {
       pluginTab: { pluginId: "kanban", tabId: "tasks" },
     });
 
-    const pluginsPath = spacePluginsPath("spc_1");
-    expect(pluginsPath).toBe("space/spc_1/plugins");
-    expect(parseWorkspaceScopeRoute(pluginsPath)).toEqual({
+    const settingsGeneralPath = spaceSettingsPath("spc_1");
+    expect(settingsGeneralPath).toBe("space/spc_1/settings");
+    expect(parseWorkspaceScopeRoute(settingsGeneralPath)).toEqual({
       kind: "space",
       id: "spc_1",
-      view: "plugins",
+      view: "settings",
+      settingsTab: "general",
+    });
+
+    const settingsPluginsPath = spaceSettingsPath("spc_1", "plugins");
+    expect(settingsPluginsPath).toBe("space/spc_1/settings/plugins");
+    expect(parseWorkspaceScopeRoute(settingsPluginsPath)).toEqual({
+      kind: "space",
+      id: "spc_1",
+      view: "settings",
+      settingsTab: "plugins",
+    });
+
+    const pluginsPath = spacePluginsPath("spc_1");
+    expect(pluginsPath).toBe("space/spc_1/settings/plugins");
+    expect(parseWorkspaceScopeRoute("space/spc_1/plugins")).toEqual({
+      kind: "space",
+      id: "spc_1",
+      view: "settings",
+      settingsTab: "plugins",
     });
   });
 });
@@ -499,6 +530,58 @@ describe("workspace hierarchy scopePluginTabs persistence", () => {
     );
     expect(afterDeleteA.disabledSpacePlugins[spaceA]).toBeUndefined();
   });
+
+  it("toggles built-in tabs globally and per-space while preserving per-space overrides across global toggles", async () => {
+    const api = createFakeApi();
+    const spaceA = workspaceHierarchyResponseSchema.parse(
+      (await api.post({ action: "create_space", name: "Space A" })).data,
+    ).spaces.find((s) => s.name === "Space A")!.id;
+    const spaceB = workspaceHierarchyResponseSchema.parse(
+      (await api.post({ action: "create_space", name: "Space B" })).data,
+    ).spaces.find((s) => s.name === "Space B")!.id;
+
+    // 1. Disable Git specifically in Space A -> off in A, still on in B
+    const afterDisableA = workspaceHierarchyResponseSchema.parse(
+      (await api.post({ action: "set_space_builtin_tab_enabled", spaceId: spaceA, tab: "git", enabled: false })).data,
+    );
+    expect(isGlobalBuiltInTabEnabled(afterDisableA, "git")).toBe(true);
+    expect(isSpaceBuiltInTabEnabled(afterDisableA, spaceA, "git")).toBe(false);
+    expect(isSpaceBuiltInTabEnabled(afterDisableA, spaceB, "git")).toBe(true);
+    expect(isSpaceBuiltInTabDisabledOverride(afterDisableA, spaceA, "git")).toBe(true);
+    expect(isSpaceBuiltInTabEnabled(afterDisableA, spaceA, "files")).toBe(true);
+    expect(isSpaceBuiltInTabEnabled(afterDisableA, spaceA, "ai-usage")).toBe(true);
+
+    // 2. Disable Git globally -> off in both spaces, Space A override is preserved
+    const afterGlobalOff = workspaceHierarchyResponseSchema.parse(
+      (await api.post({ action: "set_global_builtin_tab_enabled", tab: "git", enabled: false })).data,
+    );
+    expect(isGlobalBuiltInTabEnabled(afterGlobalOff, "git")).toBe(false);
+    expect(isSpaceBuiltInTabEnabled(afterGlobalOff, spaceA, "git")).toBe(false);
+    expect(isSpaceBuiltInTabEnabled(afterGlobalOff, spaceB, "git")).toBe(false);
+    expect(isSpaceBuiltInTabDisabledOverride(afterGlobalOff, spaceA, "git")).toBe(true);
+
+    // 3. Re-enable Git globally -> Space B is back on, Space A remains off
+    const afterGlobalReOn = workspaceHierarchyResponseSchema.parse(
+      (await api.post({ action: "set_global_builtin_tab_enabled", tab: "git", enabled: true })).data,
+    );
+    expect(isGlobalBuiltInTabEnabled(afterGlobalReOn, "git")).toBe(true);
+    expect(isSpaceBuiltInTabEnabled(afterGlobalReOn, spaceA, "git")).toBe(false);
+    expect(isSpaceBuiltInTabEnabled(afterGlobalReOn, spaceB, "git")).toBe(true);
+
+    // 4. Re-enable Git in Space A -> active in Space A again
+    const afterReEnableA = workspaceHierarchyResponseSchema.parse(
+      (await api.post({ action: "set_space_builtin_tab_enabled", spaceId: spaceA, tab: "git", enabled: true })).data,
+    );
+    expect(isSpaceBuiltInTabEnabled(afterReEnableA, spaceA, "git")).toBe(true);
+    expect(isSpaceBuiltInTabDisabledOverride(afterReEnableA, spaceA, "git")).toBe(false);
+
+    // 5. Deleting Space A cleans up its built-in tab overrides
+    await api.post({ action: "set_space_builtin_tab_enabled", spaceId: spaceA, tab: "ai-usage", enabled: false });
+    const afterDeleteA = workspaceHierarchyResponseSchema.parse(
+      (await api.post({ action: "delete_space", spaceId: spaceA, threadDisposal: "delete" })).data,
+    );
+    expect(afterDeleteA.disabledSpaceBuiltInTabs[spaceA]).toBeUndefined();
+  });
 });
 
 describe("WorkspacePluginTabHost & WorkspacePluginTabsDialog", () => {
@@ -598,5 +681,309 @@ describe("WorkspacePluginTabHost & WorkspacePluginTabsDialog", () => {
       expect(onSave).toHaveBeenCalledWith(["unloaded-ext:old", "ext-a:notes"]);
       expect(onClose).toHaveBeenCalled();
     });
+  });
+});
+
+describe("WorkspaceScopePage settings tab", () => {
+  it("renders Settings tab with General and Plugins sub-tabs and toggles built-in tabs for the space", async () => {
+    const onMutate = vi.fn(async () => ({}));
+    const hierarchy = {
+      spaces: [{ id: "spc_1", name: "Platform", backingProjectId: "proj_spc_1" }],
+      environments: [],
+      projectAssignments: {},
+      archivedBackingProjectIds: [],
+      scopePluginTabs: {},
+      scopeTabOrders: {},
+      enabledPlugins: ["orchestrator"],
+      disabledSpacePlugins: {},
+      disabledBuiltInTabs: ["ai-usage"] as Array<"files" | "git" | "ai-usage">,
+      disabledSpaceBuiltInTabs: { spc_1: ["git"] as Array<"files" | "git" | "ai-usage"> },
+    };
+
+    const slot = renderSlot({ component: WorkspaceScopePage }, {
+      route: { kind: "space", id: "spc_1", view: "settings", settingsTab: "general" },
+      hierarchy,
+      hierarchyLoaded: true,
+      projects: [],
+      onMutate,
+    });
+
+    try {
+      // Top nav shows Settings instead of Plugins
+      expect(screen.getByRole("button", { name: "Settings" })).toBeTruthy();
+      // Internal sub-tabs General & Plugins
+      expect(screen.getByRole("tab", { name: "General" }).getAttribute("aria-selected")).toBe("true");
+      expect(screen.getByRole("tab", { name: "Plugins" }).getAttribute("aria-selected")).toBe("false");
+
+      // Files is enabled, Git is disabled in space, AI Usage is disabled globally
+      const checkboxes = screen.getAllByRole("checkbox");
+      expect(checkboxes).toHaveLength(3);
+      expect(checkboxes[0].getAttribute("aria-checked")).toBe("true"); // Files
+      expect(checkboxes[1].getAttribute("aria-checked")).toBe("false"); // Git
+      expect(checkboxes[2].getAttribute("aria-checked")).toBe("false"); // AI Usage
+      expect((checkboxes[2] as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.getByText("Disabled globally")).toBeTruthy();
+
+      fireEvent.click(checkboxes[0]);
+      await waitFor(() => {
+        expect(onMutate).toHaveBeenCalledWith({
+          action: "set_space_builtin_tab_enabled",
+          spaceId: "spc_1",
+          tab: "files",
+          enabled: false,
+        });
+      });
+
+      // Switching to Plugins sub-tab shows external plugins list
+      slot.lifecycle.rerender(
+        <WorkspaceScopePage
+          route={{ kind: "space", id: "spc_1", view: "settings", settingsTab: "plugins" }}
+          hierarchy={hierarchy}
+          hierarchyLoaded={true}
+          projects={[]}
+          onMutate={onMutate}
+        />,
+      );
+      expect(screen.getByRole("tab", { name: "Plugins" }).getAttribute("aria-selected")).toBe("true");
+      expect(screen.getByText("orchestrator")).toBeTruthy();
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+});
+
+describe("per-scope tab sorting", () => {
+  it("sortTabsByOrder preserves default order when empty, applies saved order, ignores stale keys, and appends new tabs", () => {
+    const tabs = [
+      { key: "threads", title: "Threads" },
+      { key: "files", title: "Files" },
+      { key: "git", title: "Git" },
+      { key: "ext-a:board", title: "Board" },
+    ];
+
+    expect(sortTabsByOrder(tabs, []).map((t) => t.key)).toEqual(["threads", "files", "git", "ext-a:board"]);
+    expect(sortTabsByOrder(tabs, ["git", "stale:tab", "threads"]).map((t) => t.key)).toEqual([
+      "git",
+      "threads",
+      "files",
+      "ext-a:board",
+    ]);
+  });
+
+  it("persists tab order per space, environment, and project and cleans up on scope delete", async () => {
+    const kv = new Map<string, unknown>();
+    const routes = new Map<string, (ctx: { req: Request }) => Promise<Response>>();
+    let nextProjNum = 1;
+    const bb = {
+      storage: {
+        kv: {
+          get: vi.fn(async (key: string) => kv.get(key)),
+          set: vi.fn(async (key: string, value: unknown) => { kv.set(key, structuredClone(value)); }),
+        },
+      },
+      http: {
+        route: vi.fn((method: string, path: string, handler: (ctx: { req: Request }) => Promise<Response>) => {
+          routes.set(`${method} ${path}`, handler);
+        }),
+      },
+      realtime: { publish: vi.fn() },
+      sdk: {
+        hosts: { list: vi.fn(async () => [{ id: "host_1", name: "Local", status: "connected" }]) },
+        projects: {
+          list: vi.fn(async () => []),
+          get: vi.fn(async ({ projectId }: { projectId: string }) => ({ id: projectId, name: projectId, sources: [] })),
+          create: vi.fn(async () => ({ id: `proj_scope_${nextProjNum++}` })),
+          delete: vi.fn(async () => ({})),
+          update: vi.fn(async () => ({})),
+          sources: {
+            experimental_folders: {
+              list: vi.fn(async () => []),
+              add: vi.fn(async () => ({})),
+              remove: vi.fn(async () => ({})),
+            },
+          },
+        },
+        threads: {
+          list: vi.fn(async () => []),
+          archive: vi.fn(async () => ({})),
+        },
+      },
+    };
+    registerWorkspaceHierarchy(bb as unknown as BbPluginApi);
+    const post = async (body: unknown) => {
+      const handler = routes.get(`POST ${WORKSPACE_HIERARCHY_ROUTE}`)!;
+      const res = await handler({
+        req: new Request("http://localhost" + WORKSPACE_HIERARCHY_ROUTE, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+      });
+      return { status: res.status, data: await res.json() };
+    };
+
+    const createdSpace = await post({ action: "create_space", name: "Core" });
+    const spaceId = workspaceHierarchyResponseSchema.parse(createdSpace.data).spaces.find((s) => !s.isDefault)!.id;
+    const createdEnv = await post({ action: "create_environment", spaceId, name: "Staging" });
+    const envId = workspaceHierarchyResponseSchema.parse(createdEnv.data).environments.find((e) => !e.isDefault)!.id;
+
+    // Missing scope returns 404
+    expect((await post({
+      action: "set_scope_tab_order",
+      scopeKind: "space",
+      scopeId: "spc_missing",
+      tabOrder: ["settings", "threads"],
+    })).status).toBe(404);
+
+    // Save orders for space, environment, and project
+    await post({
+      action: "set_scope_tab_order",
+      scopeKind: "space",
+      scopeId: spaceId,
+      tabOrder: ["settings", "ext-a:board", "threads", "settings"],
+    });
+    await post({
+      action: "set_scope_tab_order",
+      scopeKind: "environment",
+      scopeId: envId,
+      tabOrder: ["ext-a:board", "threads"],
+    });
+    const savedProject = await post({
+      action: "set_scope_tab_order",
+      scopeKind: "project",
+      scopeId: "proj_demo",
+      tabOrder: ["git", "files", "threads", "ai-usage"],
+    });
+
+    const parsed = workspaceHierarchyResponseSchema.parse(savedProject.data);
+    expect(tabOrderForScope(parsed, "space", spaceId)).toEqual(["settings", "ext-a:board", "threads"]);
+    expect(tabOrderForScope(parsed, "environment", envId)).toEqual(["ext-a:board", "threads"]);
+    expect(tabOrderForScope(parsed, "project", "proj_demo")).toEqual(["git", "files", "threads", "ai-usage"]);
+
+    // Resetting project order clears it
+    const resetProject = await post({
+      action: "set_scope_tab_order",
+      scopeKind: "project",
+      scopeId: "proj_demo",
+      tabOrder: [],
+    });
+    expect(tabOrderForScope(workspaceHierarchyResponseSchema.parse(resetProject.data), "project", "proj_demo")).toEqual([]);
+
+    // Deleting space cleans up space and environment tab orders
+    const deletedSpace = await post({ action: "delete_space", spaceId, threadDisposal: "archive" });
+    const afterDelete = workspaceHierarchyResponseSchema.parse(deletedSpace.data);
+    expect(tabOrderForScope(afterDelete, "space", spaceId)).toEqual([]);
+    expect(tabOrderForScope(afterDelete, "environment", envId)).toEqual([]);
+  });
+
+  it("WorkspaceTabOrderDialog reorders tabs via buttons and resets to default", async () => {
+    const onSave = vi.fn(async () => {});
+    const onClose = vi.fn();
+
+    render(
+      <WorkspaceTabOrderDialog
+        scopeKind="project"
+        scopeName="Demo"
+        tabs={[
+          { key: "threads", title: "Threads" },
+          { key: "files", title: "Files" },
+          { key: "git", title: "Git" },
+        ]}
+        defaultOrder={["threads", "files", "git"]}
+        hasCustomOrder={false}
+        onSave={onSave}
+        onClose={onClose}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Move Git up" }));
+    fireEvent.click(screen.getByRole("button", { name: "Move Git up" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledWith(["git", "threads", "files"]);
+      expect(onClose).toHaveBeenCalled();
+    });
+  });
+
+  it("renders sorted tabs and gear button at the end of nav for space and environment", async () => {
+    registerWorkspaceTab({
+      pluginId: "orchestrator",
+      id: "board",
+      title: "Board",
+      scopes: ["space", "environment"],
+      component: () => <div>Board</div>,
+    });
+
+    const onMutate = vi.fn(async () => ({}));
+    const hierarchy = {
+      spaces: [{ id: "spc_1", name: "Platform", backingProjectId: "proj_spc_1" }],
+      environments: [{ id: "wenv_1", spaceId: "spc_1", name: "Prod", backingProjectId: "proj_env_1" }],
+      projectAssignments: {},
+      archivedBackingProjectIds: [],
+      scopePluginTabs: {},
+      scopeTabOrders: {
+        "space:spc_1": ["orchestrator:board", "threads", "settings"],
+        "environment:wenv_1": ["orchestrator:board", "threads"],
+      },
+      enabledPlugins: ["orchestrator"],
+      disabledSpacePlugins: {},
+      disabledBuiltInTabs: [],
+      disabledSpaceBuiltInTabs: {},
+    };
+
+    const slot = renderSlot({ component: WorkspaceScopePage }, {
+      route: { kind: "space", id: "spc_1" },
+      hierarchy,
+      hierarchyLoaded: true,
+      projects: [],
+      onMutate,
+    });
+
+    try {
+      const nav = screen.getByRole("navigation", { name: "Workspace sections" });
+      const navButtons = within(nav).getAllByRole("button");
+      expect(navButtons.map((btn) => btn.getAttribute("aria-label") || btn.textContent)).toEqual([
+        "Board",
+        "Threads",
+        "Settings",
+        "Sort tabs",
+      ]);
+
+      // Open gear dialog, move Settings up, and save
+      fireEvent.click(within(nav).getByRole("button", { name: "Sort tabs" }));
+      fireEvent.click(screen.getByRole("button", { name: "Move Settings up" }));
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+      await waitFor(() => {
+        expect(onMutate).toHaveBeenCalledWith({
+          action: "set_scope_tab_order",
+          scopeKind: "space",
+          scopeId: "spc_1",
+          tabOrder: ["orchestrator:board", "settings", "threads"],
+        });
+      });
+
+      // Switch to environment and verify sorted order + gear button at end
+      slot.lifecycle.rerender(
+        <WorkspaceScopePage
+          route={{ kind: "environment", id: "wenv_1" }}
+          hierarchy={hierarchy}
+          hierarchyLoaded={true}
+          projects={[]}
+          onMutate={onMutate}
+        />,
+      );
+
+      const envNav = screen.getByRole("navigation", { name: "Workspace sections" });
+      const envButtons = within(envNav).getAllByRole("button");
+      expect(envButtons.map((btn) => btn.getAttribute("aria-label") || btn.textContent)).toEqual([
+        "Board",
+        "Threads",
+        "Sort tabs",
+      ]);
+    } finally {
+      slot.lifecycle.unmount();
+    }
   });
 });

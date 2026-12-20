@@ -223,7 +223,7 @@ it("shows profile and agent badges and connects children at each visible level",
     expect(readModel).not.toHaveBeenCalled();
 
     const tooltips = [
-      { icon: badge(root, "orchestrator"), fields: [["Coordinator", "Доставка"], ["Model", "Coordinator Model Extra High"]] },
+      { icon: badge(root, "orchestrator"), fields: [["Orchestrator", "Доставка"], ["Model", "Coordinator Model Extra High"]] },
       { icon: badge(team, "team"), fields: [["Team", "Разработка"], ["Team lead", "Руководитель"], ["Model", "Lead Model High"]] },
       { icon: badge(agent, "agent"), fields: [["Worker", "Проверка"], ["Team", "Разработка"], ["Role", "Worker"], ["Model", "review-model"]] },
     ];
@@ -251,6 +251,7 @@ it("shows profile and agent badges and connects children at each visible level",
     fireEvent.click(chevron);
     expect(list.queryByRole("button", { name: "Проверить экспорт" })).toBeNull();
     expect(guides(sibling)).toEqual(["0"]);
+    fireEvent.click(screen.getByRole("button", { name: "Search threads" }));
     fireEvent.change(screen.getByRole("searchbox", { name: "Filter threads by title" }), { target: { value: "экспорт" } });
     expect(guides(await list.findByRole("button", { name: "Проверить экспорт" }))).toEqual([]);
     fireEvent.change(screen.getByRole("searchbox", { name: "Filter threads by title" }), { target: { value: "Sibling" } });
@@ -378,8 +379,8 @@ it.each(templateContexts.flatMap((context) => ["New team", "Add standard team"].
     try {
       if (scope === "global" && projectId) fireEvent.click(screen.getByRole("button", { name: "Global library" }));
       if (button === "Add standard team") {
-        fireEvent.click(screen.getByRole("button", { name: "Coordinators" }));
-        fireEvent.click(await screen.findByRole("button", { name: "New coordinator" }));
+        fireEvent.click(screen.getByRole("button", { name: "Orchestrators" }));
+        fireEvent.click(await screen.findByRole("button", { name: "New orchestrator" }));
       }
       fireEvent.click(await screen.findByRole("button", { name: button }));
       expect((screen.getByLabelText("Team name") as HTMLInputElement).value).toBe("Software delivery");
@@ -464,14 +465,14 @@ it("duplicates a project coordinator into the global library with a copy of its 
     sdk: { projects: { newThreadExecution: async () => execution } },
   });
   try {
-    fireEvent.click(screen.getByRole("button", { name: "Coordinators" }));
+    fireEvent.click(screen.getByRole("button", { name: "Orchestrators" }));
     fireEvent.click(await screen.findByRole("button", { name: "Duplicate QA coordinator" }));
     fireEvent.change(screen.getByLabelText("Save in"), { target: { value: "global" } });
-    expect((screen.getByRole("button", { name: "Save coordinator" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Save orchestrator" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "Copy Review staff" }));
     fireEvent.click(screen.getByRole("button", { name: "Save team" }));
     await screen.findByRole("checkbox", { name: "Review staff (copy) (Global)" });
-    fireEvent.click(screen.getByRole("button", { name: "Save coordinator" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save orchestrator" }));
     await waitFor(() => expect(coordinatorSave).toHaveBeenCalledOnce());
     const team = teamSave.mock.calls[0][0].team;
     expect(team.id).not.toBe(original.id);
@@ -511,7 +512,7 @@ it("creates a coordinator from Agent settings with the selected teams", async ()
     sdk: { projects: { newThreadExecution: async () => execution } },
   });
   try {
-    fireEvent.click(screen.getByRole("button", { name: "Coordinators" }));
+    fireEvent.click(screen.getByRole("button", { name: "Orchestrators" }));
     fireEvent.click(await screen.findByRole("button", { name: "Start blank" }));
     await screen.findByTestId("bb-provider-model-picker");
     fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "Delivery" } });
@@ -521,7 +522,7 @@ it("creates a coordinator from Agent settings with the selected teams", async ()
     fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), { target: { value: "Coordinate delivery." } });
     fireEvent.click(screen.getByRole("checkbox", { name: "Development (Project)" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "Review (Project)" }));
-    fireEvent.click(screen.getByRole("button", { name: "Save coordinator" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save orchestrator" }));
     await screen.findByRole("button", { name: /Delivery.*Development.*Review/ });
     expect(profiles).toEqual([expect.objectContaining({ name: "Delivery", instructions: "Coordinate delivery.", badgeColor: "#2255aa", teamIds: [teams[0].id, teams[1].id], execution })]);
   } finally {
@@ -563,8 +564,7 @@ it("keeps an empty section and its new thread in the project where they were cre
 
   try {
     expect(await screen.findByRole("heading", { name: "Old section" })).toBeTruthy();
-    fireEvent.keyDown(screen.getByRole("button", { name: "Thread list options" }), { key: "Enter" });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "New section" }));
+    fireEvent.click(screen.getByRole("button", { name: "New section" }));
     const dialog = within(await screen.findByRole("dialog", { name: "New section" }));
     fireEvent.change(dialog.getByRole("textbox", { name: "Section name" }), { target: { value: "Only first project" } });
     fireEvent.click(dialog.getByRole("button", { name: "Create" }));

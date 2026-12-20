@@ -136,7 +136,7 @@ export default definePluginApp((app) => {
   app.slots.settingsSection({
     id: "project-workspace-settings",
     title: "Project Workspace",
-    description: "Manage external plugin tabs across workspaces, environments, and projects.",
+    description: "Manage built-in and external plugin tabs across workspaces, environments, and projects.",
     component: WorkspaceSettingsSection,
   });
 

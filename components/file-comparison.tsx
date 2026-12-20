@@ -10,7 +10,7 @@ import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport
 import { errorMessage, parentRel } from "./utils";
 import { copyRemoteToLocal, downloadUrl, lookupLocalDirectory, type LocalFolderHandle, type LocalFileHandle } from "./local-files";
 import { runDownload, uploadWithProgress } from "./upload-store";
-import { RemoteCodeEditor } from "./code-editor";
+import { RemoteCodeEditor, type EditorRevealTarget } from "./code-editor";
 import { clearDirtyDraft, getDirtyDraft } from "./draft-store";
 import { ConfirmDialog } from "./confirm-dialog";
 import { useProjectGitFile, type ProjectGitFile } from "./git-file-data";
@@ -74,9 +74,10 @@ function Preview({ file, path }: { file: FilePreview; path: string }) {
 
 export type ComparableFileView = FileComparisonTarget["initialView"] | "git";
 
-export function ComparableFile({ projectId, target, excluded = false, onDirty, onFilesChanged, inlineView }: {
+export function ComparableFile({ projectId, target, excluded = false, onDirty, onFilesChanged, inlineView, reveal }: {
   projectId?: string;
   target: FileComparisonTarget;
+  reveal?: EditorRevealTarget;
   excluded?: boolean;
   onDirty: (dirty: boolean) => void;
   onFilesChanged: () => void;
@@ -234,6 +235,7 @@ export function ComparableFile({ projectId, target, excluded = false, onDirty, o
   }, [local, remote, path]);
 
   const editor = local.kind === "text" ? {
+    reveal, contentLoaded: true,
     value: draft ?? local.text, path, ariaLabel: `${inlineView === undefined && draft === null ? "View" : "Edit"} local ${path}`,
     theme: codeTheme.theme, themeMode: codeTheme.mode, readOnly: busy || (inlineView === undefined && draft === null), showSearchButton: inlineView !== undefined,
     onChange: (text: string) => {
@@ -306,6 +308,8 @@ export function ComparableFile({ projectId, target, excluded = false, onDirty, o
             themeMode={codeTheme.mode}
             readOnly={busy}
             showSearchButton
+            reveal={reveal}
+            contentLoaded
             onChange={(text) => {
               setServerDraft(text);
               onDirtyRef.current(text !== remote.text || dirty);

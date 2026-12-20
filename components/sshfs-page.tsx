@@ -1,7 +1,7 @@
 // SSH connections page: mount list on the left (add/edit/delete/connect), remote file
 // browser on the right. Configuration is stored in the plugin's `configs`
 // setting (JSON); secrets stay server-side.
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import {
   experimental_saveFile,
   experimental_useAppPanel,
@@ -18,11 +18,12 @@ import type { workspaceGitContract } from "../lib/git-contract";
 import type { LocalWatchSignal } from "../lib/comparison-index-contract";
 import { type ConfigView, type FsEntry, type ProjectFolders, type SshFsConfig, type TmuxSession, DEFAULT_GROUP, SSHF_CHANGED, LOCAL_FS_CHANGED } from "../contract";
 import { Button } from "@/components/ui/button";
+import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import { ProjectThreads } from "./project-threads";
 import { ProjectAiUsagePage } from "./project-ai-usage";
-import { ProjectGit, type GitFileLocation } from "./project-git";
+import { useProjectGitView, type GitFileLocation } from "./project-git";
 import { useProjectRepositories } from "./project-repositories";
 import { LocalRepositoryControls } from "./local-repository-controls";
 import {
@@ -33,10 +34,15 @@ import {
 import {
   EMPTY_WORKSPACE_HIERARCHY,
   defaultSpaceForHierarchy,
+  isGlobalBuiltInTabEnabled,
   isGlobalPluginEnabled,
+  isSpaceBuiltInTabEnabled,
   isSpacePluginEnabled,
+  sortTabsByOrder,
+  tabOrderForScope,
   type HierarchyAction,
   type WorkspaceHierarchy,
+  type WorkspaceTabOrderKey,
 } from "../lib/workspace-hierarchy";
 import {
   parseWorkspaceRoute,
@@ -52,12 +58,16 @@ import {
   WorkspacePluginTabHost,
 } from "./workspace-plugin-tab";
 import { PROJECT_PICKER_PATH, readWorkspaceFolders, rememberWorkspaceFolder, rememberWorkspaceSubPath } from "./workspace-state";
+import { WorkspaceTabOrderDialog, type SortableWorkspaceTab } from "./workspace-tab-order-dialog";
 import { SshTerminal } from "./ssh-terminal";
 import { copyRemoteToLocal, downloadUrl, listLocalDirectory, lookupLocalDirectory, type LocalFileHandle, type LocalFolderHandle } from "./local-files";
 import { HybridBrowser } from "./hybrid-browser";
 import { LocalBrowser, type LocalFileActions, type SelectedLocalFile, type SelectedProjectEntry } from "./local-browser";
 import { clearDirtyDraft, getDirtyDraft } from "./draft-store";
 import { ComparableFile, type FileComparisonTarget, type ComparableFileView } from "./file-comparison";
+import { FileContentSearchDialog, isFileSearchShortcut, type FileSearchSide } from "./file-content-search-dialog";
+import type { EditorRevealTarget } from "./code-editor";
+import type { FileSearchMatch, FileSearchOptions, FileSearchResult } from "../lib/file-search-contract";
 import { isWindowsProjectPath, openProjectFile, projectFolderHandle, validProjectEntryName, type ProjectFolderHandle } from "./project-files";
 import { comparisonLabels, isExcluded, mappingsInRepository, matchMapping, setComparisonExcluded, useMappedComparison, type RemoteListing, type VisibleComparisonEntry } from "./compare-files";
 import { FolderMappingDialog, mappingPath, mappingRelative, projectWorkspace, readProjectBindings, storeProjectBindings, type FolderMapping } from "./project-folders";
@@ -162,13 +172,15 @@ export function SshFsPage({
   subPath,
   projectName,
   hierarchy = EMPTY_WORKSPACE_HIERARCHY,
+  hierarchyLoaded = true,
+  onMutateHierarchy,
 }: {
   subPath: string;
   projectName?: string;
   hierarchy?: WorkspaceHierarchy;
+  hierarchyLoaded?: boolean;
   onMutateHierarchy?: (action: HierarchyAction) => Promise<unknown>;
 }) {
-  const transferGroup = useId();
   const rpc = useRpc<typeof rpcContract>();
   const { configs, error, reload } = useConfigs();
   const sdk = useSdk();
@@ -201,6 +213,7 @@ export function SshFsPage({
   const routeThread = project?.threadId;
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView | "plugin">(project?.view ?? "files");
   const [activePluginTab, setActivePluginTab] = useState<WorkspacePluginTabRef | null>(project?.pluginTab ?? null);
+  const [tabOrderDialogOpen, setTabOrderDialogOpen] = useState(false);
   const registeredProjectTabs = useWorkspaceExtensionTabs("project");
   const registeredProjectTabByKey = useMemo(
     () => new Map(registeredProjectTabs.map((tab) => [tab.key, tab])),
@@ -227,6 +240,21 @@ export function SshFsPage({
       ? isSpacePluginEnabled(hierarchy, projectTabContext.spaceId, candidatePluginId)
       : isGlobalPluginEnabled(hierarchy, candidatePluginId)
   ), [hierarchy, projectTabContext.spaceId]);
+  const isProjectBuiltInTabActive = useCallback((view: WorkspaceView) => {
+    if (view === "threads") return true;
+    return projectTabContext.spaceId !== null
+      ? isSpaceBuiltInTabEnabled(hierarchy, projectTabContext.spaceId, view)
+      : isGlobalBuiltInTabEnabled(hierarchy, view);
+  }, [hierarchy, projectTabContext.spaceId]);
+  const visibleBuiltInViews = useMemo(
+    () => (Object.keys(workspaceViews) as WorkspaceView[]).filter((view) => isProjectBuiltInTabActive(view)),
+    [isProjectBuiltInTabActive],
+  );
+  const activeBuiltInViewDisabled = fileProject !== ""
+    && workspaceView !== "threads"
+    && workspaceView !== "plugin"
+    && !isProjectBuiltInTabActive(workspaceView);
+  const effectiveWorkspaceView: WorkspaceView | "plugin" = activeBuiltInViewDisabled ? "threads" : workspaceView;
   const enabledProjectPluginTabs = useMemo(
     () => (fileProject === ""
       ? []
@@ -235,10 +263,38 @@ export function SshFsPage({
           .map((tab) => tab.key)),
     [fileProject, registeredProjectTabs, isProjectPluginActive],
   );
-  const activeProjectPluginTabKey = workspaceView === "plugin" && activePluginTab !== null
+  const defaultProjectTabs = useMemo<SortableWorkspaceTab[]>(() => [
+    ...visibleBuiltInViews.map((view) => ({
+      key: view as WorkspaceTabOrderKey,
+      title: workspaceViews[view].title,
+      icon: workspaceViews[view].icon,
+    })),
+    ...enabledProjectPluginTabs.flatMap((tabKey): SortableWorkspaceTab[] => {
+      const parsed = parseWorkspacePluginTabKey(tabKey);
+      if (!parsed) return [];
+      const registered = registeredProjectTabByKey.get(tabKey);
+      return [{
+        key: tabKey as WorkspaceTabOrderKey,
+        title: registered?.title ?? parsed.tabId,
+        icon: registered?.icon,
+        badge: parsed.pluginId,
+      }];
+    }),
+  ], [visibleBuiltInViews, enabledProjectPluginTabs, registeredProjectTabByKey]);
+  const savedProjectTabOrder = useMemo(
+    () => (fileProject === "" ? [] : tabOrderForScope(hierarchy, "project", fileProject)),
+    [hierarchy, fileProject],
+  );
+  const orderedProjectTabs = useMemo(
+    () => sortTabsByOrder(defaultProjectTabs, savedProjectTabOrder),
+    [defaultProjectTabs, savedProjectTabOrder],
+  );
+  const activeProjectPluginTabKey = effectiveWorkspaceView === "plugin" && activePluginTab !== null
     ? formatWorkspacePluginTabKey(activePluginTab.pluginId, activePluginTab.tabId)
     : null;
   const activeProjectPluginDisabled = activePluginTab !== null && !isProjectPluginActive(activePluginTab.pluginId);
+  const compact = useIsCompactViewport();
+  const [compactFilesPane, setCompactFilesPane] = useState<"browser" | "editor">("browser");
   const [showMountsOnNarrowLayout, setShowMountsOnNarrowLayout] = useState(true);
   const [fileSide, setFileSide] = useState<"local" | "hybrid" | "server">("local");
   const localTree = useRef<HTMLDivElement>(null);
@@ -266,13 +322,13 @@ export function SshFsPage({
   const filesWereVisible = useRef(false);
   const lastFocusedFileTree = useRef<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
-    const filesVisible = fileProject !== "" && workspaceView === "files";
+    const filesVisible = fileProject !== "" && effectiveWorkspaceView === "files";
     const enteringFiles = filesVisible && !filesWereVisible.current;
     filesWereVisible.current = filesVisible;
     // Loading or switching repositories can replace the focused tree.
     const treeReplaced = lastFocusedFileTree.current?.isConnected === false && document.activeElement === document.body;
-    if (filesVisible && (enteringFiles || treeReplaced)) focusActiveFileTree();
-  }, [fileProject, workspaceView, treeKey, focusActiveFileTree]);
+    if (filesVisible && (!compact || compactFilesPane === "browser") && (enteringFiles || treeReplaced)) focusActiveFileTree();
+  }, [fileProject, effectiveWorkspaceView, treeKey, compact, compactFilesPane, focusActiveFileTree]);
   const [projectTool, setProjectTool] = useState<{ kind: "terminal"; mount: string; path: string; name: string } | null>(null);
   const [bindings, setBindings] = useState(readProjectBindings);
   const workspaceWrites = useRef(new Map<string, number>());
@@ -309,6 +365,7 @@ export function SshFsPage({
   const [discardFileId, setDiscardFileId] = useState<string>();
   const projectTabs = fileTabs.filter((tab) => tab.project === fileProject);
   const activeFile = projectTabs.find((tab) => tab.id === activeFileId) ?? projectTabs.at(-1);
+  const effectiveCompactFilesPane = activeFile === undefined ? "browser" : compactFilesPane;
   const [confirmGitUpload, setConfirmGitUpload] = useState<{ mount: string; uploads: PreparedUpload[] }>();
   const [filesRefresh, setFilesRefresh] = useState(0);
   const [hybridRefresh, setHybridRefresh] = useState(0);
@@ -331,12 +388,55 @@ export function SshFsPage({
   const relativePath = (localFolderKey === undefined ? undefined : projectFolders[localFolderKey])
     ?? (checkout && location?.rootPath === checkout.path && checkout.key === defaultCheckout?.key ? projectFolders.local : undefined)
     ?? mappedLocalPath ?? "";
+  const [fileSearch, setFileSearch] = useState<{ project: string; side: FileSearchSide; path: string }>();
+  const revealTokenRef = useRef(0);
+  const [fileReveal, setFileReveal] = useState<{ id: string; side: FileSearchSide; target: EditorRevealTarget }>();
+  const openFileSearch = useCallback((side: FileSearchSide, path: string) => {
+    setFileSearch({ project: fileProject, side, path });
+  }, [fileProject]);
+  const openCurrentFileSearch = useCallback(() => {
+    if (fileSide === "server") openFileSearch("server", projectCwd);
+    else openFileSearch("local", relativePath);
+  }, [fileSide, openFileSearch, projectCwd, relativePath]);
+
+  const filesTabEnabled = isProjectBuiltInTabActive("files");
+
+  useEffect(() => {
+    if (fileProject === "" || !filesTabEnabled) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (projectTool !== null || !isFileSearchShortcut(event)) return;
+      event.preventDefault();
+      if (fileSearch?.project !== fileProject) openCurrentFileSearch();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [fileProject, fileSearch?.project, filesTabEnabled, openCurrentFileSearch, projectTool]);
+
   const mount = binding?.mount;
   const [backgroundSync, setBackgroundSync] = useState(false);
   useEffect(() => {
     setBackgroundSync(false);
   }, [fileProject, mount]);
   const readRemoteFolder = useCallback((path: string) => rpc.call("fs_list", { mount: mount!, path: path || "." }), [rpc, mount]);
+  const readLocalSearchFolders = useCallback(async (path: string) => {
+    const { entries } = await gitRpc.call("project_directory", { ...destination!, path });
+    return {
+      folders: entries
+        .filter((entry) => entry.kind === "directory")
+        .map((entry) => entry.name)
+        .sort((a, b) => a.localeCompare(b)),
+    };
+  }, [gitRpc, destination]);
+  const readServerSearchFolders = useCallback(async (path: string) => {
+    const { entries, truncated } = await readRemoteFolder(path);
+    return {
+      folders: entries
+        .filter((entry) => entry.kind === "dir")
+        .map((entry) => entry.name)
+        .sort((a, b) => a.localeCompare(b)),
+      truncated,
+    };
+  }, [readRemoteFolder]);
   const indexLocal = useCallback((mapping: FolderMapping) => gitRpc.call("project_index", { ...destination!, path: mapping.localRoot || "", excludes: mapping.comparisonExcludes, includes: mapping.comparisonIncludes }), [gitRpc, destination]);
   const indexRemote = useCallback((mapping: FolderMapping, force?: boolean) => rpc.call("fs_index", { mount: mount!, path: mapping.remoteRoot || ".", excludes: mapping.comparisonExcludes, includes: mapping.comparisonIncludes, force }), [rpc, mount]);
   const { statuses, ready: canCheck, checkingAll, indexing, checkPath, checkPaths, checkAll, refreshAll, refreshPaths } = useMappedComparison({
@@ -349,22 +449,22 @@ export function SshFsPage({
     refreshVersion: 0,
     indexLocal: backgroundSync && destination && location ? indexLocal : undefined,
     indexRemote: backgroundSync && destination && location ? indexRemote : undefined,
-    active: workspaceView === "files",
+    active: effectiveWorkspaceView === "files",
   });
   const comparisonActions = useRef({ refreshAll, refreshPaths });
   comparisonActions.current = { refreshAll, refreshPaths };
   useEffect(() => {
-    if (!backgroundSync || workspaceView !== "files" || !canCheck || !mappings.some((entry) => entry.localRoot !== undefined)) return;
+    if (!backgroundSync || effectiveWorkspaceView !== "files" || !canCheck || !mappings.some((entry) => entry.localRoot !== undefined)) return;
     let last = 0;
     const refresh = () => { if (Date.now() - last >= 5000) { last = Date.now(); comparisonActions.current.refreshAll(true); } };
     window.addEventListener("focus", refresh);
     return () => window.removeEventListener("focus", refresh);
-  }, [backgroundSync, workspaceView, canCheck, mappings]);
+  }, [backgroundSync, effectiveWorkspaceView, canCheck, mappings]);
   useEffect(() => {
-    if (!backgroundSync || workspaceView !== "files" || !mount || !configs?.some((config) => config.name === mount && config.connected)) return;
+    if (!backgroundSync || effectiveWorkspaceView !== "files" || !mount || !configs?.some((config) => config.name === mount && config.connected)) return;
     const timer = setInterval(() => { if (document.visibilityState === "visible") comparisonActions.current.refreshAll(true); }, 60_000);
     return () => clearInterval(timer);
-  }, [backgroundSync, workspaceView, mount, configs]);
+  }, [backgroundSync, effectiveWorkspaceView, mount, configs]);
   const watchIds = useRef(new Set<string>());
   useEffect(() => {
     if (!backgroundSync || !destination || !location || !mapping || mappedLocalPath === undefined) return;
@@ -769,6 +869,17 @@ export function SshFsPage({
 
   const activeMount = binding?.mount;
   const selectedConfig = configs?.find((config) => config.name === activeMount) ?? null;
+  const searchFileContents = useCallback(async (side: FileSearchSide, options: FileSearchOptions, signal: AbortSignal): Promise<FileSearchResult> => {
+    signal.throwIfAborted();
+    // The app SDK does not expose a cancellation option for calls already sent.
+    if (side === "local" && destination !== undefined) {
+      return gitRpc.call("project_search", { ...destination, ...options });
+    }
+    if (side === "server" && selectedConfig?.connected) {
+      return rpc.call("fs_search", { mount: selectedConfig.name, ...options });
+    }
+    throw new Error("The selected search source is unavailable.");
+  }, [destination, gitRpc, rpc, selectedConfig?.connected, selectedConfig?.name]);
   // A disconnected mount whose session is still remembered will be retried by
   // the auto-reconnect effect above; say so instead of asking for a manual
   // connect that the page is about to do anyway.
@@ -941,8 +1052,18 @@ export function SshFsPage({
     setActivePluginTab(project?.pluginTab ?? null);
   }, [project?.view, project?.pluginTab?.pluginId, project?.pluginTab?.tabId, routeThread]);
 
+  useEffect(() => {
+    if (!hierarchyLoaded || !activeBuiltInViewDisabled || fileProject === "") return;
+    setWorkspaceView("threads");
+    setActivePluginTab(null);
+    const path = projectViewPath(fileProject, "threads");
+    rememberWorkspaceSubPath(path);
+    navigate.toPluginPanel(WORKSPACE_PATH, { subPath: path, replace: true });
+  }, [activeBuiltInViewDisabled, fileProject, hierarchyLoaded, navigate]);
+
   const showWorkspaceView = (view: WorkspaceView) => {
-    if (view === "files" && workspaceView === "files") focusActiveFileTree();
+    if (!isProjectBuiltInTabActive(view)) return;
+    if (view === "files" && effectiveWorkspaceView === "files") focusActiveFileTree();
     setWorkspaceView(view);
     setActivePluginTab(null);
     const path = projectViewPath(fileProject, view);
@@ -1043,8 +1164,11 @@ export function SshFsPage({
     return match === undefined ? undefined : mappingPath(match.mapping.remoteRoot, match.relative);
   };
 
-  const openFileTab = (target: OpenFileTarget, path: string, preview = false) => {
+  const openFileTab = (target: OpenFileTarget, path: string, preview = false, revealTarget?: EditorRevealTarget, stayInView = false) => {
     const id = JSON.stringify([fileProject, target.repositoryKey, target.server ?? path]);
+    setFileReveal(revealTarget && target.initialView !== "diff"
+      ? { id, side: target.initialView, target: revealTarget }
+      : undefined);
     const hasDraft = target.server !== undefined && getDirtyDraft(target.server.mount, target.server.path) !== undefined;
     setFileTabs((tabs) => {
       const retained = tabs.filter((tab) => tab.project !== fileProject || tab.id === id || !tab.preview || tab.dirty);
@@ -1057,7 +1181,8 @@ export function SshFsPage({
       return [...retained, { id, project: fileProject, target, view: target.initialView, preview: preview && !hasDraft, dirty: false }];
     });
     setActiveFileId(id);
-    if (workspaceView !== "files") showWorkspaceView("files");
+    setCompactFilesPane("editor");
+    if (!stayInView && effectiveWorkspaceView !== "files" && isProjectBuiltInTabActive("files")) showWorkspaceView("files");
   };
 
   const pinFileTab = (id: string) => {
@@ -1073,25 +1198,30 @@ export function SshFsPage({
   };
 
   const selectFileTab = (tab: OpenFileTab, view = tab.view) => {
+    if (tab.id !== activeFile?.id || view !== tab.view) setFileReveal(undefined);
     setActiveFileId(tab.id);
+    setCompactFilesPane("editor");
     if (view !== tab.view) {
       setFileTabs((tabs) => tabs.map((entry) => entry.id === tab.id ? { ...entry, view } : entry));
     }
   };
 
   const closeFileTab = (id: string) => {
+    if (fileReveal?.id === id) setFileReveal(undefined);
     const server = projectTabs.find((tab) => tab.id === id)?.target.server;
     if (server !== undefined) clearDirtyDraft(server.mount, server.path);
     if (activeFile?.id === id) {
       const index = projectTabs.findIndex((tab) => tab.id === id);
       const next = projectTabs[index + 1] ?? projectTabs[index - 1];
-      if (next === undefined) setActiveFileId(undefined);
-      else selectFileTab(next);
+      if (next === undefined) {
+        setActiveFileId(undefined);
+        setCompactFilesPane("browser");
+      } else selectFileTab(next);
     }
     setFileTabs((tabs) => tabs.filter((tab) => tab.id !== id));
   };
 
-  const openLocalFile = (path: string, browserFile?: LocalFileHandle, view?: "local", available?: readonly FolderMapping[], preview = false) => {
+  const openLocalFile = (path: string, browserFile?: LocalFileHandle, view?: "local", available?: readonly FolderMapping[], preview = false, reveal?: EditorRevealTarget, stayInView = false) => {
     const file = comparisonRoot?.fileAt(path) ?? browserFile;
     if (file === undefined) return;
     const serverPath = mappedServerPath(path, available);
@@ -1112,10 +1242,10 @@ export function SshFsPage({
       relative: serverPath === undefined ? undefined : path,
       server,
       initialView: view ?? (server === undefined ? "local" : "diff"),
-    }, path, preview);
+    }, path, preview, reveal, stayInView);
   };
 
-  const openServerComparison = (path: string, entry: Pick<FsEntry, "name" | "kind">, view?: "server", available = mappings, preview = false): boolean => {
+  const openServerComparison = (path: string, entry: Pick<FsEntry, "name" | "kind">, view?: "server", available = mappings, preview = false, reveal?: EditorRevealTarget): boolean => {
     if (selectedConfig === null) return false;
     const match = matchMapping(available, "remote", path);
     if (match === undefined) return false;
@@ -1129,8 +1259,22 @@ export function SshFsPage({
       relative: localPath,
       server: { mount: selectedConfig.name, path },
       initialView: view ?? (comparisonRoot === null || localPath === undefined ? "server" : "diff"),
-    }, path, preview);
+    }, path, preview, reveal);
     return true;
+  };
+
+  const openSearchMatch = (side: FileSearchSide, match: FileSearchMatch) => {
+    const { path, line, column, endColumn } = match;
+    const reveal = { line, column, endColumn, token: ++revealTokenRef.current };
+    setFileSearch(undefined);
+    if (side === "local") {
+      openLocalFile(path, undefined, "local", undefined, false, reveal);
+    } else if (selectedConfig?.connected) {
+      const name = baseName(path);
+      if (!openServerComparison(path, { name, kind: "file" }, "server", undefined, false, reveal)) {
+        openFileTab({ name, repositoryKey, server: { mount: selectedConfig.name, path }, initialView: "server" }, path, false, reveal);
+      }
+    }
   };
 
   const queueLocalUploads = (mountName: string, uploads: PreparedUpload[]) => {
@@ -1377,35 +1521,62 @@ export function SshFsPage({
     if (uploads.some(({ replace }) => replace)) setConfirmGitUpload({ mount: mountName, uploads });
     else queueLocalUploads(mountName, uploads);
   };
+  const [gitEditorOpen, setGitEditorOpen] = useState(false);
+  const openGitWorkingFile = (path: string) => {
+    openLocalFile(path, undefined, undefined, undefined, false, undefined, true);
+    setGitEditorOpen(true);
+  };
+  const isGitView = effectiveWorkspaceView === "git" && fileProject !== "";
+  const showingGitEditor = isGitView && gitEditorOpen && activeFile !== undefined;
+  const gitView = useProjectGitView({
+    enabled: isGitView,
+    repositories,
+    externalRefresh: filesRefresh,
+    editorOpen: showingGitEditor,
+    openTabCount: projectTabs.length,
+    onSetEditorOpen: setGitEditorOpen,
+    onOpenFile: isProjectBuiltInTabActive("files") ? openGitWorkingFile : undefined,
+    onUpload: selectedConfig?.connected ? uploadProjectFiles : undefined,
+    onSshTerminal: selectedConfig?.connected && mapping !== undefined ? () => setProjectTool({
+      kind: "terminal", mount: selectedConfig.name, path: mapping.remoteRoot || ".", name: "Git terminal",
+    }) : undefined,
+  });
+
   const replacedPaths = confirmGitUpload?.uploads.filter(({ replace }) => replace).map(({ path }) => path) ?? [];
 
   return (
     <div className="@container/ssh-layout flex h-full min-h-0 min-w-0">
 
       {/* Project workspace */}
-      <main className="@container flex min-h-0 min-w-0 flex-1 flex-col">
+      <main className="@container relative flex min-h-0 min-w-0 flex-1 flex-col">
         <header aria-label="Current project" className="min-w-0 shrink-0 border-b border-border bg-card/40 px-2 py-1.5 @3xl:px-4 @3xl:py-3">
             <h1 className="min-w-0 truncate text-lg font-semibold" title={heading}>{heading ?? "Project workspace"}</h1>
             <nav aria-label="Workspace sections" className="mt-1 flex items-center gap-1 overflow-x-auto p-1 @3xl:mt-2 @3xl:flex-wrap @3xl:p-0">
-              {(Object.keys(workspaceViews) as WorkspaceView[]).map((view) => (
-                <Button key={view} variant={workspaceView === view ? "secondary" : "ghost"} aria-pressed={workspaceView === view} size="sm" className="h-9 shrink-0 px-2 text-xs @3xl:h-7 @3xl:px-3" onClick={(event) => {
-                  event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-                  showWorkspaceView(view);
-                }}>{workspaceViews[view]}</Button>
-              ))}
-              {enabledProjectPluginTabs.map((tabKey) => {
-                const parsed = parseWorkspacePluginTabKey(tabKey);
+              {orderedProjectTabs.map((tab) => {
+                if (tab.key in workspaceViews) {
+                  const view = tab.key as WorkspaceView;
+                  return (
+                    <Button key={view} variant={effectiveWorkspaceView === view ? "secondary" : "ghost"} aria-pressed={effectiveWorkspaceView === view} size="sm" className="h-9 shrink-0 gap-1.5 px-2 text-xs @3xl:h-7 @3xl:px-3" onClick={(event) => {
+                      event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+                      showWorkspaceView(view);
+                    }}>
+                      <Icon name={workspaceViews[view].icon} className="size-3.5 shrink-0" aria-hidden="true" />
+                      <span>{workspaceViews[view].title}</span>
+                    </Button>
+                  );
+                }
+                const parsed = parseWorkspacePluginTabKey(tab.key);
                 if (!parsed) return null;
-                const registered = registeredProjectTabByKey.get(tabKey);
-                const active = activeProjectPluginTabKey === tabKey;
+                const registered = registeredProjectTabByKey.get(tab.key);
+                const active = activeProjectPluginTabKey === tab.key;
                 return (
                   <Button
-                    key={tabKey}
+                    key={tab.key}
                     variant={active ? "secondary" : "ghost"}
                     aria-pressed={active}
                     size="sm"
                     className="h-9 shrink-0 gap-1.5 px-2 text-xs @3xl:h-7 @3xl:px-3"
-                    title={registered ? `${registered.title} (${parsed.pluginId})` : `${tabKey} (unavailable)`}
+                    title={registered ? `${registered.title} (${parsed.pluginId})` : `${tab.key} (unavailable)`}
                     onClick={(event) => {
                       event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
                       showProjectPluginTab(parsed.pluginId, parsed.tabId);
@@ -1416,6 +1587,19 @@ export function SshFsPage({
                   </Button>
                 );
               })}
+              {fileProject !== "" && onMutateHierarchy !== undefined ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  aria-label="Sort tabs"
+                  title="Sort tabs"
+                  className="h-9 w-9 shrink-0 p-0 text-muted-foreground hover:text-foreground @3xl:h-7 @3xl:w-7"
+                  onClick={() => setTabOrderDialogOpen(true)}
+                >
+                  <Icon name="Settings" className="size-3.5 shrink-0" aria-hidden="true" />
+                </Button>
+              ) : null}
             </nav>
           </header>
         {activeProjectPluginTabKey !== null && fileProject !== "" ? (
@@ -1431,21 +1615,39 @@ export function SshFsPage({
             <WorkspacePluginTabHost tabKey={activeProjectPluginTabKey} context={projectTabContext} />
           )
         ) : null}
-        {workspaceView === "threads" && fileProject !== "" ? <ProjectThreads key={`${fileProject}:${routeThread ?? ""}`} projectId={fileProject} initialThread={routeThread} /> : null}
-        {workspaceView === "ai-usage" && fileProject !== "" ? <ProjectAiUsagePage key={fileProject} projectId={fileProject} /> : null}
-        {workspaceView === "git" && fileProject !== "" ? <ProjectGit repositories={repositories} onOpenFile={openLocalFile} onUpload={selectedConfig?.connected ? uploadProjectFiles : undefined}
-          onSshTerminal={selectedConfig?.connected && mapping !== undefined ? () => setProjectTool({
-            kind: "terminal", mount: selectedConfig.name, path: mapping.remoteRoot || ".", name: "Git terminal",
-          }) : undefined} /> : null}
-        <div className={cn("min-h-0 min-w-0 flex-1 flex-col", workspaceView === "files" ? "flex" : "hidden")}>
-        <div className="grid min-h-0 min-w-0 flex-1 grid-rows-[minmax(0,3fr)_minmax(0,7fr)] @2xl:grid-cols-[minmax(0,var(--navigator-width))_0.25rem_minmax(0,1fr)] @2xl:grid-rows-1"
-          style={{ "--navigator-width": navigatorWidth + "%" } as CSSProperties}
+        {effectiveWorkspaceView === "threads" && fileProject !== "" ? <ProjectThreads key={`${fileProject}:${routeThread ?? ""}`} projectId={fileProject} initialThread={routeThread} /> : null}
+        {effectiveWorkspaceView === "ai-usage" && fileProject !== "" ? <ProjectAiUsagePage key={fileProject} projectId={fileProject} /> : null}
+        <div
+          role={isGitView ? "region" : undefined}
+          aria-label={isGitView ? "Git workspace" : undefined}
+          className={cn(
+            "min-h-0 min-w-0 flex-1 flex-col",
+            effectiveWorkspaceView === "files" || isGitView ? "flex" : "hidden",
+          )}
+        >
+        {isGitView ? gitView.header : null}
+        {isGitView && !gitView.hasSplit ? gitView.full : null}
+        <div hidden={isGitView && !gitView.hasSplit} className={cn(
+          "min-h-0 min-w-0 flex-1",
+          isGitView && !gitView.hasSplit
+            ? "hidden"
+            : compact
+              ? "flex flex-col"
+              : "grid grid-rows-[minmax(0,3fr)_minmax(0,7fr)] @2xl:grid-cols-[minmax(0,var(--navigator-width))_0.25rem_minmax(0,1fr)] @2xl:grid-rows-1",
+        )}
+          style={compact ? undefined : ({ "--navigator-width": navigatorWidth + "%" } as CSSProperties)}
           onFocus={(event) => {
             if (event.target === localTree.current || event.target === serverTree.current || event.target === hybridTree.current) {
               lastFocusedFileTree.current = event.target as HTMLDivElement;
             }
           }}>
-          <div className="flex min-h-0 min-w-0 flex-col">
+          <div className={cn(
+            "min-h-0 min-w-0 flex-col",
+            compact
+              ? ((effectiveWorkspaceView === "files" && effectiveCompactFilesPane === "editor") || (isGitView && gitView.compactShowingDetail) ? "hidden" : "flex flex-1")
+              : "flex flex-1",
+          )}>
+            <div hidden={effectiveWorkspaceView !== "files"} className={cn("min-h-0 min-w-0 flex-1 flex-col", effectiveWorkspaceView === "files" ? "flex" : "hidden")}>
             <div className="relative flex min-h-8 shrink-0 items-center gap-1 border-b border-border px-1 py-0.5">
               <div role="group" aria-label="File browser" className="flex min-w-0 items-center gap-0.5">
                 {(["local", "hybrid", "server"] as const).map((side) => (
@@ -1458,7 +1660,27 @@ export function SshFsPage({
                   </Button>
                 ))}
               </div>
-              {fileProject !== "" && workspaceView === "files" && (
+              {fileProject !== "" && (
+                <Button type="button" variant="ghost" size="icon" aria-label="Find in files"
+                  className="size-7 shrink-0 pointer-coarse:size-9"
+                  title={/Mac/i.test(navigator.platform) ? "Find in files (⌘⇧F)" : "Find in files (Ctrl+Shift+F)"}
+                  onClick={openCurrentFileSearch}>
+                  <Icon name="Search" className="size-4" aria-hidden="true" />
+                </Button>
+              )}
+              {compact && activeFile !== undefined && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-6 shrink-0 gap-1 px-2 text-xs pointer-coarse:h-9"
+                  onClick={() => setCompactFilesPane("editor")}
+                >
+                  <Icon name="FileText" className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span>Editor</span>
+                </Button>
+              )}
+              {fileProject !== "" && effectiveWorkspaceView === "files" && (
                 <details className="ml-auto min-w-0">
                   <summary title="Connection, mapping and comparison" className="flex h-6 cursor-pointer list-none items-center gap-1 rounded px-1.5 text-xs hover:bg-state-hover [&::-webkit-details-marker]:hidden">
                     <Icon name="Settings" className="size-3.5 shrink-0" />
@@ -1551,10 +1773,11 @@ export function SshFsPage({
               onCheckStatuses={canCheck ? (paths) => checkPaths("local", paths) : undefined}
               comparisonRuleSaving={comparisonRuleSaving}
               onSetComparisonExcluded={fileProject === "" ? undefined : (paths, excluded) => void updateComparisonRule("local", paths, excluded)}
+              onFindInFiles={fileProject === "" ? undefined : (path) => openFileSearch("local", path)}
               onOpenFile={(file, path) => openLocalFile(path, file, "local")}
               onPreviewFile={(file, path) => openLocalFile(path, file, "local", undefined, true)}
-              onOpenGit={fileProject === "" ? undefined : () => showWorkspaceView("git")}
-              renderRepositoryControls={fileProject === "" || workspaceView !== "files" ? undefined : (path, clearSelection, refresh) => (
+              onOpenGit={fileProject === "" || !isProjectBuiltInTabActive("git") ? undefined : () => showWorkspaceView("git")}
+              renderRepositoryControls={fileProject === "" || effectiveWorkspaceView !== "files" ? undefined : (path, clearSelection, refresh) => (
                 <LocalRepositoryControls repositories={repositories} path={path} refresh={refresh}
                   onSelectCurrent={() => { clearSelection(); navigateLocal(""); }}
                   onBranchChanged={() => setFilesRefresh((value) => value + 1)} />
@@ -1615,6 +1838,7 @@ export function SshFsPage({
                   }}
                   mappings={mappings}
                   onVisibleEntries={fileProject === "" || fileSide === "hybrid" ? undefined : setRemoteEntries}
+                  onFindInFiles={fileProject === "" ? undefined : (path) => openFileSearch("server", path)}
                   comparisonRuleSaving={comparisonRuleSaving}
                   onSetComparisonExcluded={fileProject === "" ? undefined : (paths, excluded) => void updateComparisonRule("remote", paths, excluded)}
                   projectId={fileProject || undefined}
@@ -1654,8 +1878,10 @@ export function SshFsPage({
                 }} />
             </div>
           )}
+            </div>
+            {isGitView && gitView.hasSplit ? gitView.left : null}
           </div>
-            <div role="separator" aria-label="Resize file navigator" aria-orientation="vertical"
+            {!compact && <div role="separator" aria-label="Resize file navigator" aria-orientation="vertical"
               aria-valuemin={20} aria-valuemax={65} aria-valuenow={navigatorWidth} tabIndex={0}
               className="hidden cursor-col-resize touch-none border-l border-border hover:bg-primary/30 focus-visible:bg-primary/30 @2xl:block"
               onPointerDown={(event) => {
@@ -1673,13 +1899,48 @@ export function SshFsPage({
                 if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
                 event.preventDefault();
                 setNavigatorWidth((width) => Math.max(20, Math.min(65, width + (event.key === "ArrowLeft" ? -5 : 5))));
-              }} />
-            <section aria-label="File editor" className="flex min-h-0 min-w-0 flex-col border-t border-border @2xl:border-t-0">
+              }} />}
+            <div className={cn(
+              "min-h-0 min-w-0 flex-col",
+              compact
+                ? ((effectiveWorkspaceView === "files" && effectiveCompactFilesPane === "editor") || (isGitView && gitView.compactShowingDetail) ? "flex flex-1" : "hidden")
+                : "flex border-t border-border @2xl:border-t-0",
+            )}>
+              {isGitView && gitView.hasSplit && !showingGitEditor ? gitView.right : null}
+            <section aria-label="File editor" hidden={!(effectiveWorkspaceView === "files" || showingGitEditor)} className={cn(
+              "min-h-0 min-w-0 flex-1 flex-col",
+              effectiveWorkspaceView === "files" || showingGitEditor ? "flex" : "hidden",
+            )}>
               {activeFile === undefined ? (
                 <EmptyState icon="FileText" title="No file open" description="Click a file to preview it. Double-click to keep it open." className="min-h-0 flex-1 overflow-auto" />
               ) : (
                 <>
-                  <div role="tablist" aria-label="Open files" className="flex shrink-0 overflow-x-auto border-b border-border bg-muted/30">
+                  <div className="flex shrink-0 items-center border-b border-border bg-muted/30">
+                    {compact && !isGitView && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-9 shrink-0 gap-1 rounded-none border-r border-border px-2.5 text-xs"
+                        onClick={() => setCompactFilesPane("browser")}
+                      >
+                        <Icon name="ChevronLeft" className="size-4 shrink-0" aria-hidden="true" />
+                        <span>Files</span>
+                      </Button>
+                    )}
+                    {isGitView && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-8 shrink-0 gap-1 rounded-none border-r border-border px-2 text-xs"
+                        onClick={() => setGitEditorOpen(false)}
+                      >
+                        <Icon name="ChevronLeft" className="size-3.5 shrink-0" aria-hidden="true" />
+                        <span>Diff</span>
+                      </Button>
+                    )}
+                    <div role="tablist" aria-label="Open files" className="flex min-w-0 flex-1 overflow-x-auto">
                     {projectTabs.map((tab) => {
                       const path = tab.target.git?.path ?? tab.target.relative ?? tab.target.server?.path ?? tab.target.name;
                       return (
@@ -1698,11 +1959,14 @@ export function SshFsPage({
                         </div>
                       );
                     })}
+                    </div>
                   </div>
                   {projectTabs.map((tab) => (
                     <div key={tab.id} role="tabpanel" aria-label={tab.target.git?.path ?? tab.target.relative ?? tab.target.name}
                       hidden={tab.id !== activeFile.id} className={cn("min-h-0 flex-1 flex-col", tab.id === activeFile.id && "flex")}>
-                      <ComparableFile projectId={fileProject || undefined} target={tab.target} excluded={(() => {
+                      <ComparableFile projectId={fileProject || undefined} target={tab.target}
+                        reveal={fileReveal?.id === tab.id && fileReveal.side === tab.view ? fileReveal.target : undefined}
+                        excluded={(() => {
                         const remoteMatch = tab.target.server && tab.target.server.mount === selectedConfig?.name
                           ? matchMapping(mappings, "remote", tab.target.server.path)
                           : undefined;
@@ -1723,14 +1987,41 @@ export function SshFsPage({
                 </>
               )}
             </section>
+            </div>
         </div>
+        {isGitView ? gitView.dialogs : null}
         </div>
-        <div className={cn("relative shrink-0", workspaceView !== "files" && workspaceView !== "git" && "hidden")}>
-          <TransferStatusPanel group={transferGroup} projectId={fileProject || undefined} direction="upload" />
-          <TransferStatusPanel group={transferGroup} projectId={fileProject || undefined} direction="download" />
-        </div>
+        <FloatingTransferWidget projectId={fileProject || undefined} />
       </main>
 
+      <FileContentSearchDialog
+        key={JSON.stringify([fileProject, repositoryKey, activeMount])}
+        open={fileSearch !== undefined && fileSearch.project === fileProject}
+        side={fileSearch?.side ?? "local"}
+        path={fileSearch?.path ?? ""}
+        sources={{
+          local: {
+            rootName: comparisonRoot?.name ? `${comparisonRoot.name} (root)` : "Project root",
+            currentFolder: relativePath,
+            mappingFolder: hybridMapping?.localRoot,
+            presets: mappings.flatMap(({ name, localRoot }) => localRoot ? [{ label: name, path: localRoot }] : []),
+            readFolders: destination === undefined || comparisonRoot === null ? undefined : readLocalSearchFolders,
+            unavailable: destination === undefined || comparisonRoot === null ? "Open a local project folder to search its files." : undefined,
+          },
+          server: {
+            rootName: selectedConfig?.name ?? "Server root",
+            currentFolder: projectCwd,
+            mappingFolder: mapping?.remoteRoot,
+            presets: mappings.flatMap(({ name, remoteRoot }) => remoteRoot ? [{ label: name, path: remoteRoot }] : []),
+            readFolders: selectedConfig?.connected && mount ? readServerSearchFolders : undefined,
+            unavailable: selectedConfig?.connected ? undefined : "Connect an SSH server to search its files.",
+          },
+        }}
+        onClose={() => setFileSearch(undefined)}
+        onScopeChange={openFileSearch}
+        onSearch={searchFileContents}
+        onOpenMatch={openSearchMatch}
+      />
       <FolderMappingDialog
         open={mappingDialog !== null}
         mapping={mappingDialog === "edit" ? mapping ?? null : null}
@@ -1797,6 +2088,24 @@ export function SshFsPage({
           await createTmuxSession(mount, name);
         }}
       />
+      {tabOrderDialogOpen && fileProject !== "" && onMutateHierarchy !== undefined ? (
+        <WorkspaceTabOrderDialog
+          scopeKind="project"
+          scopeName={heading ?? fileProject}
+          tabs={orderedProjectTabs}
+          defaultOrder={defaultProjectTabs.map((tab) => tab.key)}
+          hasCustomOrder={savedProjectTabOrder.length > 0}
+          onSave={async (tabOrder) => {
+            await onMutateHierarchy({
+              action: "set_scope_tab_order",
+              scopeKind: "project",
+              scopeId: fileProject,
+              tabOrder,
+            });
+          }}
+          onClose={() => setTabOrderDialogOpen(false)}
+        />
+      ) : null}
       <ConfirmDialog
         open={tmuxDelete !== null}
         title={`Delete tmux session "${tmuxDelete?.session ?? ""}"?`}
@@ -1851,24 +2160,32 @@ function transferBytes(job: TransferView): string {
   return job.size === null ? formatBytes(job.transferred) : `${formatBytes(job.transferred)} / ${formatBytes(job.size)}`;
 }
 
-function TransferStatusPanel({ group, projectId, direction }: {
-  group: string;
-  projectId?: string;
-  direction: TransferView["direction"];
-}) {
-  const transfers = useTransfers().filter((job) => job.projectId === projectId && job.direction === direction);
-  const [confirmClear, setConfirmClear] = useState(false);
+function FloatingTransferWidget({ projectId }: { projectId?: string }) {
+  const transfers = useTransfers().filter((job) => job.projectId === projectId);
+  if (transfers.length === 0) return null;
+
   const active = transfers.filter((job) => isActive(job.status));
-  const current = active.find(({ status }) => status !== "queued") ?? active[0] ?? transfers.at(-1);
+  const current = active.find(({ status }) => status !== "queued") ?? active[0] ?? transfers.at(-1)!;
   const finishedCount = transfers.length - active.length;
+  const hasErrors = transfers.some(({ status }) => status === "error");
   const canCancel = active.some(({ status }) => status !== "committing" && status !== "canceling");
-  const label = direction === "upload" ? "Upload Status" : "Download Status";
+  const hasUploads = transfers.some(({ direction }) => direction === "upload");
+  const hasDownloads = transfers.some(({ direction }) => direction === "download");
+  const label = hasUploads && !hasDownloads ? "Upload Status" : hasDownloads && !hasUploads ? "Download Status" : "Transfers";
+
+  const clearFinished = () => {
+    clearFinishedTransfers(projectId, "upload");
+    clearFinishedTransfers(projectId, "download");
+  };
+  const cancelAll = () => {
+    cancelAllTransfers(projectId, "upload");
+    cancelAllTransfers(projectId, "download");
+  };
 
   return (
-    <div className="flex min-w-0 items-center gap-1.5 border-t border-border/70 px-3 py-2 text-[11px] text-muted-foreground">
+    <div className="pointer-events-none absolute right-3 bottom-3 z-40 flex max-w-[calc(100%-1.5rem)] justify-end">
       <details
-        name={group}
-        className="group min-w-0 flex-1"
+        className="pointer-events-auto group w-72 max-w-full overflow-hidden rounded-lg border border-border bg-popover/95 text-[11px] text-muted-foreground shadow-lg backdrop-blur-sm transition-[width] duration-150 open:w-96"
         onKeyDown={(event) => {
           const details = event.currentTarget;
           if (event.key !== "Escape" || !details.open) return;
@@ -1877,61 +2194,73 @@ function TransferStatusPanel({ group, projectId, direction }: {
           details.querySelector("summary")?.focus();
         }}
       >
-        <summary className="cursor-pointer list-none rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
-          <span className="flex h-4 items-center gap-1.5">
-            <span className="shrink-0 font-medium text-foreground/80">{label}</span>
-            <span className="min-w-0 flex-1 truncate text-primary">{active.length > 0 ? active.length : null}</span>
-            {current && <span className="min-w-0 max-w-[50%] shrink truncate text-right tabular-nums">{transferBytes(current)}</span>}
-            <Icon name="ChevronDown" className="size-3 shrink-0 group-open:rotate-180" />
-          </span>
-          {current ? <TransferProgress job={current} className="mt-1.5" /> : <div className="mt-1.5 h-1 rounded-full bg-muted" />}
-        </summary>
-        <div className="absolute inset-x-2 bottom-full z-30 ml-auto flex h-[min(16rem,40dvh)] max-w-sm flex-col rounded-md border border-border bg-popover p-2 text-popover-foreground shadow-lg">
-          {transfers.length === 0 ? (
-            <p className="flex-1 text-muted-foreground">No {direction}s yet.</p>
-          ) : (
-            <ul className="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-0.5">
-              {transfers.map((job) => <TransferStatusRow key={job.id} job={job} />)}
-            </ul>
-          )}
-          <div className="mt-1 h-5 shrink-0">
-            {canCancel && (
+        <summary className="cursor-pointer list-none px-3 py-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+          <div className="flex items-center gap-1.5">
+            <Icon
+              name={hasErrors ? "AlertCircle" : active.length === 0 ? "Check" : current.direction === "upload" ? "Upload" : "Download"}
+              className={cn(
+                "size-3.5 shrink-0",
+                hasErrors ? "text-destructive" : active.length === 0 ? "text-emerald-500" : "text-primary",
+              )}
+              aria-hidden="true"
+            />
+            <span className="shrink-0 font-medium text-foreground">{label}</span>
+            <span className="shrink-0 tabular-nums text-primary">
+              {active.length > 0 ? `${active.length}/${transfers.length}` : transfers.length}
+            </span>
+            <span className="ml-auto min-w-0 truncate text-right tabular-nums">{transferBytes(current)}</span>
+            <Icon name="ChevronUp" className="size-3.5 shrink-0 transition-transform group-open:rotate-180" aria-hidden="true" />
+            {active.length === 0 && (
               <button
                 type="button"
-                className="h-full rounded-sm px-1 text-[10px] text-muted-foreground underline-offset-2 hover:text-destructive hover:underline"
-                onClick={() => cancelAllTransfers(projectId, direction)}
+                aria-label="Dismiss transfers"
+                title="Close"
+                className="flex size-5 shrink-0 items-center justify-center rounded hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                onClick={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  clearFinished();
+                }}
               >
-                Cancel all
+                <Icon name="X" className="size-3" />
               </button>
             )}
           </div>
+          <p className="mt-1 truncate text-[10px] text-muted-foreground" title={current.currentFile ?? current.name}>
+            {current.currentFile ?? current.name}
+          </p>
+          <TransferProgress job={current} className="mt-1.5" />
+        </summary>
+        <div className="flex max-h-[min(18rem,45dvh)] flex-col border-t border-border/70">
+          <ul className="min-h-0 flex-1 space-y-1.5 overflow-y-auto p-2">
+            {transfers.map((job) => <TransferStatusRow key={job.id} job={job} />)}
+          </ul>
+          {(canCancel || finishedCount > 0) && (
+            <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border/70 px-2.5 py-1.5">
+              <div>
+                {canCancel && (
+                  <button
+                    type="button"
+                    className="rounded-sm px-1 text-[10px] text-muted-foreground underline-offset-2 hover:text-destructive hover:underline"
+                    onClick={cancelAll}
+                  >
+                    Cancel all
+                  </button>
+                )}
+              </div>
+              {finishedCount > 0 && (
+                <button
+                  type="button"
+                  className="rounded-sm px-1 text-[10px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                  onClick={clearFinished}
+                >
+                  Clear finished
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </details>
-      <div className="size-5 shrink-0">
-        {finishedCount > 0 && (
-          <button
-            type="button"
-            aria-label="Clear finished transfers"
-            title="Clear finished transfers"
-            className="flex size-full items-center justify-center rounded hover:bg-state-hover hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            onClick={() => setConfirmClear(true)}
-          >
-            <Icon name="Trash2" className="size-3" />
-          </button>
-        )}
-      </div>
-      <ConfirmDialog
-        open={confirmClear}
-        title={`Clear finished ${direction}s?`}
-        description="Removes completed, failed, and canceled entries from this list."
-        confirmLabel="Clear"
-        confirmVariant="default"
-        onConfirm={() => {
-          clearFinishedTransfers(projectId, direction);
-          setConfirmClear(false);
-        }}
-        onClose={() => setConfirmClear(false)}
-      />
     </div>
   );
 }
@@ -1951,6 +2280,11 @@ function TransferStatusRow({ job }: { job: TransferView }) {
   return (
     <li className="rounded-md border border-border/60 bg-card/60 px-2 py-1.5">
       <div className="flex h-5 items-center gap-1.5">
+        <Icon
+          name={job.direction === "upload" ? "Upload" : "Download"}
+          className="size-3 shrink-0 text-muted-foreground"
+          aria-hidden="true"
+        />
         <span className="min-w-0 flex-1 truncate text-xs text-foreground" title={job.path}>{job.name}</span>
         {canControl && (
           <>

@@ -153,6 +153,54 @@ describe("Git on the checkout host", () => {
     expect(await snapshot()).toMatchObject({ files: [{ path: "new.txt", untracked: true }] });
   });
 
+  it("commits only selected files (including untracked and deleted) without committing other staged changes", async () => {
+    await init();
+    await write("keep-staged.txt", "base\n");
+    await write("edit-me.txt", "before\n");
+    await write("delete-me.txt", "gone\n");
+    git("add", ".");
+    git("commit", "-m", "Base");
+
+    await write("keep-staged.txt", "staged-change\n");
+    git("add", "keep-staged.txt");
+    await write("edit-me.txt", "after\n");
+    await write("new-selected.txt", "brand new\n");
+    await rm(join(cwd, "delete-me.txt"));
+
+    expect(await action({
+      kind: "commit-files",
+      message: "Commit selected subset",
+      files: [
+        { path: "edit-me.txt", previousPath: null, untracked: false },
+        { path: "new-selected.txt", previousPath: null, untracked: true },
+        { path: "delete-me.txt", previousPath: null, untracked: false },
+      ],
+    })).toMatchObject({ exitCode: 0 });
+
+    const headFiles = git("show", "--name-status", "--format=", "HEAD").split(/\r?\n/).sort();
+    expect(headFiles).toEqual(["A\tnew-selected.txt", "D\tdelete-me.txt", "M\tedit-me.txt"]);
+    const remaining = await snapshot();
+    expect(remaining.files).toEqual([
+      { path: "keep-staged.txt", previousPath: null, index: "M", working: ".", conflict: false, untracked: false },
+    ]);
+
+    expect(await action({
+      kind: "unstage-files",
+      files: [{ path: "keep-staged.txt", previousPath: null }],
+    })).toMatchObject({ exitCode: 0 });
+    expect((await snapshot()).files).toEqual([
+      { path: "keep-staged.txt", previousPath: null, index: ".", working: "M", conflict: false, untracked: false },
+    ]);
+
+    expect(await action({
+      kind: "stage-files",
+      files: [{ path: "keep-staged.txt", previousPath: null }],
+    })).toMatchObject({ exitCode: 0 });
+    expect((await snapshot()).files).toEqual([
+      { path: "keep-staged.txt", previousPath: null, index: "M", working: ".", conflict: false, untracked: false },
+    ]);
+  });
+
   it("refuses to operate on an enclosing repository and validates command fields", async () => {
     await init();
     const child = join(cwd, "child");

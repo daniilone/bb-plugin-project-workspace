@@ -75,6 +75,7 @@ export function LocalBrowser({
   onUpload,
   onDownload,
   onOpenGit,
+  onFindInFiles,
   renderRepositoryControls,
   projectId,
   repository,
@@ -105,6 +106,7 @@ export function LocalBrowser({
   onUpload: (files: SelectedLocalFile[], emptyFolders?: string[]) => Promise<void>;
   onDownload?: (entries: SelectedProjectEntry[]) => Promise<void>;
   onOpenGit?: () => void;
+  onFindInFiles?: (relativeDir: string) => void;
   renderRepositoryControls?: (path: string | undefined, clearSelection: () => void, refresh: number) => ReactNode;
   projectId?: string;
   repository?: { hostId: string; rootPath: string };
@@ -699,6 +701,7 @@ export function LocalBrowser({
       main.push({ label: "View / Edit", run: () => onOpenFile(handle, single.path, "local") });
     } else if (single !== undefined) {
       main.push({ label: "Open folder", run: () => onNavigate?.(single.path) });
+      if (onFindInFiles) main.push({ label: "Find in files…", run: () => onFindInFiles(single.path) });
     }
     if (single !== undefined) {
       main.push({ label: "Rename", run: () => {
@@ -787,6 +790,7 @@ export function LocalBrowser({
     return [{ actions: [
       { label: "New file", run: () => startCreate("file", directory) },
       { label: "New folder", run: () => startCreate("folder", directory) },
+      ...(onFindInFiles ? [{ label: "Find in files…", run: () => onFindInFiles(directory) }] : []),
     ] }];
   });
   const activeMenu = menuGroups(contextRows);
@@ -863,14 +867,10 @@ export function LocalBrowser({
             <FileNameSearch {...search} switchTree={switchTree} />
           </div>
         )}
-      {folder !== null && selectedRows.length > 0 ? (
+      {!canManage && folder !== null && selectedRows.length > 0 ? (
         <div className="flex shrink-0 items-center justify-between gap-1 px-1 py-0.5">
           <span className="shrink-0 text-xs text-muted-foreground" aria-live="polite">{selectedRows.length} selected</span>
           <div className="flex min-w-0 overflow-x-auto justify-end gap-1">
-            {canManage ? <>
-              <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={operationBusy} onClick={() => startTransfer("move", selectedRows)}>Move</Button>
-              <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={operationBusy} onClick={() => startTransfer("copy", selectedRows)}>Copy</Button>
-            </> : null}
             <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={!remoteConnected || operationBusy || selectedRows.some(({ path }) => {
               const match = matchMapping(mappings, "local", path);
               return match !== undefined && isExcluded(match);

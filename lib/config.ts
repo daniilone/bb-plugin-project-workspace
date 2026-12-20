@@ -1,5 +1,6 @@
 // SSH FS config helpers: host validation and ssh2 connection options.
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import type { ConnectConfig } from "ssh2";
 import {
   secretsSchema,
@@ -38,7 +39,7 @@ export function sshConnectConfig(
   // vscode-sshfs default). Mixing agent + password makes ssh2 attempt the
   // agent first and fail confusingly when it holds no matching key.
   if (config.keyPath) {
-    const path = config.keyPath.replace(/^~(?=\/|$)/, process.env.HOME ?? "");
+    const path = config.keyPath.replace(/^~(?=\/|\\|$)/, process.env.HOME || homedir());
     if (!existsSync(path)) throw new Error(`Private key not found: ${config.keyPath}`);
     options.privateKey = readFileSync(path);
     if (secret.passphrase) options.passphrase = secret.passphrase;

@@ -6,10 +6,10 @@ import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { errorMessage, joinRel } from "./utils";
 
-type FolderListing = { folders: string[]; truncated?: boolean };
-type ReadFolders = (path: string) => Promise<FolderListing>;
+export type FolderListing = { folders: string[]; truncated?: boolean };
+export type ReadFolders = (path: string) => Promise<FolderListing>;
 
-function FolderBranch({ name, path, initialPath, selected, choose, readFolders }: {
+export function FolderBranch({ name, path, initialPath, selected, choose, readFolders }: {
   name: string;
   path: string;
   initialPath: string;

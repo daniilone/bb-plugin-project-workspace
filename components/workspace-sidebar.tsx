@@ -16,7 +16,6 @@ import { cn } from "@/lib/utils";
 import {
   effectiveEnvironmentIdForProject,
   environmentsForSpace,
-  isBackingProjectId,
   projectIdsForEnvironment,
   projectIdsForSpace,
   type WorkspaceEnvironment,
@@ -27,7 +26,7 @@ import { errorMessage } from "./utils";
 import { useWorkspaceHierarchy } from "./workspace-hierarchy";
 import { HierarchyDialog, type HierarchyDialogAction } from "./workspace-hierarchy-dialogs";
 import { WorkspaceProjectEditor, type WorkspaceProjectAction } from "./workspace-project-editor";
-import { refreshWorkspaceProjects, useWorkspaceProjects, type WorkspaceProject } from "./workspace-projects";
+import { refreshWorkspaceProjects, useWorkspaceProjects, visibleWorkspaceProjects, type WorkspaceProject } from "./workspace-projects";
 import {
   environmentThreadsPath,
   parseWorkspaceRoute,
@@ -111,7 +110,7 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
   const [dropTarget, setDropTarget] = useState<string | null>(null);
 
   const visibleProjects = useMemo(
-    () => (projects ?? []).filter((project) => !isBackingProjectId(hierarchy, project.id)),
+    () => visibleWorkspaceProjects(projects, hierarchy),
     [projects, hierarchy],
   );
   const hasEnvironments = hierarchy.environments.length > 0;
@@ -279,7 +278,7 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
         className="min-w-0 flex-1 justify-start px-2"
         aria-current={active ? "page" : undefined}
         aria-description={activityDescription || undefined}
-        onClick={() => { if (!active) selectProject(id); }}
+        onClick={() => selectProject(id)}
       >
         <Icon name="FolderOpen" aria-hidden="true" />
         <span className="flex-1 truncate text-left">{name}</span>
@@ -451,7 +450,7 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
             size="sm"
             className="min-w-0 flex-1 justify-start gap-1.5 px-1.5 font-medium"
             aria-current={activeSpace ? "page" : undefined}
-            onClick={() => { if (!activeSpace) selectSpace(space.id); }}
+            onClick={() => selectSpace(space.id)}
           >
             <SpaceGlyph className="size-3.5 text-muted-foreground" />
             <span className="flex-1 truncate text-left">{space.name}</span>
@@ -605,7 +604,7 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
             size="sm"
             className="min-w-0 flex-1 justify-start gap-1.5 px-1.5"
             aria-current={activeEnv ? "page" : undefined}
-            onClick={() => { if (!activeEnv) selectEnvironment(env.id); }}
+            onClick={() => selectEnvironment(env.id)}
           >
             <EnvironmentGlyph className="size-3.5 text-muted-foreground" />
             <span className="flex-1 truncate text-left">{env.name}</span>

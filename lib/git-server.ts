@@ -40,6 +40,10 @@ export function registerWorkspaceGit(bb: BbPluginApi) {
   const pendingWrites = new Set<string>();
 
   bb.rpc.register(workspaceGitContract, {
+    project_search: async (input, { experimental_signal: signal }) => {
+      const { cwd, hostId } = await resolveDestination(input, signal);
+      return getHost().call("project_search", { ...input, cwd }, { hostId, signal, timeoutMs: 25_000 });
+    },
     project_index: async (input, { experimental_signal: signal }) => {
       const { cwd, hostId } = await resolveDestination(input, signal);
       return getHost().call("project_index", { cwd, path: input.path, excludes: input.excludes, includes: input.includes }, { hostId, signal, timeoutMs: 100_000 });

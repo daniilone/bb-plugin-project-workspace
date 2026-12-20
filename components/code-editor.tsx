@@ -333,6 +333,8 @@ function contentAttributes(label: string): Extension {
   });
 }
 
+export type EditorRevealTarget = { line: number; column?: number; endColumn?: number; token?: number };
+
 export interface RemoteCodeEditorProps {
   value: string;
   path: string;
@@ -343,7 +345,8 @@ export interface RemoteCodeEditorProps {
   showSearchButton?: boolean;
   extensions?: Extension;
   onLineChange?: (line: number) => void;
-  reveal?: { line: number };
+  reveal?: EditorRevealTarget;
+  contentLoaded?: boolean;
   onChange: (value: string) => void;
   onSave: () => void;
 }
@@ -359,11 +362,13 @@ export function RemoteCodeEditor({
   extensions,
   onLineChange,
   reveal,
+  contentLoaded = value !== "",
   onChange,
   onSave,
 }: RemoteCodeEditorProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const lastAppliedRevealRef = useRef<number | EditorRevealTarget>(undefined);
   const [languageCompartment] = useState(() => new Compartment());
   const [themeCompartment] = useState(() => new Compartment());
   const [attributesCompartment] = useState(() => new Compartment());
@@ -430,6 +435,7 @@ export function RemoteCodeEditor({
 
     return () => {
       viewRef.current = null;
+      lastAppliedRevealRef.current = undefined;
       view.destroy();
     };
   }, [attributesCompartment, extraCompartment, languageCompartment, themeCompartment]);
@@ -489,10 +495,23 @@ export function RemoteCodeEditor({
 
   useEffect(() => {
     const view = viewRef.current;
-    if (view === null || reveal === undefined) return;
-    const line = view.state.doc.line(Math.min(reveal.line, view.state.doc.lines));
-    view.dispatch({ selection: { anchor: line.from }, effects: EditorView.scrollIntoView(line.from, { y: "center" }) });
-  }, [reveal]);
+    if (view === null || reveal === undefined || !contentLoaded) return;
+    const request = reveal.token ?? reveal;
+    if (lastAppliedRevealRef.current === request) return;
+
+    const doc = view.state.doc;
+    const line = doc.line(Math.min(Math.max(1, reveal.line), doc.lines));
+    const from = line.from + Math.min(Math.max(0, (reveal.column ?? 1) - 1), line.length);
+    const to = reveal.endColumn
+      ? line.from + Math.min(Math.max(0, reveal.endColumn - 1), line.length)
+      : from;
+    view.dispatch({
+      selection: { anchor: from, head: Math.max(from, to) },
+      effects: EditorView.scrollIntoView(from, { y: "center" }),
+    });
+    lastAppliedRevealRef.current = request;
+    view.focus();
+  }, [reveal, value, contentLoaded]);
 
   return (
     <div className="flex h-full min-h-0 flex-col">

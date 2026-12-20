@@ -17,6 +17,16 @@ export const spaceIdSchema = z.string().regex(/^spc_[a-zA-Z0-9_-]{1,100}$/);
 export const environmentIdSchema = z.string().regex(/^wenv_[a-zA-Z0-9_-]{1,100}$/);
 export const projectIdSchema = z.string().regex(/^proj_[a-zA-Z0-9_-]{1,100}$/);
 export const pluginIdSchema = z.string().regex(PLUGIN_ID_REGEX, "Invalid plugin id");
+export const TOGGLEABLE_BUILT_IN_TABS = ["files", "git", "ai-usage"] as const;
+export type ToggleableBuiltInTab = (typeof TOGGLEABLE_BUILT_IN_TABS)[number];
+export const toggleableBuiltInTabSchema = z.enum(TOGGLEABLE_BUILT_IN_TABS);
+export const BUILT_IN_TAB_ORDER_KEYS = ["threads", "files", "git", "ai-usage", "settings"] as const;
+export type BuiltInTabOrderKey = (typeof BUILT_IN_TAB_ORDER_KEYS)[number];
+export const workspaceTabOrderKeySchema = z.union([
+  z.enum(BUILT_IN_TAB_ORDER_KEYS),
+  workspacePluginTabKeySchema,
+]);
+export type WorkspaceTabOrderKey = z.infer<typeof workspaceTabOrderKeySchema>;
 export const scopeNameSchema = z.string().trim().min(1, "Name is required").max(160);
 export const threadDisposalSchema = z.enum(["archive", "delete"]);
 
@@ -41,8 +51,11 @@ export const workspaceHierarchySchema = z.object({
   projectAssignments: z.record(projectIdSchema, environmentIdSchema).default({}),
   archivedBackingProjectIds: z.array(projectIdSchema).default([]),
   scopePluginTabs: z.record(z.string(), z.array(workspacePluginTabKeySchema)).default({}),
+  scopeTabOrders: z.record(z.string(), z.array(workspaceTabOrderKeySchema)).default({}),
   enabledPlugins: z.array(pluginIdSchema).default([]),
   disabledSpacePlugins: z.record(spaceIdSchema, z.array(pluginIdSchema)).default({}),
+  disabledBuiltInTabs: z.array(toggleableBuiltInTabSchema).default([]),
+  disabledSpaceBuiltInTabs: z.record(spaceIdSchema, z.array(toggleableBuiltInTabSchema)).default({}),
 });
 
 export const workspaceHierarchyResponseSchema = workspaceHierarchySchema.extend({
@@ -112,6 +125,12 @@ export const hierarchyActionSchema = z.discriminatedUnion("action", [
     tabKeys: z.array(workspacePluginTabKeySchema).max(50),
   }),
   z.object({
+    action: z.literal("set_scope_tab_order"),
+    scopeKind: workspaceExtensionScopeSchema,
+    scopeId: z.string().regex(/^(spc|wenv|proj)_[a-zA-Z0-9_-]{1,100}$/),
+    tabOrder: z.array(workspaceTabOrderKeySchema).max(100),
+  }),
+  z.object({
     action: z.literal("set_global_plugin_enabled"),
     pluginId: pluginIdSchema,
     enabled: z.boolean(),
@@ -120,6 +139,17 @@ export const hierarchyActionSchema = z.discriminatedUnion("action", [
     action: z.literal("set_space_plugin_enabled"),
     spaceId: spaceIdSchema,
     pluginId: pluginIdSchema,
+    enabled: z.boolean(),
+  }),
+  z.object({
+    action: z.literal("set_global_builtin_tab_enabled"),
+    tab: toggleableBuiltInTabSchema,
+    enabled: z.boolean(),
+  }),
+  z.object({
+    action: z.literal("set_space_builtin_tab_enabled"),
+    spaceId: spaceIdSchema,
+    tab: toggleableBuiltInTabSchema,
     enabled: z.boolean(),
   }),
 ]);
@@ -137,8 +167,11 @@ export const EMPTY_WORKSPACE_HIERARCHY: WorkspaceHierarchy = {
   projectAssignments: {},
   archivedBackingProjectIds: [],
   scopePluginTabs: {},
+  scopeTabOrders: {},
   enabledPlugins: [],
   disabledSpacePlugins: {},
+  disabledBuiltInTabs: [],
+  disabledSpaceBuiltInTabs: {},
 };
 
 export function pluginTabsForScope(
@@ -147,6 +180,33 @@ export function pluginTabsForScope(
   scopeId: string,
 ): string[] {
   return hierarchy.scopePluginTabs[workspaceScopeKey(scopeKind, scopeId)] ?? [];
+}
+
+export function tabOrderForScope(
+  hierarchy: WorkspaceHierarchy,
+  scopeKind: WorkspaceExtensionScope,
+  scopeId: string,
+): WorkspaceTabOrderKey[] {
+  return hierarchy.scopeTabOrders[workspaceScopeKey(scopeKind, scopeId)] ?? [];
+}
+
+export function sortTabsByOrder<T extends { key: string }>(
+  tabs: readonly T[],
+  savedOrder: readonly string[],
+): T[] {
+  if (savedOrder.length === 0) return [...tabs];
+  const orderIndex = new Map<string, number>();
+  savedOrder.forEach((key, index) => {
+    if (!orderIndex.has(key)) orderIndex.set(key, index);
+  });
+  return [...tabs].sort((a, b) => {
+    const ai = orderIndex.get(a.key);
+    const bi = orderIndex.get(b.key);
+    if (ai !== undefined && bi !== undefined) return ai - bi;
+    if (ai !== undefined) return -1;
+    if (bi !== undefined) return 1;
+    return 0;
+  });
 }
 
 export function isGlobalPluginEnabled(
@@ -170,6 +230,29 @@ export function isSpacePluginEnabled(
   pluginId: string,
 ): boolean {
   return isGlobalPluginEnabled(hierarchy, pluginId) && !isSpacePluginDisabledOverride(hierarchy, spaceId, pluginId);
+}
+
+export function isGlobalBuiltInTabEnabled(
+  hierarchy: WorkspaceHierarchy,
+  tab: ToggleableBuiltInTab,
+): boolean {
+  return !hierarchy.disabledBuiltInTabs.includes(tab);
+}
+
+export function isSpaceBuiltInTabDisabledOverride(
+  hierarchy: WorkspaceHierarchy,
+  spaceId: string,
+  tab: ToggleableBuiltInTab,
+): boolean {
+  return (hierarchy.disabledSpaceBuiltInTabs[spaceId] ?? []).includes(tab);
+}
+
+export function isSpaceBuiltInTabEnabled(
+  hierarchy: WorkspaceHierarchy,
+  spaceId: string,
+  tab: ToggleableBuiltInTab,
+): boolean {
+  return isGlobalBuiltInTabEnabled(hierarchy, tab) && !isSpaceBuiltInTabDisabledOverride(hierarchy, spaceId, tab);
 }
 
 export function workspacePluginStateFromHierarchy(

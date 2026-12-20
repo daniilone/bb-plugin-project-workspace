@@ -364,10 +364,13 @@ export function registerWorkspaceHierarchy(bb: BbPluginApi) {
           for (const env of envs) {
             await disposeBackingProject(bb, state, env.backingProjectId, action.threadDisposal, warnings);
             delete state.scopePluginTabs[workspaceScopeKey("environment", env.id)];
+            delete state.scopeTabOrders[workspaceScopeKey("environment", env.id)];
           }
           await disposeBackingProject(bb, state, space.backingProjectId, action.threadDisposal, warnings);
           delete state.scopePluginTabs[workspaceScopeKey("space", space.id)];
+          delete state.scopeTabOrders[workspaceScopeKey("space", space.id)];
           delete state.disabledSpacePlugins[space.id];
+          delete state.disabledSpaceBuiltInTabs[space.id];
           state.environments = state.environments.filter((env) => env.spaceId !== space.id);
           state.spaces = state.spaces.filter((item) => item.id !== space.id);
           if (fallbackEnv) {
@@ -417,6 +420,7 @@ export function registerWorkspaceHierarchy(bb: BbPluginApi) {
           }
           await disposeBackingProject(bb, state, env.backingProjectId, action.threadDisposal, warnings);
           delete state.scopePluginTabs[workspaceScopeKey("environment", env.id)];
+          delete state.scopeTabOrders[workspaceScopeKey("environment", env.id)];
           state.environments = state.environments.filter((item) => item.id !== env.id);
           const affectedEnvs = fallbackEnv ? [fallbackEnv.id] : [];
           const affectedSpaces = fallbackEnv ? [env.spaceId, fallbackEnv.spaceId] : [env.spaceId];
@@ -486,6 +490,20 @@ export function registerWorkspaceHierarchy(bb: BbPluginApi) {
           } else {
             state.scopePluginTabs[key] = uniqueKeys;
           }
+        } else if (action.action === "set_scope_tab_order") {
+          if (action.scopeKind === "space" && !state.spaces.some((item) => item.id === action.scopeId)) {
+            return Response.json({ error: "Space not found" }, { status: 404 });
+          }
+          if (action.scopeKind === "environment" && !state.environments.some((item) => item.id === action.scopeId)) {
+            return Response.json({ error: "Environment not found" }, { status: 404 });
+          }
+          const uniqueOrder = Array.from(new Set(action.tabOrder));
+          const key = workspaceScopeKey(action.scopeKind, action.scopeId);
+          if (uniqueOrder.length === 0) {
+            delete state.scopeTabOrders[key];
+          } else {
+            state.scopeTabOrders[key] = uniqueOrder;
+          }
         } else if (action.action === "set_global_plugin_enabled") {
           // Deliberately preserve disabledSpacePlugins so re-enabling globally
           // keeps the plugin disabled in spaces where it was explicitly turned off.
@@ -507,6 +525,26 @@ export function registerWorkspaceHierarchy(bb: BbPluginApi) {
             else state.disabledSpacePlugins[action.spaceId] = next;
           } else if (!current.includes(action.pluginId)) {
             state.disabledSpacePlugins[action.spaceId] = [...current, action.pluginId];
+          }
+        } else if (action.action === "set_global_builtin_tab_enabled") {
+          // Deliberately preserve disabledSpaceBuiltInTabs so re-enabling globally
+          // keeps the tab disabled in spaces where it was explicitly turned off.
+          if (action.enabled) {
+            state.disabledBuiltInTabs = state.disabledBuiltInTabs.filter((tab) => tab !== action.tab);
+          } else if (!state.disabledBuiltInTabs.includes(action.tab)) {
+            state.disabledBuiltInTabs.push(action.tab);
+          }
+        } else if (action.action === "set_space_builtin_tab_enabled") {
+          if (!state.spaces.some((item) => item.id === action.spaceId)) {
+            return Response.json({ error: "Space not found" }, { status: 404 });
+          }
+          const current = state.disabledSpaceBuiltInTabs[action.spaceId] ?? [];
+          if (action.enabled) {
+            const next = current.filter((tab) => tab !== action.tab);
+            if (next.length === 0) delete state.disabledSpaceBuiltInTabs[action.spaceId];
+            else state.disabledSpaceBuiltInTabs[action.spaceId] = next;
+          } else if (!current.includes(action.tab)) {
+            state.disabledSpaceBuiltInTabs[action.spaceId] = [...current, action.tab];
           }
         }
 

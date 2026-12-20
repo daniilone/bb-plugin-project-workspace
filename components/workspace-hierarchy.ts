@@ -92,8 +92,11 @@ export function useWorkspaceHierarchy() {
           projectAssignments: next.projectAssignments,
           archivedBackingProjectIds: next.archivedBackingProjectIds,
           scopePluginTabs: next.scopePluginTabs,
+          scopeTabOrders: next.scopeTabOrders,
           enabledPlugins: next.enabledPlugins,
           disabledSpacePlugins: next.disabledSpacePlugins,
+          disabledBuiltInTabs: next.disabledBuiltInTabs,
+          disabledSpaceBuiltInTabs: next.disabledSpaceBuiltInTabs,
         };
         cachedHierarchy = clean;
         getWorkspaceExtensionRegistry().setPluginState(workspacePluginStateFromHierarchy(clean, true));
@@ -123,8 +126,11 @@ export function useWorkspaceHierarchy() {
       projectAssignments: next.projectAssignments,
       archivedBackingProjectIds: next.archivedBackingProjectIds,
       scopePluginTabs: next.scopePluginTabs,
+      scopeTabOrders: next.scopeTabOrders,
       enabledPlugins: next.enabledPlugins,
       disabledSpacePlugins: next.disabledSpacePlugins,
+      disabledBuiltInTabs: next.disabledBuiltInTabs,
+      disabledSpaceBuiltInTabs: next.disabledSpaceBuiltInTabs,
     };
     setSharedHierarchy(clean);
     if (

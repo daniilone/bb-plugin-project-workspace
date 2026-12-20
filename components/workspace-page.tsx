@@ -6,7 +6,6 @@ import {
   effectiveEnvironmentIdForProject,
   environmentsForSpace,
   findScopeByBackingProjectId,
-  isBackingProjectId,
   type HierarchyAction,
   type WorkspaceHierarchy,
 } from "../lib/workspace-hierarchy";
@@ -14,7 +13,7 @@ import { EmptyState, LoadingState } from "./empty-state";
 import { SshFsPage } from "./sshfs-page";
 import { useWorkspaceHierarchy } from "./workspace-hierarchy";
 import { HierarchyDialog, type HierarchyDialogAction } from "./workspace-hierarchy-dialogs";
-import { refreshWorkspaceProjects, useWorkspaceProjects, type WorkspaceProject } from "./workspace-projects";
+import { refreshWorkspaceProjects, useWorkspaceProjects, visibleWorkspaceProjects, type WorkspaceProject } from "./workspace-projects";
 import {
   environmentThreadsPath,
   parseWorkspaceRoute,
@@ -100,6 +99,7 @@ export function WorkspacePage({ subPath }: { subPath: string }) {
           subPath={path}
           projectName={projects?.find(({ id }) => id === project.id)?.name}
           hierarchy={hierarchy}
+          hierarchyLoaded={hierarchyLoaded}
           onMutateHierarchy={mutateHierarchy}
         />
       )}
@@ -119,7 +119,7 @@ function ProjectPicker({ projects, hierarchy, error, onOpen, onOpenSpace, onOpen
 }) {
   const [dialog, setDialog] = useState<HierarchyDialogAction | null>(null);
   const visibleProjects = useMemo(
-    () => (projects ?? []).filter((project) => !isBackingProjectId(hierarchy, project.id)),
+    () => visibleWorkspaceProjects(projects, hierarchy),
     [projects, hierarchy],
   );
   const unassignedProjects = useMemo(

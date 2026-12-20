@@ -1,6 +1,8 @@
 import { useState, type FormEvent } from "react";
 import { experimental_useRpcMutation, experimental_useRpcQuery } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
+import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
+import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { bbGitPlugin, bbGitReviewContract, objectId, type BbGitTarget, type GitDestination, type GitDiff, type GitSnapshot } from "@/lib/git-contract";
 import { EmptyState } from "./empty-state";
@@ -42,6 +44,7 @@ export function GitReview({ destination, environmentId, snapshot, defaultBase }:
 function ReviewFiles({ destination, environmentId, snapshot, target }: {
   destination: GitDestination; environmentId: string; snapshot: GitSnapshot; target: BbGitTarget;
 }) {
+  const compact = useIsCompactViewport();
   const [active, setActive] = useState("");
   const [hideViewed, setHideViewed] = useState(false);
   const [error, setError] = useState<string>();
@@ -83,8 +86,10 @@ function ReviewFiles({ destination, environmentId, snapshot, target }: {
     }
   }
 
-  return <div className={gitColumns}>
-    <div className={gitList}>
+  const showingFile = compact && file !== undefined;
+
+  return <div className={compact ? "flex min-w-0 flex-1 flex-col" : gitColumns}>
+    <div className={compact ? (showingFile ? "hidden" : "min-w-0") : gitList}>
       <div className="flex flex-wrap items-center justify-between gap-1 border-b border-border p-2 text-sm">
         <label className="flex items-center gap-1"><input type="checkbox" checked={hideViewed} onChange={(event) => setHideViewed(event.target.checked)} /> Hide viewed files</label>
         <Button size="sm" variant="ghost" onClick={() => void Promise.all([files.refetch(), marks.refetch()])}>Refresh review</Button>
@@ -104,15 +109,23 @@ function ReviewFiles({ destination, environmentId, snapshot, target }: {
         </li>
       ))}</ul>
     </div>
-    <div className={gitBody}>
-      {file ? <>
-        <div className="flex justify-end border-b border-border p-2">
-          <Button size="sm" variant="outline" aria-pressed={viewed} disabled={busy || marks.data === undefined}
-            onClick={() => void toggle(file.path, file.revision, viewed)}>{viewed ? "Unmark viewed" : "Mark viewed"}</Button>
-        </div>
-        {diff ? <GitPatch key={JSON.stringify([file.path, file.revision, target])} destination={destination} diff={diff} /> :
-          <p className="p-3 text-sm text-muted-foreground">No diff is available for this comparison.</p>}
-      </> : <EmptyState icon="GitBranch" title="Select a file to review" />}
-    </div>
+    {(!compact || showingFile) && (
+      <div className={compact ? "min-w-0 flex-1" : gitBody}>
+        {file ? <>
+          <div className="flex items-center justify-between gap-2 border-b border-border p-2">
+            {compact ? (
+              <Button type="button" size="sm" variant="ghost" className="gap-1 px-2" onClick={() => setActive("")}>
+                <Icon name="ChevronLeft" className="size-4" aria-hidden="true" />
+                Files
+              </Button>
+            ) : <span />}
+            <Button size="sm" variant="outline" aria-pressed={viewed} disabled={busy || marks.data === undefined}
+              onClick={() => void toggle(file.path, file.revision, viewed)}>{viewed ? "Unmark viewed" : "Mark viewed"}</Button>
+          </div>
+          {diff ? <GitPatch key={JSON.stringify([file.path, file.revision, target])} destination={destination} diff={diff} /> :
+            <p className="p-3 text-sm text-muted-foreground">No diff is available for this comparison.</p>}
+        </> : <EmptyState icon="GitBranch" title="Select a file to review" />}
+      </div>
+    )}
   </div>;
 }

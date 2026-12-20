@@ -149,10 +149,11 @@ describe("Project Workspace Git working files", () => {
         settings_get: () => ({ sessionRememberSeconds: 600, enableTmux: false, confirmDelete: true }),
         mounts_connect: neverCalled, mounts_disconnect: neverCalled, mounts_test: neverCalled,
         fs_index: () => { throw new Error("unexpected fs_index"); },
+        fs_search: neverCalled,
       fs_list: listServer, fs_read: readServer, fs_write: neverCalled, fs_mkdir: neverCalled, fs_delete: neverCalled, fs_rename: neverCalled,
         terminal_open: neverCalled, terminal_write: neverCalled, terminal_resize: neverCalled, terminal_close: neverCalled,
         tmux_list: neverCalled, tmux_create: neverCalled, tmux_reconnect: neverCalled, tmux_delete: neverCalled,
-        project_index: () => { throw new Error("unexpected project_index"); }, project_watch_start: () => { throw new Error("unexpected project_watch_start"); }, project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
+        project_index: () => { throw new Error("unexpected project_index"); }, project_search: neverCalled, project_watch_start: () => { throw new Error("unexpected project_watch_start"); }, project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
       project_directory: neverCalled,
         project_copy: neverCalled,
         git_snapshot: ({ sourceId }) => ({
@@ -181,8 +182,14 @@ describe("Project Workspace Git working files", () => {
     return within(await screen.findByRole("menu"));
   };
   const checkbox = (region: string, path: string) =>
-    within(screen.getByRole("region", { name: region })).getByRole<HTMLInputElement>("checkbox", { name: `Select ${path} for upload` });
-  const uploadStatus = () => openTransferStatus("Upload Status");
+    within(screen.getByRole("region", { name: region })).getByRole<HTMLInputElement>("checkbox", { name: `Select ${path}` });
+  const groupCheckbox = (region: string) =>
+    within(screen.getByRole("region", { name: region })).getByRole<HTMLInputElement>("checkbox", { name: `Select all in ${region}` });
+  const uploadStatus = async () => {
+    const details = (await screen.findByText("Upload Status")).closest("details")!;
+    if (!details.open) fireEvent.click(details.querySelector("summary")!);
+    return within(details);
+  };
 
   it("opens the selected checkout's working file with its mapped server path and keeps the BB diff link", async () => {
     const { slot, chooseCheckout, readCheckout, readServer } = renderGitWorkspace();
@@ -194,6 +201,8 @@ describe("Project Workspace Git working files", () => {
 
       const menu = await openMenu("Unstaged", modified);
       fireEvent.click(menu.getByRole("menuitem", { name: "Open working file" }));
+      // Stays in Git workspace without switching to the Files tab
+      expect(screen.getByRole("button", { name: "Git" }).getAttribute("aria-pressed")).toBe("true");
       const dialog = within(await screen.findByRole("tabpanel", { name: modified }));
       expect(dialog.getByText("prod:/deploy/live/docs/modified.txt")).toBeTruthy();
       expect(dialog.getByRole("button", { name: "Differences" }).getAttribute("aria-pressed")).toBe("true");
@@ -214,7 +223,7 @@ describe("Project Workspace Git working files", () => {
     const { slot, chooseCheckout, readCheckout, gitDiff, uploadRequests } = renderGitWorkspace();
     try {
       await chooseCheckout();
-      expect(checkbox("Unstaged", deleted).disabled).toBe(true);
+      expect(checkbox("Unstaged", deleted).disabled).toBe(false);
       fireEvent.click(rowButton("Unstaged", deleted));
       expect((await screen.findByTestId("bb-diff")).textContent).toContain("-Deleted line");
       expect(gitDiff).toHaveBeenCalledWith(expect.objectContaining({
@@ -251,7 +260,7 @@ describe("Project Workspace Git working files", () => {
 
       const second = await requestReplacement();
       fireEvent.click(second.getByRole("button", { name: "Replace file" }));
-      expect(await uploadStatus().findByText("Done")).toBeTruthy();
+      expect(await (await uploadStatus()).findByText("Done")).toBeTruthy();
       expect(uploadRequests()).toEqual([{
         method: "POST", mount: "prod", path: "deploy/live/docs/modified.txt", offset: "0",
         createOnly: null, keepExisting: null, final: null, staging: expect.any(String),
@@ -284,7 +293,7 @@ describe("Project Workspace Git working files", () => {
       expect(uploadRequests()).toEqual([]);
 
       fireEvent.click(dialog.getByRole("button", { name: "Replace files" }));
-      const status = uploadStatus();
+      const status = await uploadStatus();
       await waitFor(() => expect(status.getAllByText("Done")).toHaveLength(3));
       expect(uploadRequests()).toEqual(expect.arrayContaining([
         {
@@ -306,6 +315,24 @@ describe("Project Workspace Git working files", () => {
     }
   });
 
+  it("selects an entire group and uploads its uploadable files via right-click", async () => {
+    const { slot, chooseCheckout, uploadRequests } = renderGitWorkspace({ probe: "missing" });
+    try {
+      await chooseCheckout();
+      fireEvent.click(groupCheckbox("Untracked"));
+      expect(checkbox("Untracked", untracked).checked).toBe(true);
+      expect(checkbox("Untracked", unmapped).checked).toBe(true);
+
+      const menu = await openMenu("Untracked", untracked);
+      fireEvent.click(menu.getByRole("menuitem", { name: "Upload 2 selected files to server" }));
+      const status = await uploadStatus();
+      await waitFor(() => expect(status.getAllByText("Done")).toHaveLength(2));
+      expect(uploadRequests()).toHaveLength(2);
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
   it.each(["large", "missing"] as const)(
     "probes an unmapped nested path when its parent listing is truncated (%s)",
     async (probe) => {
@@ -320,7 +347,7 @@ describe("Project Workspace Git working files", () => {
           expect(uploadRequests()).toEqual([]);
           fireEvent.click(dialog.getByRole("button", { name: "Replace file" }));
         }
-        expect(await uploadStatus().findByText("Done")).toBeTruthy();
+        expect(await (await uploadStatus()).findByText("Done")).toBeTruthy();
         expect(listServer).toHaveBeenCalledWith({ mount: "prod", path: fallbackParent });
         expect(readServer).toHaveBeenCalledWith({ mount: "prod", path: fallbackPath, maxBytes: 1 });
         expect(uploadRequests()).toEqual([expect.objectContaining({
@@ -352,7 +379,7 @@ describe("Project Workspace Git working files", () => {
       await chooseCheckout();
       const menu = await openMenu("Untracked", untracked);
       fireEvent.click(menu.getByRole("menuitem", { name: "Upload to server" }));
-      const status = uploadStatus();
+      const status = await uploadStatus();
       expect(await status.findByText("Server write denied")).toBeTruthy();
       expect(status.getByText("Failed")).toBeTruthy();
       expect(screen.getByRole("region", { name: "Untracked" })).toBeTruthy();
@@ -534,10 +561,11 @@ describe("Project Workspace checkout and repository selection", () => {
         settings_get: () => ({ sessionRememberSeconds: 600, enableTmux: false, confirmDelete: true }),
         mounts_connect: neverCalled, mounts_disconnect: neverCalled, mounts_test: neverCalled,
         fs_index: () => { throw new Error("unexpected fs_index"); },
+        fs_search: neverCalled,
       fs_list: listServer, fs_read: readServer, fs_write: neverCalled, fs_mkdir: neverCalled, fs_delete: neverCalled, fs_rename: neverCalled,
         terminal_open: neverCalled, terminal_write: neverCalled, terminal_resize: neverCalled, terminal_close: neverCalled,
         tmux_list: neverCalled, tmux_create: neverCalled, tmux_reconnect: neverCalled, tmux_delete: neverCalled,
-        project_index: () => { throw new Error("unexpected project_index"); }, project_watch_start: () => { throw new Error("unexpected project_watch_start"); }, project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
+        project_index: () => { throw new Error("unexpected project_index"); }, project_search: neverCalled, project_watch_start: () => { throw new Error("unexpected project_watch_start"); }, project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
       project_directory: ({ sourceId, repository, path }) => {
           const checkout = sourceId === source.id ? source : sourceId === otherSource.id ? otherSource : worktree;
           const root = repository ?? checkout.path;
@@ -578,6 +606,12 @@ describe("Project Workspace checkout and repository selection", () => {
   it("replaces a single-click preview and keeps double-clicked or edited files open", async () => {
     const { slot, switchTab } = renderWorkspace();
     try {
+      const tabs = within(screen.getByRole("navigation", { name: "Workspace sections" }));
+      const expectedIcons = { Threads: "MessageSquare", Files: "FolderOpen", Git: "GitBranch", "AI Usage": "ChartColumn" };
+      for (const [name, icon] of Object.entries(expectedIcons)) {
+        expect(tabs.getByRole("button", { name }).querySelector("[data-icon]")?.getAttribute("data-icon")).toBe(icon);
+      }
+
       await choose(git(), "Checkout", /Feature worktree/);
       await git().findByText("feature-branch");
       switchTab("Files");
@@ -1124,11 +1158,13 @@ describe("Project Workspace checkout and repository selection", () => {
 });
 
 describe("Workspace sidebar", () => {
-  it("lists all BB projects in the sidebar and opens the selected project", async () => {
+  it("hides backing projects in the sidebar and opens the selected project", async () => {
     const list = vi.fn(async () => [
       { id: "proj_main", name: "Main site" },
       { id: "proj_other", name: "Other site" },
       { id: "proj_personal", name: "Personal", kind: "personal" },
+      { id: "proj_space", name: "[Space] Example", kind: "standard" },
+      { id: "proj_env", name: "[Env] Example / Dev", kind: "standard" },
     ] as never);
     window.localStorage.setItem("project-workspace:workspace-tabs", JSON.stringify(["project/proj_personal/git"]));
     const slot = renderSlot({ component: app.navPanels[0]!.experimental_sidebar! }, { subPath: "project/proj_main" }, {
@@ -1139,10 +1175,12 @@ describe("Workspace sidebar", () => {
       const sidebar = within(screen.getByRole("navigation", { name: "Projects" }));
       await sidebar.findByRole("button", { name: "Personal" });
       expect(sidebar.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
-        "Personal", "Main site", "Other site",
+        "Main site", "Other site", "Personal",
       ]);
       expect(list).toHaveBeenCalledWith(expect.objectContaining({ includePersonal: true }));
       expect(sidebar.getByRole("button", { name: "Main site" }).getAttribute("aria-current")).toBe("page");
+      fireEvent.click(sidebar.getByRole("button", { name: "Main site" }));
+      expect(slot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "project/proj_main/threads" } });
       fireEvent.click(sidebar.getByRole("button", { name: "Other site" }));
       expect(slot.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "workspace", options: { subPath: "project/proj_other/threads" } });
       fireEvent.click(sidebar.getByRole("button", { name: "Personal" }));
@@ -1382,7 +1420,7 @@ describe("Workspace sidebar", () => {
     const slot = renderSlot<{ projectId: string }, typeof workspaceGitContract>({ component: StandaloneProjectGit }, { projectId: "proj_main" }, {
       experimental_rpcContract: workspaceGitContract,
       rpc: {
-        project_index: () => { throw new Error("unexpected project_index"); }, project_watch_start: () => { throw new Error("unexpected project_watch_start"); }, project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
+        project_index: () => { throw new Error("unexpected project_index"); }, project_search: neverCalled, project_watch_start: () => { throw new Error("unexpected project_watch_start"); }, project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
       project_directory: neverCalled,
         project_copy: neverCalled,
         git_snapshot: () => ({
@@ -1438,7 +1476,7 @@ describe("Workspace sidebar", () => {
     }, { subPath: "" }, {
       experimental_rpcContract: workspaceGitContract,
       rpc: {
-        project_index: () => { throw new Error("unexpected project_index"); }, project_watch_start: () => { throw new Error("unexpected project_watch_start"); }, project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
+        project_index: () => { throw new Error("unexpected project_index"); }, project_search: neverCalled, project_watch_start: () => { throw new Error("unexpected project_watch_start"); }, project_watch_stop: () => { throw new Error("unexpected project_watch_stop"); },
       project_directory: () => ({
           directory: "/checkout", entries: [{ name: "src", kind: "directory" }],
         }),
@@ -1511,6 +1549,7 @@ describe("Remote file editor", () => {
     mounts_disconnect: neverCalled,
     mounts_test: neverCalled,
     fs_index: () => { throw new Error("unexpected fs_index"); },
+    fs_search: neverCalled,
       fs_list: neverCalled,
     fs_read: () => ({
       path: options.path,

@@ -43,7 +43,7 @@ function copyTeam(team: AgentTeam): TeamDraft {
 
 function standardCoordinator(teamIds: string[]): OrchestratorDraft {
   return {
-    ...newRole("Delivery coordinator", "Match each request to the configured team's responsibilities. Give the team lead the goal, constraints and acceptance checks. Coordinate dependencies across teams, verify their reports, and summarize the outcome and unresolved blockers."),
+    ...newRole("Delivery orchestrator", "Match each request to the configured team's responsibilities. Give the team lead the goal, constraints and acceptance checks. Coordinate dependencies across teams, verify their reports, and summarize the outcome and unresolved blockers."),
     teamIds,
   };
 }
@@ -100,7 +100,7 @@ export function ProjectAgents({ projectId }: { projectId?: string }) {
       <div className="flex shrink-0 flex-wrap justify-between gap-2 border-b border-border p-2">
         <nav aria-label="Agent settings" className="flex flex-wrap gap-1">
           <Button size="sm" variant={tab === "teams" ? "secondary" : "ghost"} aria-pressed={tab === "teams"} onClick={() => setTab("teams")}>Teams</Button>
-          <Button size="sm" variant={tab === "orchestrators" ? "secondary" : "ghost"} aria-pressed={tab === "orchestrators"} onClick={() => setTab("orchestrators")}>Coordinators</Button>
+          <Button size="sm" variant={tab === "orchestrators" ? "secondary" : "ghost"} aria-pressed={tab === "orchestrators"} onClick={() => setTab("orchestrators")}>Orchestrators</Button>
         </nav>
         <Button size="sm" variant="ghost" onClick={() => navigate.experimental_toPluginManagement(ORCHESTRATOR_ID)}>
           Manage Orchestrator plugin
@@ -299,16 +299,16 @@ function MainOrchestrators({ projectId, scope, teams, onTeamsChange, onScope }: 
     <div className="min-h-0 flex-1 overflow-auto p-4">
       {error ? <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
         {error}<Button size="sm" variant="outline" onClick={reload}>Retry</Button>
-      </div> : visible === undefined ? <p className="text-sm text-muted-foreground">Loading coordinators...</p>
+      </div> : visible === undefined ? <p className="text-sm text-muted-foreground">Loading orchestrators...</p>
         : draft ? <MainOrchestratorEditor key={draft.id} projectId={projectId} initial={draft} initialScope={scope} template={template} teams={teams}
           existing={visible.some(({ id }) => id === draft.id)} onCancel={() => setDraft(undefined)} onTeamsChange={onTeamsChange}
           onChange={(target) => { reload(); setDraft(undefined); onScope(target); }} />
         : <div className="max-w-2xl space-y-3">
           <div className="flex flex-wrap gap-2">
-            <Button size="sm" onClick={() => { setTemplate(true); setDraft(standardCoordinator(defaultTeams(teams, scope))); }}>New coordinator</Button>
+            <Button size="sm" onClick={() => { setTemplate(true); setDraft(standardCoordinator(defaultTeams(teams, scope))); }}>New orchestrator</Button>
             <Button size="sm" variant="outline" onClick={() => { setTemplate(false); setDraft({ ...newRole(), teamIds: [] }); }}>Start blank</Button>
           </div>
-          {visible.length === 0 ? <p className="text-sm text-muted-foreground">No coordinators configured in this scope.</p> : null}
+          {visible.length === 0 ? <p className="text-sm text-muted-foreground">No orchestrators configured in this scope.</p> : null}
           {visible.map((orchestrator) => {
             const names = availableTeams(teams, scope).filter(({ id }) => orchestrator.teamIds.includes(id)).map(({ name }) => name);
             return <ProfileRow key={orchestrator.id} name={orchestrator.name} detail={names.length ? names.join(" · ") : "No available teams"}
@@ -399,12 +399,12 @@ function MainOrchestratorEditor({ projectId, initial, initialScope, template, te
     <form className="max-w-2xl space-y-4" onSubmit={(event) => void submit(event)}>
       {catalogError ? <p role="alert" className="text-sm text-destructive">{catalogError}</p> : null}
       <TargetScope projectId={projectId} scope={scope} editable={!existing} disabled={busy} onChange={changeScope} />
-      <RoleEditor role={draft} legend="Team coordinator" nameLabel="Name" projectId={executionProject} seed={seed}
+      <RoleEditor role={draft} legend="Orchestrator" nameLabel="Name" projectId={executionProject} seed={seed}
         defaultBadgeColor={defaultThreadBadgeColors.orchestrator} disabled={busy}
         onChange={(role) => setDraft((current) => ({ ...role, teamIds: current.teamIds }))} />
       <fieldset className="min-w-0 space-y-2 rounded-md border border-border p-3 text-sm" disabled={busy}>
         <legend className="px-1 font-medium">Available teams</legend>
-        {eligible.length === 0 ? <p className="text-muted-foreground">Create a standard team to give this coordinator its first assignment option.</p> : null}
+        {eligible.length === 0 ? <p className="text-muted-foreground">Create a standard team to give this orchestrator its first assignment option.</p> : null}
         {eligible.map(({ id, name, scope: teamScope }) => <label key={id} className="flex items-center gap-2">
           <input type="checkbox" checked={draft.teamIds.includes(id)} onChange={(event) => {
             const checked = event.currentTarget.checked;
@@ -421,11 +421,11 @@ function MainOrchestratorEditor({ projectId, initial, initialScope, template, te
       </fieldset>
       {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
       <div className="flex flex-wrap gap-2">
-        <Button type="submit" size="sm" disabled={busy || teamIds.length === 0}>Save coordinator</Button>
+        <Button type="submit" size="sm" disabled={busy || teamIds.length === 0}>Save orchestrator</Button>
         <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onCancel}>Cancel</Button>
         {existing ? <Button type="button" size="sm" variant={confirmDelete ? "destructive" : "ghost"} disabled={busy}
           onClick={() => { if (confirmDelete) void remove(); else setConfirmDelete(true); }}>
-          {confirmDelete ? "Confirm delete coordinator" : "Delete coordinator"}
+          {confirmDelete ? "Confirm delete orchestrator" : "Delete orchestrator"}
         </Button> : null}
       </div>
       {confirmDelete ? <p className="text-sm text-muted-foreground">Current team assignments can still report results. This profile will stop accepting new assignments.</p> : null}

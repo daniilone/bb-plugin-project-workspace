@@ -1,8 +1,16 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { useSdk } from "@get-bb/plugin-sdk/app";
+import { backingProjectIds, type WorkspaceHierarchy } from "../lib/workspace-hierarchy";
 import { errorMessage } from "./utils";
 
 export type WorkspaceProject = { id: string; name: string; kind: "standard" | "personal"; sourcePath?: string };
+
+export function visibleWorkspaceProjects(projects: WorkspaceProject[] | null, hierarchy: WorkspaceHierarchy) {
+  const hiddenIds = backingProjectIds(hierarchy);
+  return (projects ?? []).filter(({ id, name }) =>
+    !hiddenIds.has(id) && !name.startsWith("[Space] ") && !name.startsWith("[Env] "),
+  );
+}
 
 let revision = 0;
 const listeners = new Set<() => void>();

@@ -5,6 +5,7 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { treeSnapshotSchema } from "./lib/comparison-index-contract";
+import { fileSearchOptionsSchema, fileSearchResultSchema } from "./lib/file-search-contract";
 
 // -- SSH FS configs ----------------------------------------------------------
 //
@@ -292,6 +293,7 @@ export const rpcContract = defineRpcContract({
     }),
     output: z.object({ ok: z.boolean(), latencyMs: z.number().int().min(0) }),
   },
+  fs_search: { input: fileSearchOptionsSchema.extend({ mount: mountNameSchema }), output: fileSearchResultSchema },
   fs_index: { input: z.object({ mount: mountNameSchema, path: z.string().min(1).max(4096), excludes: z.array(z.string()).optional(), includes: z.array(z.string()).optional(), force: z.boolean().optional() }), output: treeSnapshotSchema },
   fs_list: {
     input: z.object({ mount: mountNameSchema, path: z.string().min(1).max(4096) }),

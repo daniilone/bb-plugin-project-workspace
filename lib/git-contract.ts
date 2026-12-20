@@ -2,6 +2,8 @@ import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { treeSnapshotSchema, localWatchSignalSchema } from "./comparison-index-contract";
 
+import { fileSearchOptionsSchema, fileSearchResultSchema } from "./file-search-contract";
+
 const id = z.string().min(1).max(256);
 const text = z.string().max(65536).refine((value) => !value.includes("\0"));
 const path = z.string().min(1).max(8192).refine((value) => !value.includes("\0"));
@@ -81,6 +83,15 @@ const action = z.discriminatedUnion("kind", [
     kind: z.enum(["stage", "unstage", "discard", "ours", "theirs"]),
     path, previousPath: path.nullable(),
   }),
+  z.object({
+    kind: z.enum(["stage-files", "unstage-files"]),
+    files: z.array(z.object({ path, previousPath: path.nullable() })).min(1),
+  }),
+  z.object({
+    kind: z.literal("commit-files"),
+    message: text,
+    files: z.array(z.object({ path, previousPath: path.nullable(), untracked: z.boolean() })).min(1),
+  }),
   z.object({ kind: z.literal("hunk"), path, side: z.enum(["working", "staged"]), index: z.number().int().nonnegative(), fingerprint: z.string() }),
   z.object({ kind: z.literal("command"), command: z.enum([
     "init", "stage-all", "unstage-all", "commit", "amend", "fetch", "pull", "pull-rebase", "push", "publish", "force-push",
@@ -123,6 +134,7 @@ const watchIdInput = z.object({ watchId: id });
 export const projectWatchSignals = { projectWatch: { payload: localWatchSignalSchema } };
 
 export const gitHostContract = defineRpcContract({
+  project_search: { input: fileSearchOptionsSchema.extend({ cwd: path }), output: fileSearchResultSchema },
   project_index: { input: indexInput.extend({ cwd: path }), output: treeSnapshotSchema },
   project_watch_start: { input: directoryPath.extend({ cwd: path, watchId: id.optional() }), output: watchIdInput },
   project_watch_stop: { input: watchIdInput.extend({ cwd: path }), output: z.object({ stopped: z.boolean() }) },
@@ -137,6 +149,7 @@ export const gitHostContract = defineRpcContract({
 });
 
 export const workspaceGitContract = defineRpcContract({
+  project_search: { input: destination.extend(fileSearchOptionsSchema.shape), output: fileSearchResultSchema },
   project_index: { input: destination.extend(indexInput.shape), output: treeSnapshotSchema },
   project_watch_start: { input: destination.extend({ ...directoryPath.shape, watchId: id.optional() }), output: watchIdInput },
   project_watch_stop: { input: destination.extend(watchIdInput.shape), output: z.object({ stopped: z.boolean() }) },

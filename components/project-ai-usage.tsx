@@ -18,7 +18,7 @@ const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD",
 const dayFormat = new Intl.DateTimeFormat("en-US", { day: "numeric", month: "short", timeZone: "UTC" });
 const monthFormat = new Intl.DateTimeFormat("en-US", { month: "short", year: "numeric", timeZone: "UTC" });
 const rangeDateFormat = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeZone: "UTC" });
-const noCoordinator = { id: null, name: "No coordinator" };
+const noCoordinator = { id: null, name: "No orchestrator" };
 const surface = "min-w-0 rounded-lg border border-border bg-card";
 const field = "w-full min-w-0 rounded-md border border-input bg-background px-2 py-1.5 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 const dateKey = (date: number) => new Date(date).toISOString().slice(0, 10);
@@ -124,7 +124,7 @@ export function ProjectAiUsagePage({ projectId }: { projectId: string }) {
           {data ? (
             <div className="grid gap-2 @lg:grid-cols-2 @3xl:grid-cols-4">
               <DimensionFilter label="Thread group" all="All groups" options={groupOptions} value={selectedGroup} onChange={setGroup} />
-              <DimensionFilter label="Coordinator" all="All coordinators" options={coordinatorOptions} value={selectedCoordinator} onChange={setCoordinator} />
+              <DimensionFilter label="Orchestrator" all="All orchestrators" options={coordinatorOptions} value={selectedCoordinator} onChange={setCoordinator} />
               <DimensionFilter label="Team" all="All teams" options={teamOptions} value={selectedTeam} onChange={setTeam} />
               <DimensionFilter label="Provider" all="All providers" options={providerOptions} value={selectedProvider} onChange={setProvider} />
             </div>
@@ -209,7 +209,7 @@ function UsageReport({ data, range, group, team, provider, coordinator, onGroup,
         <p className={surface + " p-4 text-sm text-muted-foreground"}>No token usage for the selected dates and filters.</p>}
       <div className="grid gap-3 @5xl:grid-cols-2">
         <UsageTable title="Providers and models" items={providers} total={totals.tokens} />
-        <UsageTable title="Coordinators" items={coordinators} total={totals.tokens} onSelect={(id) => onCoordinator((id ?? "-") === coordinator ? "" : id ?? "-")} />
+        <UsageTable title="Orchestrators" items={coordinators} total={totals.tokens} onSelect={(id) => onCoordinator((id ?? "-") === coordinator ? "" : id ?? "-")} />
       </div>
       <div className="grid gap-3 @5xl:grid-cols-2">
         <UsageTable title="Teams and members" items={teams} total={totals.tokens} />
@@ -217,7 +217,7 @@ function UsageReport({ data, range, group, team, provider, coordinator, onGroup,
       </div>
       <details className={surface + " px-4 py-3 text-xs text-muted-foreground"}>
         <summary className="cursor-pointer font-medium text-foreground">How usage is calculated</summary>
-        <p className="mt-2">The report includes recorded usage from archived and hidden BB threads. Coordinator totals include usage from their own threads and from delegated teams and members. Main threads use their current profile. New assignments keep the coordinator recorded at delegation, while older assignments use the available thread history.</p>
+        <p className="mt-2">The report includes recorded usage from archived and hidden BB threads. Orchestrator totals include usage from their own threads and from delegated teams and members. Main threads use their current profile. New assignments keep the orchestrator recorded at delegation, while older assignments use the available thread history.</p>
         {data.threadsWithoutUsage > 0 ? <p className="mt-2">Threads with no recorded usage: {number.format(data.threadsWithoutUsage)}.</p> : null}
         <p className="mt-2">Estimates use standard text API rates in USD and account for caching. Subscription fees, long-context surcharges, special modes, and paid tools are excluded.</p>
         <div className="mt-2 flex flex-wrap gap-3">

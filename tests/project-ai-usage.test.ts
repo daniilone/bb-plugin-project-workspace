@@ -1,7 +1,7 @@
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { expect, it, vi } from "vitest";
-import type { MainOrchestrator } from "../lib/agent-team-contract";
+import { ORCHESTRATOR_ID, type MainOrchestrator } from "../lib/agent-team-contract";
 import { registerProjectAiUsage } from "../lib/project-ai-usage";
 import { projectAiUsageRpc } from "../lib/project-ai-usage-contract";
 import { parseWorkspaceRoute, projectViewPath } from "../components/workspace-route";
@@ -12,7 +12,7 @@ it("reports project usage across event pages without double counting totals or i
   const end = Date.parse("2026-12-11");
   const root = makeThreadResponse({ id: "thr_root", projectId, providerId: "codex", sectionId: "section_review", createdAt: start });
   const child = makeThreadResponse({
-    id: "thr_child", projectId, providerId: "claude-code", parentThreadId: root.id, originPluginId: "orchestrator",
+    id: "thr_child", projectId, providerId: "claude-code", parentThreadId: root.id, originPluginId: ORCHESTRATOR_ID,
     archivedAt: end, createdAt: start,
   });
   const fork = makeThreadResponse({ id: "thr_fork", projectId, providerId: "codex", createdAt: end, originKind: "fork" });

@@ -8,6 +8,7 @@ import { gitCommandArgs } from "./lib/git-actions";
 import { gitHostContract, projectWatchSignals, type GitAction, type GitDetail, type GitDetailResult, type GitDiff, type GitFile, type GitSnapshot, type GitFileRevision, type GitTreeStatus } from "./lib/git-contract";
 import { copyProjectEntry, listProjectDirectory } from "./lib/project-fs";
 import { scanLocalTree } from "./lib/project-index";
+import { searchLocalFiles } from "./lib/local-search";
 import { splitGitPatch } from "./lib/git-patch";
 import { parseGitBlame, treeStatus } from "./lib/git-file";
 
@@ -262,13 +263,35 @@ async function gitAction(cwd: string, action: GitAction, signal: AbortSignal) {
     }
     return runGit(cwd, ["apply", "--cached", ...(action.side === "staged" ? ["--reverse"] : []), "--"], signal, split.header + hunk);
   }
-  const paths = gitPaths(action.path, action.previousPath);
-  // Limit literal path handling to commands fed file paths. Commands such as
-  // stash also build their own pathspecs internally.
   switch (action.kind) {
-    case "stage": return runGit(cwd, ["--literal-pathspecs", "add", "-A", "--", ...paths], signal);
-    case "unstage": return runGit(cwd, ["--literal-pathspecs", "reset", "--", ...paths], signal);
-    case "discard": return runGit(cwd, ["--literal-pathspecs", "restore", "--worktree", "--", ...paths], signal);
+    case "stage-files":
+    case "unstage-files": {
+      const paths = [...new Set(action.files.flatMap((file) => gitPaths(file.path, file.previousPath)))];
+      return runGit(
+        cwd,
+        action.kind === "stage-files"
+          ? ["--literal-pathspecs", "add", "-A", "--", ...paths]
+          : ["--literal-pathspecs", "reset", "--", ...paths],
+        signal,
+      );
+    }
+    case "commit-files": {
+      if (!action.message.trim()) throw new Error("Commit message is required.");
+      const paths = [...new Set(action.files.flatMap((file) => gitPaths(file.path, file.previousPath)))];
+      const untracked = [...new Set(action.files.filter((file) => file.untracked).map((file) => file.path))];
+      if (untracked.length > 0) {
+        const added = await runGit(cwd, ["--literal-pathspecs", "add", "-N", "--", ...untracked], signal);
+        if (added.code !== 0) return added;
+      }
+      const committed = await runGit(cwd, ["--literal-pathspecs", "commit", "--only", "-m", action.message, "--", ...paths], signal);
+      if (committed.code !== 0 && untracked.length > 0) {
+        await runGit(cwd, ["--literal-pathspecs", "reset", "--", ...untracked], signal).catch(() => {});
+      }
+      return committed;
+    }
+    case "stage": return runGit(cwd, ["--literal-pathspecs", "add", "-A", "--", ...gitPaths(action.path, action.previousPath)], signal);
+    case "unstage": return runGit(cwd, ["--literal-pathspecs", "reset", "--", ...gitPaths(action.path, action.previousPath)], signal);
+    case "discard": return runGit(cwd, ["--literal-pathspecs", "restore", "--worktree", "--", ...gitPaths(action.path, action.previousPath)], signal);
     case "ours":
     case "theirs": return runGit(cwd, ["--literal-pathspecs", "checkout", "--" + action.kind, "--", action.path], signal);
   }
@@ -296,6 +319,7 @@ export default experimental_defineHostEntry({
   dispose: async () => { await Promise.all([...watches.keys()].map(stopWatch)); },
   contract: gitHostContract,
   handlers: {
+    project_search: ({ cwd, ...input }, { signal }) => searchLocalFiles(cwd, input, signal),
     project_index: ({ cwd, path, excludes, includes }, { signal }) => scanLocalTree(cwd, path, { excludes, includes, signal }),
     async project_watch_start({ cwd, path, watchId: requestedId }, context) {
       path = path === "." ? "" : path;

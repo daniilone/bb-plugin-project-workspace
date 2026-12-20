@@ -36,7 +36,7 @@ use SSH FS, set up the connection and mappings in Project Workspace.
 ## 1. Add a config
 
 ```sh
-bb plugin config project-workspace set configs '[{"name":"prod","group":"SIT","host":"10.0.0.5","user":"deploy","root":"/srv/app"}]'
+bb plugin config bbflow-project-workspace set configs '[{"name":"prod","group":"SIT","host":"10.0.0.5","user":"deploy","root":"/srv/app"}]'
 ```
 
 `host` is the host only — the SSH username lives in its own `user` field.
@@ -57,7 +57,7 @@ secret setting. The config dialog saves or clears a password through a
 dedicated RPC, and the CLI does the same:
 
 ```sh
-bb plugin config project-workspace set secrets '{"prod":{"password":"…","passphrase":"…"}}'
+bb plugin config bbflow-project-workspace set secrets '{"prod":{"password":"…","passphrase":"…"}}'
 ```
 
 ## 3. Export and import configs

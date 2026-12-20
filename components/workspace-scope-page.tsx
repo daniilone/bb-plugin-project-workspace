@@ -9,13 +9,20 @@ import {
   type WorkspaceTabContext,
 } from "../lib/workspace-extensions";
 import {
+  TOGGLEABLE_BUILT_IN_TABS,
   environmentsForSpace,
+  isGlobalBuiltInTabEnabled,
   isGlobalPluginEnabled,
+  isSpaceBuiltInTabEnabled,
   isSpacePluginEnabled,
   projectIdsForEnvironment,
   projectIdsForSpace,
+  sortTabsByOrder,
+  tabOrderForScope,
   type HierarchyAction,
+  type ToggleableBuiltInTab,
   type WorkspaceHierarchy,
+  type WorkspaceTabOrderKey,
 } from "../lib/workspace-hierarchy";
 import { EmptyState, LoadingState } from "./empty-state";
 import { ProjectThreads } from "./project-threads";
@@ -27,15 +34,19 @@ import {
 } from "./workspace-plugin-tab";
 import type { WorkspaceProject } from "./workspace-projects";
 import {
+  builtInTabMeta,
   environmentPluginTabPath,
   environmentThreadsPath,
-  spacePluginsPath,
   spacePluginTabPath,
+  spaceSettingsPath,
   spaceThreadsPath,
   WORKSPACE_PATH,
+  workspaceViews,
+  type SpaceSettingsTab,
   type WorkspaceScopeRoute,
 } from "./workspace-route";
 import { PROJECT_PICKER_PATH, rememberSettingsScopeTarget } from "./workspace-state";
+import { WorkspaceTabOrderDialog, type SortableWorkspaceTab } from "./workspace-tab-order-dialog";
 
 export function WorkspaceScopePage({
   route,
@@ -53,6 +64,7 @@ export function WorkspaceScopePage({
   const navigate = useBbNavigate();
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [tabOrderDialogOpen, setTabOrderDialogOpen] = useState(false);
   const registeredTabs = useWorkspaceExtensionTabs(route.kind);
   const allExtensions = useWorkspaceExtensions();
   const registeredTabByKey = useMemo(
@@ -121,11 +133,39 @@ export function WorkspaceScopePage({
   const enabledPluginTabs = registeredTabs
     .filter((tab) => isPluginActiveHere(tab.pluginId))
     .map((tab) => tab.key);
+  const defaultScopeTabs: SortableWorkspaceTab[] = [
+    {
+      key: "threads",
+      title: workspaceViews.threads.title,
+      icon: workspaceViews.threads.icon,
+    },
+    ...enabledPluginTabs.flatMap((tabKey): SortableWorkspaceTab[] => {
+      const parsed = parseWorkspacePluginTabKey(tabKey);
+      if (!parsed) return [];
+      const registered = registeredTabByKey.get(tabKey);
+      return [{
+        key: tabKey as WorkspaceTabOrderKey,
+        title: registered?.title ?? parsed.tabId,
+        icon: registered?.icon,
+        badge: parsed.pluginId,
+      }];
+    }),
+    ...(route.kind === "space"
+      ? [{
+          key: "settings" as const,
+          title: "Settings",
+          icon: "Settings",
+        }]
+      : []),
+  ];
+  const savedTabOrder = tabOrderForScope(hierarchy, route.kind, scopeId);
+  const orderedScopeTabs = sortTabsByOrder(defaultScopeTabs, savedTabOrder);
   const activePluginTabKey = route.pluginTab
     ? formatWorkspacePluginTabKey(route.pluginTab.pluginId, route.pluginTab.tabId)
     : null;
-  const isPluginsView = route.kind === "space" && route.view === "plugins";
-  const isThreadsView = activePluginTabKey === null && !isPluginsView;
+  const isSettingsView = route.kind === "space" && route.view === "settings";
+  const activeSettingsTab: SpaceSettingsTab = route.settingsTab ?? "general";
+  const isThreadsView = activePluginTabKey === null && !isSettingsView;
   const threadsPath = route.kind === "space"
     ? spaceThreadsPath(space!.id)
     : environmentThreadsPath(environment!.id);
@@ -214,31 +254,52 @@ export function WorkspaceScopePage({
         </div>
         {syncError !== null && <p role="alert" className="mt-1 text-xs text-destructive">{syncError}</p>}
         <nav aria-label="Workspace sections" className="mt-1 flex items-center gap-1 overflow-x-auto p-1 @3xl:mt-2 @3xl:flex-wrap @3xl:p-0">
-          <Button
-            variant={isThreadsView ? "secondary" : "ghost"}
-            aria-pressed={isThreadsView}
-            size="sm"
-            className="h-9 shrink-0 px-2 text-xs @3xl:h-7 @3xl:px-3"
-            onClick={() => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: threadsPath })}
-          >
-            Threads
-          </Button>
-          {enabledPluginTabs.map((tabKey) => {
-            const parsed = parseWorkspacePluginTabKey(tabKey);
+          {orderedScopeTabs.map((tab) => {
+            if (tab.key === "threads") {
+              return (
+                <Button
+                  key={tab.key}
+                  variant={isThreadsView ? "secondary" : "ghost"}
+                  aria-pressed={isThreadsView}
+                  size="sm"
+                  className="h-9 shrink-0 gap-1.5 px-2 text-xs @3xl:h-7 @3xl:px-3"
+                  onClick={() => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: threadsPath })}
+                >
+                  <Icon name={workspaceViews.threads.icon} className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span>{workspaceViews.threads.title}</span>
+                </Button>
+              );
+            }
+            if (tab.key === "settings" && route.kind === "space") {
+              return (
+                <Button
+                  key={tab.key}
+                  variant={isSettingsView ? "secondary" : "ghost"}
+                  aria-pressed={isSettingsView}
+                  size="sm"
+                  className="h-9 shrink-0 gap-1.5 px-2 text-xs @3xl:h-7 @3xl:px-3"
+                  onClick={() => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: spaceSettingsPath(space!.id) })}
+                >
+                  <Icon name="Settings" className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span>Settings</span>
+                </Button>
+              );
+            }
+            const parsed = parseWorkspacePluginTabKey(tab.key);
             if (!parsed) return null;
-            const registered = registeredTabByKey.get(tabKey);
-            const active = activePluginTabKey === tabKey;
+            const registered = registeredTabByKey.get(tab.key);
+            const active = activePluginTabKey === tab.key;
             const targetPath = route.kind === "space"
               ? spacePluginTabPath(scopeId, parsed.pluginId, parsed.tabId)
               : environmentPluginTabPath(scopeId, parsed.pluginId, parsed.tabId);
             return (
               <Button
-                key={tabKey}
+                key={tab.key}
                 variant={active ? "secondary" : "ghost"}
                 aria-pressed={active}
                 size="sm"
                 className="h-9 shrink-0 gap-1.5 px-2 text-xs @3xl:h-7 @3xl:px-3"
-                title={registered ? `${registered.title} (${parsed.pluginId})` : `${tabKey} (unavailable)`}
+                title={registered ? `${registered.title} (${parsed.pluginId})` : `${tab.key} (unavailable)`}
                 onClick={(event) => {
                   event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
                   navigate.toPluginPanel(WORKSPACE_PATH, { subPath: targetPath });
@@ -249,25 +310,27 @@ export function WorkspaceScopePage({
               </Button>
             );
           })}
-          {route.kind === "space" ? (
-            <Button
-              variant={isPluginsView ? "secondary" : "ghost"}
-              aria-pressed={isPluginsView}
-              size="sm"
-              className="h-9 shrink-0 px-2 text-xs @3xl:h-7 @3xl:px-3"
-              onClick={() => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: spacePluginsPath(space!.id) })}
-            >
-              Plugins
-            </Button>
-          ) : null}
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label="Sort tabs"
+            title="Sort tabs"
+            className="h-9 w-9 shrink-0 p-0 text-muted-foreground hover:text-foreground @3xl:h-7 @3xl:w-7"
+            onClick={() => setTabOrderDialogOpen(true)}
+          >
+            <Icon name="Settings" className="size-3.5 shrink-0" aria-hidden="true" />
+          </Button>
         </nav>
       </header>
-      {isPluginsView ? (
-        <SpacePluginsPanel
+      {isSettingsView ? (
+        <SpaceSettingsPanel
           spaceId={space!.id}
           spaceName={space!.name}
+          activeTab={activeSettingsTab}
           hierarchy={hierarchy}
           extensions={allExtensions}
+          onSelectTab={(tab) => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: spaceSettingsPath(space!.id, tab) })}
           onMutate={onMutate}
           onOpenSettings={() => {
             rememberSettingsScopeTarget({ kind: "space", id: space!.id });
@@ -285,9 +348,9 @@ export function WorkspaceScopePage({
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: spacePluginsPath(space!.id) })}
+                onClick={() => navigate.toPluginPanel(WORKSPACE_PATH, { subPath: spaceSettingsPath(space!.id, "plugins") })}
               >
-                Open workspace plugins
+                Open workspace settings
               </Button>
             )}
           />
@@ -302,20 +365,203 @@ export function WorkspaceScopePage({
           routeBase={routeBase}
         />
       )}
+      {tabOrderDialogOpen ? (
+        <WorkspaceTabOrderDialog
+          scopeKind={route.kind}
+          scopeName={scopeName}
+          tabs={orderedScopeTabs}
+          defaultOrder={defaultScopeTabs.map((tab) => tab.key)}
+          hasCustomOrder={savedTabOrder.length > 0}
+          onSave={async (tabOrder) => {
+            await onMutate({
+              action: "set_scope_tab_order",
+              scopeKind: route.kind,
+              scopeId,
+              tabOrder,
+            });
+          }}
+          onClose={() => setTabOrderDialogOpen(false)}
+        />
+      ) : null}
     </main>
   );
 }
 
-function SpacePluginsPanel({
+function SpaceSettingsPanel({
   spaceId,
   spaceName,
+  activeTab,
+  hierarchy,
+  extensions,
+  onSelectTab,
+  onMutate,
+  onOpenSettings,
+}: {
+  spaceId: string;
+  spaceName: string;
+  activeTab: SpaceSettingsTab;
+  hierarchy: WorkspaceHierarchy;
+  extensions: ReturnType<typeof useWorkspaceExtensions>;
+  onSelectTab: (tab: SpaceSettingsTab) => void;
+  onMutate: (action: HierarchyAction) => Promise<unknown>;
+  onOpenSettings: () => void;
+}) {
+  return (
+    <div className="min-h-0 flex-1 overflow-auto p-4 md:p-6">
+      <div className="mx-auto max-w-2xl space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold">Settings for {spaceName}</h2>
+            <p className="text-xs text-muted-foreground">
+              Changes here apply to this entire workspace, including its environments and projects.
+            </p>
+          </div>
+          <Button type="button" variant="outline" size="sm" onClick={onOpenSettings}>
+            Global plugin settings
+          </Button>
+        </div>
+
+        <div role="tablist" aria-label="Workspace settings tabs" className="flex items-center gap-1 border-b border-border pb-2">
+          <Button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "general"}
+            variant={activeTab === "general" ? "secondary" : "ghost"}
+            size="sm"
+            className="h-8 gap-1.5 px-3 text-xs"
+            onClick={() => onSelectTab("general")}
+          >
+            <Icon name="Settings" className="size-3.5 shrink-0" aria-hidden="true" />
+            <span>General</span>
+          </Button>
+          <Button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "plugins"}
+            variant={activeTab === "plugins" ? "secondary" : "ghost"}
+            size="sm"
+            className="h-8 gap-1.5 px-3 text-xs"
+            onClick={() => onSelectTab("plugins")}
+          >
+            <Icon name="Blocks" className="size-3.5 shrink-0" aria-hidden="true" />
+            <span>Plugins</span>
+          </Button>
+        </div>
+
+        {activeTab === "general" ? (
+          <SpaceGeneralSettingsTab
+            spaceId={spaceId}
+            hierarchy={hierarchy}
+            onMutate={onMutate}
+          />
+        ) : (
+          <SpacePluginsSettingsTab
+            spaceId={spaceId}
+            hierarchy={hierarchy}
+            extensions={extensions}
+            onMutate={onMutate}
+            onOpenSettings={onOpenSettings}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
+function SpaceGeneralSettingsTab({
+  spaceId,
+  hierarchy,
+  onMutate,
+}: {
+  spaceId: string;
+  hierarchy: WorkspaceHierarchy;
+  onMutate: (action: HierarchyAction) => Promise<unknown>;
+}) {
+  const [savingTab, setSavingTab] = useState<ToggleableBuiltInTab | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const toggleTab = async (tab: ToggleableBuiltInTab, nextEnabled: boolean) => {
+    setSavingTab(tab);
+    setError(null);
+    try {
+      await onMutate({
+        action: "set_space_builtin_tab_enabled",
+        spaceId,
+        tab,
+        enabled: nextEnabled,
+      });
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setSavingTab(null);
+    }
+  };
+
+  return (
+    <div role="tabpanel" className="space-y-4">
+      <div>
+        <h3 className="text-sm font-medium">Built-in project tabs</h3>
+        <p className="text-xs text-muted-foreground">
+          Turn off built-in tabs you do not need for projects in this workspace. Threads is always enabled.
+        </p>
+      </div>
+
+      {error !== null && <p role="alert" className="text-xs text-destructive">{error}</p>}
+
+      <div className="space-y-2">
+        {TOGGLEABLE_BUILT_IN_TABS.map((tab) => {
+          const meta = builtInTabMeta[tab];
+          const globallyEnabled = isGlobalBuiltInTabEnabled(hierarchy, tab);
+          const enabled = isSpaceBuiltInTabEnabled(hierarchy, spaceId, tab);
+          const busy = savingTab === tab;
+          return (
+            <label
+              key={tab}
+              className={
+                globallyEnabled
+                  ? "flex cursor-pointer items-start gap-3 rounded-lg border border-border bg-card p-3.5 text-sm hover:bg-accent/40"
+                  : "flex cursor-not-allowed items-start gap-3 rounded-lg border border-border/70 bg-muted/30 p-3.5 text-sm opacity-75"
+              }
+            >
+              <Checkbox
+                checked={enabled}
+                disabled={!globallyEnabled || savingTab !== null}
+                onCheckedChange={() => void toggleTab(tab, !enabled)}
+                className="mt-0.5"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2 font-medium">
+                  <Icon name={meta.icon} className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  <span className="truncate">{meta.title}</span>
+                  {!globallyEnabled ? (
+                    <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground">
+                      Disabled globally
+                    </span>
+                  ) : null}
+                  {busy ? <span className="text-[11px] font-normal text-muted-foreground">Saving…</span> : null}
+                </div>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  {globallyEnabled
+                    ? meta.description
+                    : `${meta.description} Enable it in global plugin settings to turn it on here.`}
+                </p>
+              </div>
+            </label>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function SpacePluginsSettingsTab({
+  spaceId,
   hierarchy,
   extensions,
   onMutate,
   onOpenSettings,
 }: {
   spaceId: string;
-  spaceName: string;
   hierarchy: WorkspaceHierarchy;
   extensions: ReturnType<typeof useWorkspaceExtensions>;
   onMutate: (action: HierarchyAction) => Promise<unknown>;
@@ -349,77 +595,70 @@ function SpacePluginsPanel({
   };
 
   return (
-    <div className="min-h-0 flex-1 overflow-auto p-4 md:p-6">
-      <div className="mx-auto max-w-2xl space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div>
-            <h2 className="text-base font-semibold">Plugins in {spaceName}</h2>
-            <p className="text-xs text-muted-foreground">
-              Only plugins enabled globally in Project Workspace appear here. You can disable any of them for this workspace individually.
-            </p>
-          </div>
-          <Button type="button" variant="outline" size="sm" onClick={onOpenSettings}>
-            Workspace settings
-          </Button>
-        </div>
-
-        {error !== null && <p role="alert" className="text-xs text-destructive">{error}</p>}
-
-        {globallyEnabledPluginIds.length === 0 ? (
-          <EmptyState
-            icon="Blocks"
-            title="No plugins enabled"
-            description="Enable plugins globally in Project Workspace settings to make them available across workspaces."
-            action={(
-              <Button type="button" variant="outline" size="sm" onClick={onOpenSettings}>
-                Open Project Workspace settings
-              </Button>
-            )}
-          />
-        ) : (
-          <div className="space-y-2">
-            {globallyEnabledPluginIds.map((pluginId) => {
-              const ext = extensionByPluginId.get(pluginId);
-              const enabled = isSpacePluginEnabled(hierarchy, spaceId, pluginId);
-              const busy = savingPluginId === pluginId;
-              const spaceTabs = ext?.tabs.filter((tab) => tab.scopes.includes("space")) ?? [];
-              return (
-                <label
-                  key={pluginId}
-                  className="flex cursor-pointer items-start gap-3 rounded-lg border border-border bg-card p-3.5 text-sm hover:bg-accent/40"
-                >
-                  <Checkbox
-                    checked={enabled}
-                    disabled={savingPluginId !== null}
-                    onCheckedChange={() => void toggle(pluginId, !enabled)}
-                    className="mt-0.5"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 font-medium">
-                      <span className="truncate">{ext?.name ?? pluginId}</span>
-                      {ext && ext.name !== pluginId ? (
-                        <span className="font-mono text-[11px] font-normal text-muted-foreground">{pluginId}</span>
-                      ) : null}
-                      {!ext ? (
-                        <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground">Not loaded</span>
-                      ) : null}
-                      {busy ? <span className="text-[11px] font-normal text-muted-foreground">Saving…</span> : null}
-                    </div>
-                    {ext?.description ? (
-                      <p className="mt-0.5 text-xs text-muted-foreground">{ext.description}</p>
-                    ) : null}
-                    {spaceTabs.length > 0 ? (
-                      <p className="mt-1 text-[11px] text-muted-foreground">
-                        Tabs: {spaceTabs.map((t) => t.title).join(", ")}
-                      </p>
-                    ) : null}
-                  </div>
-                </label>
-              );
-            })}
-          </div>
-        )}
+    <div role="tabpanel" className="space-y-4">
+      <div>
+        <h3 className="text-sm font-medium">External plugins</h3>
+        <p className="text-xs text-muted-foreground">
+          Only plugins enabled globally in Project Workspace appear here. You can disable any of them for this workspace individually.
+        </p>
       </div>
+
+      {error !== null && <p role="alert" className="text-xs text-destructive">{error}</p>}
+
+      {globallyEnabledPluginIds.length === 0 ? (
+        <EmptyState
+          icon="Blocks"
+          title="No plugins enabled"
+          description="Enable plugins globally in Project Workspace settings to make them available across workspaces."
+          action={(
+            <Button type="button" variant="outline" size="sm" onClick={onOpenSettings}>
+              Open Project Workspace settings
+            </Button>
+          )}
+        />
+      ) : (
+        <div className="space-y-2">
+          {globallyEnabledPluginIds.map((pluginId) => {
+            const ext = extensionByPluginId.get(pluginId);
+            const enabled = isSpacePluginEnabled(hierarchy, spaceId, pluginId);
+            const busy = savingPluginId === pluginId;
+            const spaceTabs = ext?.tabs.filter((tab) => tab.scopes.includes("space")) ?? [];
+            return (
+              <label
+                key={pluginId}
+                className="flex cursor-pointer items-start gap-3 rounded-lg border border-border bg-card p-3.5 text-sm hover:bg-accent/40"
+              >
+                <Checkbox
+                  checked={enabled}
+                  disabled={savingPluginId !== null}
+                  onCheckedChange={() => void toggle(pluginId, !enabled)}
+                  className="mt-0.5"
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 font-medium">
+                    <span className="truncate">{ext?.name ?? pluginId}</span>
+                    {ext && ext.name !== pluginId ? (
+                      <span className="font-mono text-[11px] font-normal text-muted-foreground">{pluginId}</span>
+                    ) : null}
+                    {!ext ? (
+                      <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground">Not loaded</span>
+                    ) : null}
+                    {busy ? <span className="text-[11px] font-normal text-muted-foreground">Saving…</span> : null}
+                  </div>
+                  {ext?.description ? (
+                    <p className="mt-0.5 text-xs text-muted-foreground">{ext.description}</p>
+                  ) : null}
+                  {spaceTabs.length > 0 ? (
+                    <p className="mt-1 text-[11px] text-muted-foreground">
+                      Tabs: {spaceTabs.map((t) => t.title).join(", ")}
+                    </p>
+                  ) : null}
+                </div>
+              </label>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

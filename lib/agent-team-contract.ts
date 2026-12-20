@@ -2,8 +2,8 @@ import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 // Wire contract for the standalone Orchestrator plugin.
-export const ORCHESTRATOR_ID = "orchestrator";
-export const ORCHESTRATOR_UNAVAILABLE = "Install and enable Orchestrator to select a team or coordinator.";
+export const ORCHESTRATOR_ID = "bbflow-orchestrator";
+export const ORCHESTRATOR_UNAVAILABLE = "Install and enable Orchestrator to select a team or orchestrator.";
 
 const bbId = z.string().regex(/^[a-zA-Z0-9_-]+$/).max(128);
 export const defaultThreadBadgeColors = {

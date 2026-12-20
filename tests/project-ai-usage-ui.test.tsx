@@ -30,14 +30,14 @@ it("filters the chart and breakdowns by thread group and requests the selected d
     await screen.findByRole("table", { name: "Thread groups" });
     fireEvent.click(screen.getByRole("button", { name: "All time" }));
     const groups = await screen.findByRole("table", { name: "Thread groups" });
-    const coordinators = screen.getByRole("table", { name: "Coordinators" });
+    const coordinators = screen.getByRole("table", { name: "Orchestrators" });
     const filters = screen.getAllByRole("combobox");
-    expect(filters.indexOf(screen.getByRole("combobox", { name: "Coordinator" })))
+    expect(filters.indexOf(screen.getByRole("combobox", { name: "Orchestrator" })))
       .toBeLessThan(filters.indexOf(screen.getByRole("combobox", { name: "Team" })));
     expect(screen.getAllByRole("table").map((table) => table.getAttribute("aria-label")))
-      .toEqual(["Providers and models", "Coordinators", "Teams and members", "Thread groups"]);
+      .toEqual(["Providers and models", "Orchestrators", "Teams and members", "Thread groups"]);
     fireEvent.click(within(coordinators).getByRole("button", { name: "Release coordinator" }));
-    const coordinator = screen.getByRole("combobox", { name: "Coordinator" });
+    const coordinator = screen.getByRole("combobox", { name: "Orchestrator" });
     expect(coordinator).toHaveProperty("value", "coordinator");
     expect(screen.getByText("Total tokens").nextElementSibling?.textContent).toBe("100");
     expect(screen.getByRole("button", { name: "Dec 10 · 100 tokens" })).toBeTruthy();

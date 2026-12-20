@@ -148,6 +148,7 @@ export function RemoteBrowser({
   projectId,
   onProjectTool,
   onOpenEditor,
+  onFindInFiles,
   isEditorOpen,
   refreshVersion,
 }: {
@@ -175,6 +176,7 @@ export function RemoteBrowser({
   onSetComparisonExcluded?: (paths: string[], excluded: boolean) => void;
   projectId?: string;
   isEditorOpen?: (mount: string, path: string) => boolean;
+  onFindInFiles?: (relativeDir: string) => void;
   onOpenEditor?: (target: { mount: string; path: string; name: string; preview: boolean }) => void;
   onProjectTool?: (target: { kind: "terminal"; mount: string; path: string; name: string }) => void;
   refreshVersion?: number;
@@ -775,6 +777,9 @@ export function RemoteBrowser({
     }
 
     const actions: FileAction[] = [];
+    if (onFindInFiles && (target === null || target.entry.kind === "dir")) {
+      actions.push({ label: "Find in files…", run: () => onFindInFiles(target === null ? directory : target.path) });
+    }
     const paths: FileAction[] = [];
     if (target) {
       if (target.entry.kind !== "dir" && target.entry.kind !== "other") {

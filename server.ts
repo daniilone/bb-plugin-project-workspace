@@ -43,6 +43,7 @@ import {
 } from "./lib/connection-file";
 import { contentDisposition, createFolderZip, downloadName } from "./lib/download";
 import { RemoteIndexCache, scanRemoteTree } from "./lib/remote-index";
+import { searchRemoteFiles } from "./lib/remote-search";
 import { isBinaryBuffer, resolveRemote } from "./lib/paths";
 import { isTmuxMissing, isTmuxSessionGone, parseTmuxList, shellQuote, tmuxSessionNameForHost, TMUX_MISSING_MESSAGE } from "./lib/tmux";
 import { connectProbeReady, createConnectProbe, removeConnectProbe, runTmux, type ConnectProbe } from "./lib/tmux-server";
@@ -831,6 +832,11 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
         await manager.disconnect(probeName);
       }
     },
+    fs_search: async ({ mount, ...input }, { experimental_signal: signal }) => {
+      await guardPaths(mount, [input.path || "."]);
+      return withMount(mount, (session, root) =>
+        searchRemoteFiles(session, root, resolveRemote(root, input.path || "."), input, signal), { retry: "read" });
+    },
     fs_index: async ({ mount, path, excludes, includes, force }, { experimental_signal: signal }) => {
       await guardPaths(mount, [path]);
       return indexCache.get(mount, path, { excludes, includes, force, signal }, () => withMount(mount, async (session, root) => {
@@ -984,7 +990,7 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
               exitCode: 0,
               stdout:
                 "No SSH connection configs. Add one with\n" +
-                "  bb plugin config project-workspace set configs '[{\"name\":\"myhost\",\"host\":\"10.0.0.5\",\"user\":\"deploy\",\"root\":\"/\"}]'",
+                "  bb plugin config bbflow-project-workspace set configs '[{\"name\":\"myhost\",\"host\":\"10.0.0.5\",\"user\":\"deploy\",\"root\":\"/\"}]'",
             };
           }
           const lines = configs.map((config) => {
