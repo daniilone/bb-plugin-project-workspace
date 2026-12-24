@@ -8,6 +8,8 @@ import type { FolderMapping } from "../contract";
 import { isExcluded, type ComparisonStatus, type ReadRemoteFolder, type VisibleComparisonEntry } from "./compare-files";
 import { ComparisonDot } from "./comparison-dot";
 import { FileActionsDropdown, FileMenuItems } from "./file-menu";
+import { gitStatusColors, gitStatusLabels, useProjectGitTree } from "./git-file-data";
+import type { GitDestination } from "../lib/git-contract";
 import { FileTypeIcon, LocalFileTypeIcon } from "./file-type-icon";
 import { focusFileTree, navigateFileTree } from "./file-tree-keyboard";
 import { fileRowSurface, fileRowTint, fileTreeColumns, fileTreeRowStyle, fileTreeSlot } from "./file-tree-layout";
@@ -32,10 +34,11 @@ function remoteMissing(error: unknown): boolean {
 }
 
 export function HybridBrowser({
-  localRoot, mapping, readRemote, refreshVersion, treeRef, localActions, remoteActions,
+  localRoot, gitDestination, mapping, readRemote, refreshVersion, treeRef, localActions, remoteActions,
   localStatuses, remoteStatuses, onLocalEntries, onRemoteEntries, onOpen, onCheck,
 }: {
   localRoot: LocalFolderHandle | null;
+  gitDestination?: GitDestination;
   mapping: FolderMapping;
   readRemote?: ReadRemoteFolder;
   refreshVersion: number;
@@ -54,6 +57,7 @@ export function HybridBrowser({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [reload, setReload] = useState(0);
   const [query, setQuery] = useState("");
+  const gitInfo = useProjectGitTree(localRoot === null ? undefined : gitDestination, refreshVersion + reload);
   const [selection, setSelection] = useState<string[]>([]);
   const [context, setContext] = useState<string>();
   const anchor = useRef<string | undefined>(undefined);
@@ -255,6 +259,7 @@ export function HybridBrowser({
                 : row.local && !row.remote && readRemote && row.complete ? "local"
                 : !row.local && row.complete ? "server" : undefined;
               const open = expanded.has(row.path);
+              const git = row.local === undefined ? undefined : gitInfo(row.local.path);
               return <li key={row.path} data-hybrid-key={row.path} data-tree-path={row.path} data-selected={checked || undefined} data-presence={row.local ? row.remote ? "both" : "local" : "server"}
                 title={tint === "local" ? "Local only" : tint === "server" ? "Server only" : undefined}
                 className={cn("flex min-h-[22px] items-center gap-1 pr-1 text-xs pointer-coarse:min-h-10",
@@ -274,11 +279,12 @@ export function HybridBrowser({
                   <Icon name="ChevronRight" className={cn("size-3.5", open && "rotate-90")} />
                 </button> : <span aria-hidden="true" className={fileTreeSlot} />}
                 <div className="flex min-w-0 max-w-full items-center gap-1">
-                  <button type="button" data-select-row aria-label={row.name} className="flex min-w-0 max-w-full items-center gap-2 text-left"
+                  <button type="button" data-select-row aria-label={row.name} data-git-status={git}
+                    title={git === undefined || git === "ignored" ? undefined : `Git: ${gitStatusLabels[git]}`} className="flex min-w-0 max-w-full items-center gap-2 text-left"
                     onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); activate(row); } }}>
                     {row.local?.entry.kind === "file" && !row.folder ? <LocalFileTypeIcon file={row.local.entry.handle} /> :
                       <FileTypeIcon kind={row.folder ? "dir" : row.remote?.entry.kind ?? "file"} name={row.name} />}
-                    <span className="truncate">{row.name}</span>
+                    <span className={cn("truncate", git && gitStatusColors[git])}>{row.name}</span>
                   </button>
                   {status && <span onClick={(event) => event.stopPropagation()}>
                     <ComparisonDot name={row.name} status={status} onCheck={() => {

@@ -79,6 +79,7 @@ const diff = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("compare"), base: objectId, committedOnly: z.boolean(), path, previousPath: path.nullable(), ignoreWhitespace: z.boolean() }),
 ]);
 const action = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("set-ignore"), path, directory: z.boolean(), ignored: z.boolean() }),
   z.object({
     kind: z.enum(["stage", "unstage", "discard", "ours", "theirs"]),
     path, previousPath: path.nullable(),

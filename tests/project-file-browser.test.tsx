@@ -72,7 +72,7 @@ it("uses the project selection for context actions, confirmed folder transfers, 
         };
       },
       project_copy: copy,
-      git_tree: () => [],
+      git_tree: () => [{ path: ".config", status: "ignored" }, { path: "b.txt", status: "untracked" }],
       git_snapshot: () => ({
         initialized: true, branch: "main", head: null, upstream: null, ahead: 0, behind: 0, operation: null, remotes: [],
         fileCount: 4, files: ["aa.txt", "b.txt", "c.txt", "outside.txt"].map((path) => ({
@@ -92,7 +92,12 @@ it("uses the project selection for context actions, confirmed folder transfers, 
     const browser = within(screen.getByRole("region", { name: "Local files" }));
     expect(await browser.findByRole("button", { name: ".gitignore" })).toBeTruthy();
     fireEvent.click(browser.getByRole("button", { name: "Expand .config" }));
-    expect(await browser.findByRole("button", { name: ".settings" })).toBeTruthy();
+    expect((await browser.findByRole("button", { name: ".config" })).getAttribute("data-git-status")).toBe("ignored");
+    await waitFor(() => {
+      const ignoredFile = browser.getByRole("button", { name: ".settings" });
+      expect(ignoredFile.hasAttribute("title")).toBe(false);
+      expect(within(ignoredFile).getByText(".settings").classList.contains("text-orange-800")).toBe(true);
+    });
     fireEvent.click(browser.getByRole("button", { name: "Collapse .config" }));
     const create = async (label: string, name: string) => {
       fireEvent.click(await browser.findByRole("button", { name: label }));
@@ -185,6 +190,16 @@ it("uses the project selection for context actions, confirmed folder transfers, 
     await waitFor(() => expect(gitAction).toHaveBeenCalledTimes(3));
     expect(gitAction).toHaveBeenCalledWith({ ...gitDestination, action: { kind: "stage", path: "b.txt", previousPath: null } });
 
+    fireEvent.click((await submenu(await context(".config"), "Git")).getByRole("menuitem", { name: "Remove from .gitignore" }));
+    await waitFor(() => expect(gitAction).toHaveBeenCalledWith({
+      ...gitDestination, action: { kind: "set-ignore", path: ".config", directory: true, ignored: false },
+    }));
+    fireEvent.click((await submenu(await context("b.txt"), "Git")).getByRole("menuitem", { name: "Add to .gitignore" }));
+    await waitFor(() => expect(gitAction).toHaveBeenCalledWith({
+      ...gitDestination, action: { kind: "set-ignore", path: "b.txt", directory: false, ignored: true },
+    }));
+    fireEvent.click(browser.getByRole("button", { name: "aa.txt" }));
+    fireEvent.click(browser.getByRole("button", { name: "c.txt" }), { shiftKey: true });
     fireEvent.click((await submenu(await context("b.txt"), "Deployment")).getByRole("menuitem", { name: "Exclude from comparison" }));
     expect(track).toHaveBeenCalledWith(["aa.txt", "b.txt", "c.txt"], true);
     fireEvent.click((await submenu(await context("b.txt"), "Deployment")).getByRole("menuitem", { name: "Upload to server" }));

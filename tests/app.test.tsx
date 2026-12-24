@@ -502,7 +502,10 @@ describe("Project Workspace checkout and repository selection", () => {
       branches[branchKey(destination)] = action.value;
       return { exitCode: 0, output: "" };
     });
-    const tree = vi.fn((_destination: GitDestination) => [{ path: file, status: "modified" as const }]);
+    const tree = vi.fn((_destination: GitDestination) => [
+      { path: file, status: "modified" as const },
+      ...(hybrid ? [{ path: "worktree-only.txt", status: "ignored" as const }] : []),
+    ]);
     const listServer = vi.fn(({ path }: { mount: string; path: string }) => ({
       path, truncated: false,
       entries: hybrid && path === "deploy" ? [{ name: "src", kind: "dir" as const, size: 0, mtimeMs: null, mode: null }]
@@ -667,6 +670,8 @@ describe("Project Workspace checkout and repository selection", () => {
       const localOnly = await hybrid.findByRole("button", { name: "worktree-only.txt" });
       const localOnlyRow = localOnly.closest("li");
       expect(localOnlyRow?.dataset.presence).toBe("local");
+      await waitFor(() => expect(localOnly.getAttribute("data-git-status")).toBe("ignored"));
+      expect(within(localOnly).getByText("worktree-only.txt").classList.contains("text-orange-800")).toBe(true);
       fireEvent.click(localOnly);
       expect(localOnlyRow?.style.getPropertyValue("--file-row-hover-stripes")).toContain("repeating-linear-gradient(135deg,");
       expect(localOnlyRow?.style.getPropertyValue("--file-row-hover-stripes")).toContain("0 5px");

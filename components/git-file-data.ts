@@ -10,7 +10,7 @@ export const gitStatusLabels: Record<GitTreeStatus, string> = {
 };
 
 export const gitStatusColors: Record<GitTreeStatus, string> = {
-  ignored: "text-muted-foreground",
+  ignored: "text-orange-800 dark:text-orange-300",
   untracked: "text-emerald-700 dark:text-emerald-400",
   staged: "text-teal-700 dark:text-teal-400",
   added: "text-emerald-700 dark:text-emerald-400",

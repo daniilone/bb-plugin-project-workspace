@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
@@ -98,6 +98,38 @@ describe("Git on the checkout host", () => {
     expect(gitLineChanges("first\nlast\n", "first\n", [])?.changes[0]).toMatchObject({ kind: "deleted", start: 2 });
     expect(await harness.experimental_call("fileRevision", { cwd, path: "new/file.txt" })).toMatchObject({ kind: "text", baseline: null });
     expect(await harness.experimental_call("fileRevision", { cwd, path: "cache/output" })).toEqual({ kind: "ignored" });
+  });
+
+  it("changes ignore rules for individual files and folders without widening their scope", async () => {
+    await init();
+    await mkdir(join(cwd, "nested space"));
+    await mkdir(join(cwd, "nested space/cache"));
+    await write("nested space/keep[1].log", "one");
+    await write("nested space/keep1.log", "two");
+    await write("nested space/cache/output", "three");
+    const toggle = (path: string, directory: boolean, ignored: boolean) => action({ kind: "set-ignore", path, directory, ignored });
+    const check = async (path: string) => gitTreeIndex(await harness.experimental_call("tree", { cwd }))(path);
+
+    expect(await toggle("nested space/keep[1].log", false, true)).toMatchObject({ exitCode: 0 });
+    expect(await check("nested space/keep[1].log")).toBe("ignored");
+    expect(await check("nested space/keep1.log")).toBe("untracked");
+    expect(await toggle("nested space/keep[1].log", false, true)).toMatchObject({ exitCode: 0 });
+    expect(await readFile(join(cwd, "nested space/.gitignore"), "utf8")).toBe("/keep\\[1\\].log\n");
+
+    await write("nested space/.gitignore", "*.log\r\n");
+    expect(await toggle("nested space/keep[1].log", false, false)).toMatchObject({ exitCode: 0 });
+    expect(await check("nested space/keep[1].log")).toBe("untracked");
+    expect(await check("nested space/keep1.log")).toBe("ignored");
+    expect(await readFile(join(cwd, "nested space/.gitignore"), "utf8")).toBe("*.log\r\n!/keep\\[1\\].log\r\n");
+
+    expect(await toggle("nested space/cache", true, true)).toMatchObject({ exitCode: 0 });
+    expect(await check("nested space/cache/output")).toBe("ignored");
+    await expect(toggle("nested space/cache/output", false, false)).rejects.toThrow("parent folder");
+    expect(await toggle("nested space/cache", true, false)).toMatchObject({ exitCode: 0 });
+    expect(await check("nested space/cache/output")).toBe("untracked");
+
+    git("add", "--", "nested space/keep[1].log");
+    await expect(toggle("nested space/keep[1].log", false, true)).rejects.toThrow("already tracks");
   });
 
   it("stages one hunk, rejects stale patches and unstages the same hunk", async () => {

@@ -1971,7 +1971,7 @@ export function SshFsPage({
           {fileSide === "hybrid" && hybridMapping && (
             <div className="min-h-0 min-w-0 flex-1">
               <HybridBrowser key={JSON.stringify([treeKey, selectedConfig?.name, hybridMapping.id, hybridMapping.localRoot, hybridMapping.remoteRoot])}
-                localRoot={comparisonRoot} mapping={hybridMapping} readRemote={selectedConfig?.connected ? readRemoteFolder : undefined}
+                localRoot={comparisonRoot} gitDestination={destination} mapping={hybridMapping} readRemote={selectedConfig?.connected ? readRemoteFolder : undefined}
                 refreshVersion={localRefresh + filesRefresh + remoteRefresh + hybridRefresh}
                 treeRef={hybridTree} localActions={localActions} remoteActions={remoteActions}
                 localStatuses={statuses.local} remoteStatuses={statuses.remote}

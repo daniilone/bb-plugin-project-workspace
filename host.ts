@@ -2,8 +2,10 @@ import { experimental_defineHostEntry, experimental_runVcsProcess } from "@get-b
 import { execFile } from "node:child_process";
 import { randomUUID, createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { lstat, realpath } from "node:fs/promises";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
+import { createTwoFilesPatch } from "diff";
+import { setGitignoreRule, validateGitignorePath } from "./lib/git-ignore";
 import { gitCommandArgs } from "./lib/git-actions";
 import { gitHostContract, projectWatchSignals, type GitAction, type GitDetail, type GitDetailResult, type GitDiff, type GitFile, type GitSnapshot, type GitFileRevision, type GitTreeStatus } from "./lib/git-contract";
 import { copyProjectEntry, listProjectDirectory } from "./lib/project-fs";
@@ -243,7 +245,55 @@ async function gitDetail(cwd: string, detail: GitDetail, signal: AbortSignal): P
   }
 }
 
+async function gitIgnoreAction(cwd: string, action: Extract<GitAction, { kind: "set-ignore" }>, signal: AbortSignal): Promise<GitResult> {
+  const { directory, ignored } = action;
+  const path = checkPath(action.path);
+  validateGitignorePath(path);
+  if (process.platform === "win32" && path.split("/").some((part) => part.includes("\\") || /[. ]$/.test(part))) {
+    throw new Error("Expected a repository-relative path.");
+  }
+  const root = await realpath(cwd);
+  const parentPath = posix.dirname(path);
+  const parent = resolve(root, parentPath);
+  const target = await lstat(resolve(root, path));
+  if (relative(parent, await realpath(parent)) !== "" || (directory ? !target.isDirectory() : !target.isFile())) {
+    throw new Error("Select a regular file or folder in this repository.");
+  }
+  const parentRoot = requireSuccess(await runGit(parent, ["rev-parse", "--show-toplevel"], signal)).replace(/\r?\n$/, "");
+  if (relative(root, await realpath(parentRoot)) !== "") throw new Error("Open the nested repository to edit its ignore rules.");
+
+  const isIgnored = async (entry: string) => {
+    const result = await runGit(cwd, ["check-ignore", "-q", "--no-index", "--", "./" + entry], signal);
+    return result.code === 1 ? false : requireSuccess(result) === "";
+  };
+  if (!directory && requireSuccess(await runGit(cwd, ["--literal-pathspecs", "ls-files", "-z", "--", path], signal))) {
+    throw new Error("Git already tracks this file. Ignore rules apply to untracked files.");
+  }
+  const success = { code: 0, stdout: "", stderr: "", truncated: false };
+  if (await isIgnored(path + (directory ? "/" : "")) === ignored) return success;
+  if (parentPath !== "." && await isIgnored(parentPath + "/")) {
+    throw new Error("Remove the parent folder from .gitignore first.");
+  }
+
+  const ignorePath = posix.join(parentPath, ".gitignore");
+  const absolute = resolve(root, ignorePath);
+  const existing = await lstat(absolute).catch((cause: NodeJS.ErrnoException) => {
+    if (cause.code === "ENOENT") return null;
+    throw cause;
+  });
+  if (existing && (!existing.isFile() || existing.size > 1024 * 1024)) {
+    throw new Error("Expected a regular .gitignore file smaller than 1 MiB.");
+  }
+  const before = existing ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await readFile(absolute)) : "";
+  const after = setGitignoreRule(before, posix.basename(path), directory, ignored);
+  if (before === after) return success;
+  const patch = createTwoFilesPatch(existing ? "a/" + ignorePath : "/dev/null", "b/" + ignorePath,
+    before, after, "", "", { context: Infinity });
+  return runGit(cwd, ["apply", "--whitespace=nowarn", "--"], signal, patch);
+}
+
 async function gitAction(cwd: string, action: GitAction, signal: AbortSignal) {
+  if (action.kind === "set-ignore") return gitIgnoreAction(cwd, action, signal);
   if (action.kind === "command") {
     const { command, value, extra } = action;
     let args = gitCommandArgs(command, value, extra);

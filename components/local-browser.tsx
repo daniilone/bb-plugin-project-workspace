@@ -37,7 +37,9 @@ import { comparisonLabels, isExcluded, matchMapping, type ComparisonStatus, type
 import type { FolderMapping } from "../contract";
 import { mappingRelative } from "./project-folders";
 import { cn } from "@/lib/utils";
+import { editLocalGitignore, useLocalGit } from "./local-git";
 import { gitStatusColors, gitStatusLabels, useProjectGitTree } from "./git-file-data";
+import { useWorkspaceToast } from "./workspace-toast";
 import { ConfirmDialog } from "./confirm-dialog";
 import { ProjectFolderPicker } from "./project-folder-picker";
 import { FolderPathDialog } from "./folder-path-dialog";
@@ -130,6 +132,7 @@ export function LocalBrowser({
   const sdk = useSdk();
   const rpc = useRpc<typeof workspaceGitContract>();
   const portalScope = usePortalScopeProps();
+  const toast = useWorkspaceToast(true);
   const projectFiles = projectId !== undefined;
   const supported = !projectFiles && canPickLocalDirectory();
   const [projectRoot, setProjectRoot] = useState<ProjectFolderHandle | null>(null);
@@ -192,7 +195,11 @@ export function LocalBrowser({
   const contextRows = selected.has(contextPath ?? "") ? selectedRows : rows.filter(({ path }) => path === contextPath);
   const refreshSelection = () => onCheckStatuses?.(selectedRows.map(({ path }) => path));
   const refreshShortcut = useFileTreeRefreshShortcut(tree, refreshSelection);
-  const gitInfo = useProjectGitTree(root === null ? undefined : gitDestination, manualRefresh + refreshVersion + mutationRefresh);
+  const gitRefresh = manualRefresh + refreshVersion + mutationRefresh;
+  const gitInfo = useProjectGitTree(root === null ? undefined : gitDestination, gitRefresh);
+  const localGitDirectory = localPath.join("/");
+  const { statuses: localGitInfo, initialized: localGitInitialized } = useLocalGit(projectFiles ? null : root, rows, localGitDirectory, gitRefresh);
+  const gitStatus = (path: string) => projectFiles ? gitInfo(path) : localGitInfo.get(joinRel(localGitDirectory, path));
 
   const { hostId, rootPath } = repository ?? {};
   const canManage = projectRoot !== null && hostId !== undefined && rootPath !== undefined && gitDestination !== undefined;
@@ -688,9 +695,35 @@ export function LocalBrowser({
     });
   };
 
+  const gitIgnoreMenu = ({ path, entry }: SelectedProjectEntry): MenuAction[] => {
+    const name = baseName(path).toLowerCase();
+    if (name === ".gitignore" || path.toLowerCase().split("/").includes(".git") || entry.handle.kind === "directory" && entry.handle.gitRepository) return [];
+    const status = gitStatus(path);
+    if (status !== "ignored" && status !== "untracked" && entry.kind !== "directory") return [];
+    const ignored = status !== "ignored";
+    return [{
+      label: ignored ? "Add to .gitignore" : "Remove from .gitignore",
+      run: () => void runOperation(async () => {
+        try {
+          const directory = entry.kind === "directory";
+          if (gitDestination !== undefined) {
+            const result = await rpc.call("git_action", { ...gitDestination, action: { kind: "set-ignore", path, directory, ignored } });
+            if (result.exitCode !== 0) throw new Error(result.output || "Could not update .gitignore.");
+          } else if (root !== null) {
+            await editLocalGitignore(root, joinRel(localGitDirectory, path), directory, ignored);
+          }
+        } catch (cause) {
+          toast.error(errorMessage(cause));
+        }
+      }),
+    }];
+  };
+
   const menuGroups = (items: LocalTreeRow[]): MenuGroup[] => {
     if (items.length === 0) return [];
     const single = items.length === 1 ? items[0] : undefined;
+    const ignoreActions = single === undefined ? [] : gitIgnoreMenu(single);
+    if (!projectFiles) return ignoreActions.length ? [{ actions: ignoreActions }] : [];
     const mapped = items.flatMap((item) => {
       const match = matchMapping(mappings, "local", item.path);
       return match === undefined ? [] : [{ item, excluded: isExcluded(match) }];
@@ -753,6 +786,7 @@ export function LocalBrowser({
         label: "Discard", danger: true, run: () => applyGit("discard", items),
       }) },
     ];
+    git.push(...ignoreActions);
     if (items.some(({ path }) => gitInfo(path) === "conflict")) {
       for (const kind of ["ours", "theirs"] as const) {
         const label = kind === "ours" ? "Use ours" : "Use theirs";
@@ -932,10 +966,10 @@ export function LocalBrowser({
           <p className="p-2 text-xs text-muted-foreground">Empty folder</p>
         ) : entries !== undefined ? (
           <ContextMenu>
-          <ContextMenuTrigger asChild disabled={!canManage}>
+          <ContextMenuTrigger asChild disabled={!canManage && !localGitInitialized}>
           <ul className={cn(fileTreeColumns, "overflow-x-auto divide-y divide-border/60 rounded-lg border border-border/80 bg-card")} onContextMenuCapture={(event) => {
             const path = (event.target as Element).closest<HTMLElement>("[data-local-path]")?.dataset.localPath;
-            if (path === undefined || !canManage) {
+            if (path === undefined || (!canManage && !localGitInitialized)) {
               setContextPath(null);
               event.stopPropagation();
               return;
@@ -955,8 +989,8 @@ export function LocalBrowser({
                   ? "unmapped"
                   : undefined;
               const checkSelection = selected.has(path) && selectedRows.length > 1;
-              const git = gitInfo(path);
-              const gitTitle = git === undefined ? undefined : `Git: ${gitStatusLabels[git]}`;
+              const git = gitStatus(path);
+              const gitTitle = git === undefined || git === "ignored" ? undefined : `Git: ${gitStatusLabels[git]}`;
               return (
                 <li key={path} data-tree-path={path} data-local-path={path} data-selected={selected.has(path) || undefined}
                   draggable={canManage && !operationBusy}
@@ -1012,16 +1046,15 @@ export function LocalBrowser({
                     <>
                       <span aria-hidden="true" className={fileTreeSlot} />
                       <button type="button" data-select-row data-activate-row data-git-status={git} title={gitTitle} aria-label={name} className={cn(fileTreeName, "rounded-sm text-left hover:underline peer-focus-visible:ring-1 peer-focus-visible:ring-ring pointer-coarse:min-h-9 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                        git && gitStatusColors[git],
                       )}>
                         <FileTreeIcon><LocalFileTypeIcon file={entry.handle} /></FileTreeIcon>
-                        <span className="truncate">{highlightedName}</span>
+                        <span className={cn("truncate", git && gitStatusColors[git])}>{highlightedName}</span>
                       </button>
                     </>
                   )}
                   <ComparisonDot name={name} status={status} checkSelection={checkSelection}
                     onCheck={onCheckStatuses === undefined ? undefined : checkSelection ? refreshSelection : () => onCheckStatuses([path])} />
-                  {canManage ? (
+                  {canManage || localGitInitialized && gitIgnoreMenu(row).length > 0 ? (
                     <DropdownMenu.Root onOpenChange={(open) => { if (open) prepareContext(path); }}>
                       <DropdownMenu.Trigger asChild>
                         <Button variant="ghost" size="icon" className="ml-auto size-5 shrink-0 pointer-coarse:size-9" aria-label={`Actions for ${name}`} disabled={operationBusy}>
