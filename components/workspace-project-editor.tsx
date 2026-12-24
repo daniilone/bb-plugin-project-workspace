@@ -7,7 +7,7 @@ import { errorMessage } from "./utils";
 import type { WorkspaceProject } from "./workspace-projects";
 
 export type WorkspaceProjectAction =
-  | { kind: "create" }
+  | { kind: "create"; target?: { spaceId?: string; environmentId?: string; label: string } }
   | { kind: "rename" | "delete"; project: WorkspaceProject };
 
 type Machine = { id: string; name: string; status: "connected" | "disconnected" };
@@ -43,7 +43,9 @@ export function WorkspaceProjectEditor({ action, onClose, onSaved }: {
 
   const deleting = action.kind === "delete";
   const creating = action.kind === "create";
-  const title = creating ? "New BB project" : deleting ? "Delete BB project" : "Rename BB project";
+  const title = creating
+    ? (action.target ? `New BB project in ${action.target.label}` : "New BB project")
+    : deleting ? "Delete BB project" : "Rename BB project";
   const canSave = !saving && (deleting || (name.trim() !== "" && (!creating || (machineId !== "" && path.trim() !== ""))));
 
   const submit = async () => {

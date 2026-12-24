@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { diffSnapshots, useMappedComparison, type RemoteListing } from "../components/compare-files";
+import { resetComparisonStore, useBackgroundSyncPreference } from "../components/comparison-store";
 import type { TreeSnapshot } from "../lib/comparison-index-contract";
 import type { FolderMapping } from "../contract";
 import type { LocalFileHandle, LocalFolderHandle } from "../components/local-files";
@@ -236,5 +237,173 @@ describe("useMappedComparison checkAll", () => {
     // Did not crawl into one-sided folder.
     expect(remote.reads).not.toContain("opened/local-only-dir");
     expect(remote.reads).not.toContain("opened/local-only-dir/nested");
+  });
+});
+
+describe("persistent comparison store and progress", () => {
+  afterEach(() => {
+    resetComparisonStore();
+  });
+
+  it("remembers background sync preference per project and keeps in-flight indexing across project switches", async () => {
+    const { result: pref, rerender: rerenderPref } = renderHook(
+      ({ key }: { key: string }) => useBackgroundSyncPreference(key),
+      { initialProps: { key: "proj-a:prod" } },
+    );
+    expect(pref.current[0]).toBe(false);
+    act(() => pref.current[1](true));
+    expect(pref.current[0]).toBe(true);
+
+    rerenderPref({ key: "proj-b:stage" });
+    expect(pref.current[0]).toBe(false);
+
+    rerenderPref({ key: "proj-a:prod" });
+    expect(pref.current[0]).toBe(true);
+
+    const mapping: FolderMapping = { id: "m", name: "M", localRoot: "", remoteRoot: "" };
+    const mappings = [mapping];
+    const entries = [{ path: "a", file: true }];
+    let resolveLocalA!: (value: TreeSnapshot) => void;
+    let resolveRemoteA!: (value: TreeSnapshot) => void;
+    const indexLocalA = vi.fn(() => new Promise<TreeSnapshot>((resolve) => { resolveLocalA = resolve; }));
+    const indexRemoteA = vi.fn(() => new Promise<TreeSnapshot>((resolve) => { resolveRemoteA = resolve; }));
+    const remoteRead = async (): Promise<RemoteListing> => ({ entries: [], truncated: false });
+
+    const { result, rerender } = renderHook(
+      ({ project }: { project: "a" | "b" }) => useMappedComparison({
+        cacheKey: project === "a" ? "proj-a:prod" : "proj-b:stage",
+        mount: project === "a" ? "prod" : "stage",
+        localRoot: null,
+        localEntries: entries,
+        remoteEntries: entries,
+        mappings,
+        remoteRead,
+        refreshVersion: 0,
+        active: true,
+        indexLocal: project === "a" ? indexLocalA : undefined,
+        indexRemote: project === "a" ? indexRemoteA : undefined,
+      }),
+      { initialProps: { project: "a" as "a" | "b" } },
+    );
+
+    await waitFor(() => expect(result.current.backgroundProgress).toEqual({
+      completed: 0,
+      total: 2,
+      label: "Scanning local & server…",
+    }));
+    expect(result.current.manualProgress).toBeNull();
+
+    await act(async () => resolveLocalA(snapshot([["a", "file", 1]])));
+    await waitFor(() => expect(result.current.backgroundProgress).toEqual({
+      completed: 1,
+      total: 2,
+      label: "Scanning server…",
+    }));
+
+    // Switch to project B while project A is still scanning the server.
+    rerender({ project: "b" });
+    expect(result.current.indexing).toBe(false);
+    expect(result.current.backgroundProgress).toBeNull();
+
+    // Project A finishes while project B is active.
+    await act(async () => resolveRemoteA(snapshot([["a", "file", 2]])));
+
+    // Switch back to project A: results are already cached without re-indexing.
+    rerender({ project: "a" });
+    expect(result.current.statuses.local.get("a")).toBe("changed");
+    expect(result.current.backgroundProgress).toBeNull();
+    expect(indexLocalA).toHaveBeenCalledTimes(1);
+    expect(indexRemoteA).toHaveBeenCalledTimes(1);
+  });
+
+  it("tracks manual check progress separately from background sync progress", async () => {
+    const localRoot = makeLocalFolder("root", { "a.txt": 10, "b.txt": 20 });
+    let releaseRemote!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseRemote = resolve; });
+    const remoteRead = vi.fn(async (): Promise<RemoteListing> => {
+      await gate;
+      return {
+        entries: [
+          { name: "a.txt", kind: "file", size: 10, mtimeMs: null, mode: null },
+          { name: "b.txt", kind: "file", size: 99, mtimeMs: null, mode: null },
+        ],
+        truncated: false,
+      };
+    });
+    const mappings: FolderMapping[] = [{ id: "m1", name: "Main", localRoot: "", remoteRoot: "" }];
+    const entries = [{ path: "a.txt", file: true }, { path: "b.txt", file: true }];
+
+    const { result } = renderHook(() => useMappedComparison({
+      cacheKey: "proj-manual:prod",
+      mount: "prod",
+      localRoot,
+      localEntries: entries,
+      remoteEntries: entries,
+      mappings,
+      remoteRead,
+      refreshVersion: 0,
+      active: false,
+    }));
+
+    act(() => result.current.checkAll());
+    await waitFor(() => expect(result.current.manualProgress).toEqual({
+      completed: 0,
+      total: 2,
+      label: "Checking folders & files…",
+    }));
+    expect(result.current.backgroundProgress).toBeNull();
+
+    await act(async () => releaseRemote());
+    await waitFor(() => {
+      expect(result.current.checkingAll).toBe(false);
+      expect(result.current.manualProgress).toBeNull();
+      expect(result.current.statuses.local.get("a.txt")).toBe("same");
+      expect(result.current.statuses.local.get("b.txt")).toBe("changed");
+    });
+  });
+
+  it("tracks manual Check all via manualProgress even when background sync is enabled", async () => {
+    const mapping: FolderMapping = { id: "m", name: "M", localRoot: "", remoteRoot: "" };
+    const mappings = [mapping];
+    const entries = [{ path: "a", file: true }];
+    let resolveRemote!: (value: TreeSnapshot) => void;
+    const indexLocal = vi.fn(async () => snapshot([["a", "file", 1]]));
+    const indexRemote = vi.fn(async () => snapshot([["a", "file", 1]]));
+    const remoteRead = async (): Promise<RemoteListing> => ({ entries: [], truncated: false });
+
+    const { result } = renderHook(() => useMappedComparison({
+      cacheKey: "proj-index-manual:prod",
+      mount: "prod",
+      localRoot: null,
+      localEntries: entries,
+      remoteEntries: entries,
+      mappings,
+      remoteRead,
+      refreshVersion: 0,
+      active: true,
+      indexLocal,
+      indexRemote,
+    }));
+
+    await waitFor(() => expect(result.current.statuses.local.get("a")).toBe("same"));
+    expect(result.current.backgroundProgress).toBeNull();
+
+    indexRemote.mockImplementationOnce(() => new Promise<TreeSnapshot>((resolve) => { resolveRemote = resolve; }));
+    act(() => result.current.checkAll());
+
+    await waitFor(() => expect(result.current.manualProgress).toEqual({
+      completed: 1,
+      total: 2,
+      label: "Scanning server…",
+    }));
+    expect(result.current.backgroundProgress).toBeNull();
+    expect(result.current.checkingAll).toBe(true);
+
+    await act(async () => resolveRemote(snapshot([["a", "file", 2]])));
+    await waitFor(() => {
+      expect(result.current.checkingAll).toBe(false);
+      expect(result.current.manualProgress).toBeNull();
+      expect(result.current.statuses.local.get("a")).toBe("changed");
+    });
   });
 });

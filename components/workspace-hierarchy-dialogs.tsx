@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import {
-  defaultEnvironmentForHierarchy,
+  defaultSpaceForHierarchy,
   environmentsForSpace,
   type HierarchyAction,
   type ThreadDisposal,
@@ -22,7 +22,7 @@ export type HierarchyDialogAction =
   | { kind: "create_environment"; space: WorkspaceSpace }
   | { kind: "rename_environment"; environment: WorkspaceEnvironment; spaceName: string }
   | { kind: "delete_environment"; environment: WorkspaceEnvironment; spaceName: string; projectCount: number }
-  | { kind: "move_project"; project: WorkspaceProject; currentEnvironmentId: string | null };
+  | { kind: "move_project"; project: WorkspaceProject; currentTargetId: string | null };
 
 type Machine = { id: string; name: string; status: "connected" | "disconnected" };
 
@@ -50,9 +50,9 @@ export function HierarchyDialog({
   const [rootPath, setRootPath] = useState("");
   const [machines, setMachines] = useState<Machine[] | null>(null);
   const [threadDisposal, setThreadDisposal] = useState<ThreadDisposal>("archive");
-  const defaultEnv = defaultEnvironmentForHierarchy(hierarchy);
-  const [targetEnvironmentId, setTargetEnvironmentId] = useState<string>(
-    action.kind === "move_project" ? (action.currentEnvironmentId ?? defaultEnv?.id ?? "") : "",
+  const defaultSpace = defaultSpaceForHierarchy(hierarchy);
+  const [targetId, setTargetId] = useState<string>(
+    action.kind === "move_project" ? (action.currentTargetId ?? defaultSpace?.id ?? "") : "",
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -90,19 +90,19 @@ export function HierarchyDialog({
   const description = (() => {
     switch (action.kind) {
       case "create_space":
-        return "A workspace groups environments (like dev and prod) and has its own threads with access to all nested project folders.";
+        return "A workspace groups projects and optional environments (like dev and prod), and has its own threads with access to all nested project folders.";
       case "rename_space":
         return `Change the name of “${action.space.name}”.`;
       case "delete_space":
-        return `Remove “${action.space.name}”${action.environmentCount > 0 ? ` and its ${action.environmentCount} environment(s)` : ""}? ${action.projectCount > 0 ? `${action.projectCount} assigned project(s) will be moved to Other Projects / Projects and will not be deleted.` : "No projects are assigned to this workspace."}`;
+        return `Remove “${action.space.name}”${action.environmentCount > 0 ? ` and its ${action.environmentCount} environment(s)` : ""}? ${action.projectCount > 0 ? `${action.projectCount} assigned project(s) will be moved to Other Projects and will not be deleted.` : "No projects are assigned to this workspace."}`;
       case "create_environment":
         return `Add an environment (e.g. dev, prod) inside “${action.space.name}”. Its threads automatically see all projects placed inside it.`;
       case "rename_environment":
         return `Change the name of “${action.environment.name}” in ${action.spaceName}.`;
       case "delete_environment":
-        return `Remove “${action.environment.name}” from ${action.spaceName}? ${action.projectCount > 0 ? `${action.projectCount} assigned project(s) will be moved to Other Projects / Projects and will not be deleted.` : "No projects are assigned to this environment."}`;
+        return `Remove “${action.environment.name}” from ${action.spaceName}? ${action.projectCount > 0 ? `${action.projectCount} assigned project(s) will be moved to Other Projects and will not be deleted.` : "No projects are assigned to this environment."}`;
       case "move_project":
-        return "Choose which environment this project belongs to.";
+        return "Choose which workspace or environment this project belongs to.";
     }
   })();
 
@@ -149,11 +149,11 @@ export function HierarchyDialog({
           mutation = { action: "delete_environment", environmentId: action.environment.id, threadDisposal };
           break;
         case "move_project":
-          mutation = {
-            action: "assign_project",
-            projectId: action.project.id,
-            environmentId: targetEnvironmentId === "" ? null : targetEnvironmentId,
-          };
+          mutation = targetId === ""
+            ? { action: "assign_project", projectId: action.project.id, environmentId: null, spaceId: null }
+            : targetId.startsWith("spc_")
+              ? { action: "assign_project", projectId: action.project.id, spaceId: targetId }
+              : { action: "assign_project", projectId: action.project.id, environmentId: targetId };
           break;
       }
       await onMutate(mutation);
@@ -262,19 +262,19 @@ export function HierarchyDialog({
 
           {isMove && (
             <label className="block space-y-1 text-sm">
-              <span>Environment</span>
+              <span>Workspace or environment</span>
               <select
                 className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
-                value={targetEnvironmentId}
-                onChange={(event) => setTargetEnvironmentId(event.target.value)}
+                value={targetId}
+                onChange={(event) => setTargetId(event.target.value)}
                 disabled={saving}
               >
-                {!defaultEnv && <option value="">Unassigned</option>}
+                {!defaultSpace && <option value="">Unassigned</option>}
                 {hierarchy.spaces.map((space) => {
                   const envs = environmentsForSpace(hierarchy, space.id);
-                  if (envs.length === 0) return null;
                   return (
                     <optgroup key={space.id} label={space.name}>
+                      <option value={space.id}>{space.name} (workspace root)</option>
                       {envs.map((env) => (
                         <option key={env.id} value={env.id}>{env.name}</option>
                       ))}

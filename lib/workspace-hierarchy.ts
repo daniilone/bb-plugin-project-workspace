@@ -15,6 +15,7 @@ export const DEFAULT_ENVIRONMENT_NAME = "Projects";
 
 export const spaceIdSchema = z.string().regex(/^spc_[a-zA-Z0-9_-]{1,100}$/);
 export const environmentIdSchema = z.string().regex(/^wenv_[a-zA-Z0-9_-]{1,100}$/);
+export const projectAssignmentTargetSchema = z.union([environmentIdSchema, spaceIdSchema]);
 export const projectIdSchema = z.string().regex(/^proj_[a-zA-Z0-9_-]{1,100}$/);
 export const pluginIdSchema = z.string().regex(PLUGIN_ID_REGEX, "Invalid plugin id");
 export const TOGGLEABLE_BUILT_IN_TABS = ["files", "git", "ai-usage"] as const;
@@ -48,7 +49,7 @@ export const workspaceEnvironmentSchema = z.object({
 export const workspaceHierarchySchema = z.object({
   spaces: z.array(workspaceSpaceSchema).default([]),
   environments: z.array(workspaceEnvironmentSchema).default([]),
-  projectAssignments: z.record(projectIdSchema, environmentIdSchema).default({}),
+  projectAssignments: z.record(projectIdSchema, projectAssignmentTargetSchema).default({}),
   archivedBackingProjectIds: z.array(projectIdSchema).default([]),
   scopePluginTabs: z.record(z.string(), z.array(workspacePluginTabKeySchema)).default({}),
   scopeTabOrders: z.record(z.string(), z.array(workspaceTabOrderKeySchema)).default({}),
@@ -111,7 +112,8 @@ export const hierarchyActionSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("assign_project"),
     projectId: projectIdSchema,
-    environmentId: environmentIdSchema.nullable(),
+    environmentId: environmentIdSchema.nullable().optional(),
+    spaceId: spaceIdSchema.nullable().optional(),
   }),
   z.object({
     action: z.literal("sync_folders"),
@@ -260,6 +262,7 @@ export function workspacePluginStateFromHierarchy(
   loaded = true,
 ): WorkspacePluginStateSnapshot {
   const envSpaceById = new Map(hierarchy.environments.map((env) => [env.id, env.spaceId]));
+  const spaceIds = new Set(hierarchy.spaces.map((space) => space.id));
   const projectSpaceIds: Record<string, string> = {};
   for (const space of hierarchy.spaces) {
     projectSpaceIds[space.backingProjectId] = space.id;
@@ -267,8 +270,8 @@ export function workspacePluginStateFromHierarchy(
   for (const env of hierarchy.environments) {
     projectSpaceIds[env.backingProjectId] = env.spaceId;
   }
-  for (const [projectId, envId] of Object.entries(hierarchy.projectAssignments)) {
-    const spaceId = envSpaceById.get(envId);
+  for (const [projectId, targetId] of Object.entries(hierarchy.projectAssignments)) {
+    const spaceId = envSpaceById.get(targetId) ?? (spaceIds.has(targetId) ? targetId : undefined);
     if (spaceId) projectSpaceIds[projectId] = spaceId;
   }
   const disabledSpacePlugins: Record<string, readonly string[]> = {};
@@ -307,15 +310,51 @@ export function defaultEnvironmentForHierarchy(hierarchy: WorkspaceHierarchy): W
   return hierarchy.environments.find((env) => env.isDefault === true);
 }
 
+export type ProjectAssignment =
+  | { kind: "environment"; environmentId: string; spaceId: string }
+  | { kind: "space"; spaceId: string };
+
+export function effectiveAssignmentForProject(
+  hierarchy: WorkspaceHierarchy,
+  projectId: string,
+): ProjectAssignment | null {
+  const assigned = hierarchy.projectAssignments[projectId];
+  if (assigned) {
+    const env = hierarchy.environments.find((item) => item.id === assigned);
+    if (env) {
+      return { kind: "environment", environmentId: env.id, spaceId: env.spaceId };
+    }
+    const space = hierarchy.spaces.find((item) => item.id === assigned);
+    if (space) {
+      return { kind: "space", spaceId: space.id };
+    }
+  }
+  const defaultSpace = defaultSpaceForHierarchy(hierarchy);
+  if (defaultSpace) {
+    return { kind: "space", spaceId: defaultSpace.id };
+  }
+  return null;
+}
+
 export function effectiveEnvironmentIdForProject(
   hierarchy: WorkspaceHierarchy,
   projectId: string,
 ): string | null {
-  const assigned = hierarchy.projectAssignments[projectId];
-  if (assigned && hierarchy.environments.some((env) => env.id === assigned)) {
-    return assigned;
-  }
-  return defaultEnvironmentForHierarchy(hierarchy)?.id ?? null;
+  const assignment = effectiveAssignmentForProject(hierarchy, projectId);
+  return assignment?.kind === "environment" ? assignment.environmentId : null;
+}
+
+export function effectiveSpaceIdForProject(
+  hierarchy: WorkspaceHierarchy,
+  projectId: string,
+): string | null {
+  return effectiveAssignmentForProject(hierarchy, projectId)?.spaceId ?? null;
+}
+
+export function directProjectIdsForSpace(hierarchy: WorkspaceHierarchy, spaceId: string): string[] {
+  return Object.entries(hierarchy.projectAssignments)
+    .filter(([, targetId]) => targetId === spaceId)
+    .map(([projectId]) => projectId);
 }
 
 export function projectIdsForEnvironment(hierarchy: WorkspaceHierarchy, environmentId: string): string[] {
@@ -327,7 +366,7 @@ export function projectIdsForEnvironment(hierarchy: WorkspaceHierarchy, environm
 export function projectIdsForSpace(hierarchy: WorkspaceHierarchy, spaceId: string): string[] {
   const envIds = new Set(environmentsForSpace(hierarchy, spaceId).map((env) => env.id));
   return Object.entries(hierarchy.projectAssignments)
-    .filter(([, assignedEnvId]) => envIds.has(assignedEnvId))
+    .filter(([, assignedTargetId]) => assignedTargetId === spaceId || envIds.has(assignedTargetId))
     .map(([projectId]) => projectId);
 }
 

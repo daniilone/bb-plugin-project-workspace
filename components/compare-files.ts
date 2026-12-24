@@ -1,11 +1,25 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { FolderMapping, FsEntry } from "../contract";
 import type { TreeSnapshot } from "../lib/comparison-index-contract";
+import {
+  createComparisonScopeState,
+  getComparisonScopeSnapshot,
+  getOrCreateComparisonScope,
+  subscribeComparisonScope,
+  updateComparisonScope,
+  type ComparisonScopeSnapshot,
+  type ComparisonScopeState,
+} from "./comparison-store";
 import { listLocalDirectory, lookupLocalDirectory, type LocalFolderHandle } from "./local-files";
 import { mappingPath, mappingRelative } from "./project-folders";
 import { baseName, errorMessage, joinRel, parentRel } from "./utils";
 
 export type ComparisonStatus = "same" | "changed" | "local" | "server" | "pending" | "unknown" | "excluded";
+export interface ComparisonProgress {
+  completed: number;
+  total: number;
+  label: string;
+}
 export const comparisonLabels: Record<ComparisonStatus, string> = {
   same: "Same size",
   changed: "Different",
@@ -280,9 +294,17 @@ function createComparison(
   return compare;
 }
 
+function stageProgressLabel(localDone: number, remoteDone: number, totalTargets: number): string {
+  if (localDone >= totalTargets && remoteDone >= totalTargets) return "Comparing…";
+  if (localDone >= totalTargets) return "Scanning server…";
+  if (remoteDone >= totalTargets) return "Scanning local…";
+  return "Scanning local & server…";
+}
+
 export function useMappedComparison({
-  mount, localRoot, localEntries, remoteEntries, mappings, remoteRead, refreshVersion, active, indexLocal, indexRemote,
+  cacheKey, mount, localRoot, localEntries, remoteEntries, mappings, remoteRead, refreshVersion, active, indexLocal, indexRemote,
 }: {
+  cacheKey?: string;
   mount: string | undefined;
   localRoot: LocalFolderHandle | null;
   localEntries: readonly VisibleComparisonEntry[];
@@ -294,44 +316,76 @@ export function useMappedComparison({
   indexLocal?: (mapping: FolderMapping) => Promise<TreeSnapshot>;
   indexRemote?: (mapping: FolderMapping, force?: boolean) => Promise<TreeSnapshot>;
 }) {
-  const scope = useMemo(() => ({ mount, localRoot, mappings, remoteRead }), [mount, localRoot, mappings, remoteRead]);
-  const [comparison, setComparison] = useState<{ scope: typeof scope; results: ReadonlyMap<string, ComparisonStatus> }>();
-  const results = comparison?.scope === scope ? comparison.results : noResults;
-  const [checkingAll, setCheckingAll] = useState(false);
-  const [indexing, setIndexing] = useState(false);
-  const indexController = useRef<AbortController | null>(null);
+  const scope = useMemo(() => ({ cacheKey, mount, localRoot, mappings, remoteRead }), [cacheKey, mount, localRoot, mappings, remoteRead]);
+  const persistent = cacheKey !== undefined;
+  const externalSnapshot = useSyncExternalStore(
+    useCallback((listener) => subscribeComparisonScope(cacheKey, listener), [cacheKey]),
+    () => getComparisonScopeSnapshot(cacheKey),
+    () => getComparisonScopeSnapshot(undefined),
+  );
+  const [localState, setLocalState] = useState<{ scope: typeof scope; snapshot: ComparisonScopeSnapshot }>();
+  const snapshot = persistent
+    ? externalSnapshot
+    : (localState?.scope === scope ? localState.snapshot : {
+      results: noResults,
+      checkingAll: false,
+      indexing: false,
+      backgroundProgress: null,
+      manualProgress: null,
+    });
+  const { results, checkingAll, indexing, backgroundProgress, manualProgress } = snapshot;
+
   const session = useRef<{
     scope: typeof scope;
-    controller: AbortController;
+    state: ComparisonScopeState;
     run: ReturnType<typeof limitReads>;
-    latest: Map<string, number>;
-    pendingPaths: Map<string, Set<string>>;
-    sequence: number;
-    checkingAll: boolean;
-    indexingCount: number;
   } | null>(null);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    session.current = { scope, controller, run: limitReads(4), latest: new Map(), pendingPaths: new Map(), sequence: 0, checkingAll: false, indexingCount: 0 };
-    setComparison(undefined);
-    setCheckingAll(false);
-    setIndexing(false);
-    return () => {
-      controller.abort();
-      indexController.current?.abort();
-      indexController.current = null;
-      session.current = null;
-    };
-  }, [scope]);
+  if (session.current?.scope !== scope) {
+    const state = persistent ? getOrCreateComparisonScope(cacheKey) : createComparisonScopeState();
+    session.current = { scope, state, run: limitReads(4) };
+  }
+
+  const commitState = useCallback((
+    current: { scope: typeof scope; state: ComparisonScopeState },
+    mutate: (state: ComparisonScopeState) => void,
+  ) => {
+    updateComparisonScope(current.state, current.scope.cacheKey, mutate);
+    if (current.scope.cacheKey === undefined && session.current === current) {
+      setLocalState({ scope: current.scope, snapshot: current.state.snapshot });
+    }
+  }, []);
 
   useEffect(() => {
-    if (indexLocal && indexRemote) return;
-    indexController.current?.abort();
-    indexController.current = null;
-    if (session.current) session.current.indexingCount = 0;
-    setIndexing(false);
-  }, [indexLocal, indexRemote]);
+    const current = session.current;
+    if (!current || persistent) return;
+    setLocalState({ scope: current.scope, snapshot: current.state.snapshot });
+    return () => {
+      current.state.controller.abort();
+      current.state.indexController?.abort();
+      current.state.indexController = null;
+    };
+  }, [scope, persistent]);
+
+  const indexingEnabled = Boolean(indexLocal && indexRemote);
+  const previousIndexing = useRef<{ cacheKey?: string; enabled: boolean }>({ cacheKey, enabled: indexingEnabled });
+  useEffect(() => {
+    const prev = previousIndexing.current;
+    previousIndexing.current = { cacheKey, enabled: indexingEnabled };
+    if (indexingEnabled) return;
+    // Only abort indexing when it was disabled for the same scope (or in ephemeral mode),
+    // not when switching to a different project cacheKey.
+    if (persistent && prev.cacheKey !== cacheKey) return;
+    const current = session.current;
+    if (!current) return;
+    current.state.indexController?.abort();
+    current.state.indexController = null;
+    commitState(current, (state) => {
+      state.backgroundCount = 0;
+      state.indexing = false;
+      state.backgroundProgress = null;
+    });
+  }, [cacheKey, indexingEnabled, persistent, commitState]);
 
   const statuses = useMemo(() => {
     const visible = { local: new Map<string, ComparisonStatus>(), remote: new Map<string, ComparisonStatus>() };
@@ -348,41 +402,56 @@ export function useMappedComparison({
 
   const check = useCallback(async (matches: readonly MappingMatch[], all: boolean) => {
     const current = session.current;
-    if (matches.length === 0 || current?.scope !== scope || localRoot === null || mount === undefined || (all && current.checkingAll)) return;
-    const { controller, run, latest } = current;
-    const version = ++current.sequence;
+    if (matches.length === 0 || current?.scope !== scope || localRoot === null || mount === undefined || (all && current.state.checkingAll)) return;
+    const { state, run } = current;
+    const { controller, latest } = state;
+    const version = ++state.sequence;
     const pending = new Set(matches.map(comparisonKey));
     for (const key of pending) latest.set(key, version);
-    setComparison((previous) => {
-      const next = new Map(previous?.scope === scope ? previous.results : noResults);
+    const total = matches.length;
+    let completed = 0;
+    commitState(current, (target) => {
+      const next = new Map(target.results);
       for (const key of pending) if (all || !next.has(key)) next.set(key, "pending");
-      return { scope, results: next };
+      target.results = next;
+      if (all) {
+        target.manualCount += 1;
+        target.checkingAll = true;
+        target.manualProgress = { completed: 0, total, label: "Checking folders & files…" };
+      }
     });
-    if (all) {
-      current.checkingAll = true;
-      setCheckingAll(true);
-    }
 
     const compare = createComparison(localRoot, mappings, remoteRead, controller.signal, run);
     try {
       await Promise.all(matches.map(async (match) => {
         const key = comparisonKey(match);
         const status = await compare(match);
-        if (controller.signal.aborted || (latest.get(key) ?? 0) > version) return;
-        latest.set(key, version);
-        setComparison((previous) => {
-          const next = new Map(previous?.scope === scope ? previous.results : noResults);
-          next.set(key, status);
-          return { scope, results: next };
+        completed += 1;
+        if (controller.signal.aborted) return;
+        commitState(current, (target) => {
+          if ((latest.get(key) ?? 0) <= version) {
+            latest.set(key, version);
+            const next = new Map(target.results);
+            next.set(key, status);
+            target.results = next;
+          }
+          if (all && target.checkingAll) {
+            target.manualProgress = { completed, total, label: "Checking folders & files…" };
+          }
         });
       }));
     } finally {
-      if (all && session.current === current) {
-        current.checkingAll = false;
-        setCheckingAll(false);
+      if (all) {
+        commitState(current, (target) => {
+          target.manualCount = Math.max(0, target.manualCount - 1);
+          if (target.manualCount === 0) {
+            target.checkingAll = false;
+            target.manualProgress = null;
+          }
+        });
       }
     }
-  }, [scope, localRoot, mappings, mount, remoteRead]);
+  }, [scope, localRoot, mappings, mount, remoteRead, commitState]);
 
   const visibleMatches = useMemo(() => {
     const matches = new Map<string, { match: MappingMatch; file: boolean }>();
@@ -405,47 +474,81 @@ export function useMappedComparison({
 
   const refreshIndex = useCallback(async (force = false, selection?: { side: "local" | "remote"; paths: readonly string[] }, all = false) => {
     const current = session.current;
-    if (!current || current.scope !== scope || !indexLocal || !indexRemote || !mount || (all && current.checkingAll)) return;
+    if (!current || current.scope !== scope || !indexLocal || !indexRemote || !mount || (all && current.state.checkingAll)) return;
     const targets = mappings.filter((mapping) => mapping.localRoot !== undefined && (!selection || selection.paths.some((path) => matchMapping(mappings, selection.side, path)?.mapping.id === mapping.id)));
     if (targets.length === 0) return;
-    const version = ++current.sequence;
-    if (!indexController.current || indexController.current.signal.aborted) indexController.current = new AbortController();
-    const activeIndexSignal = indexController.current.signal;
-    current.indexingCount += 1;
-    setIndexing(true);
-    if (all) {
-      current.checkingAll = true;
-      setCheckingAll(true);
-    }
+    const { state } = current;
+    const version = ++state.sequence;
+    if (!state.indexController || state.indexController.signal.aborted) state.indexController = new AbortController();
+    const activeIndexSignal = state.indexController.signal;
+    const totalSteps = targets.length * 2;
+    let localDone = 0;
+    let remoteDone = 0;
+    const updateProgress = () => {
+      const progress: ComparisonProgress = {
+        completed: localDone + remoteDone,
+        total: totalSteps,
+        label: stageProgressLabel(localDone, remoteDone, targets.length),
+      };
+      commitState(current, (target) => {
+        if (all) target.manualProgress = progress;
+        else target.backgroundProgress = progress;
+      });
+    };
+
+    commitState(current, (target) => {
+      if (all) {
+        target.manualCount += 1;
+        target.checkingAll = true;
+        target.manualProgress = { completed: 0, total: totalSteps, label: stageProgressLabel(0, 0, targets.length) };
+      } else {
+        target.backgroundCount += 1;
+        target.indexing = true;
+        target.backgroundProgress = { completed: 0, total: totalSteps, label: stageProgressLabel(0, 0, targets.length) };
+      }
+    });
+
     try {
       await Promise.all(targets.map(async (mapping) => {
         const marker = `index:${mapping.id}`;
-        let pending = current.pendingPaths.get(mapping.id);
-        if (!pending) { pending = new Set(); current.pendingPaths.set(mapping.id, pending); }
+        let pending = state.pendingPaths.get(mapping.id);
+        if (!pending) { pending = new Set(); state.pendingPaths.set(mapping.id, pending); }
         if (selection) for (const path of selection.paths) {
           const match = matchMapping(mappings, selection.side, path);
           if (match?.mapping.id === mapping.id) pending.add(match.relative);
         }
-        current.latest.set(marker, version);
+        state.latest.set(marker, version);
         try {
-          const [local, remote] = await Promise.all([indexLocal(mapping), indexRemote(mapping, force)]);
-          if (current.controller.signal.aborted || activeIndexSignal.aborted || current.latest.get(marker) !== version) return;
+          const [local, remote] = await Promise.all([
+            indexLocal(mapping).then((result) => {
+              localDone += 1;
+              if (!state.controller.signal.aborted && !activeIndexSignal.aborted) updateProgress();
+              return result;
+            }),
+            indexRemote(mapping, force).then((result) => {
+              remoteDone += 1;
+              if (!state.controller.signal.aborted && !activeIndexSignal.aborted) updateProgress();
+              return result;
+            }),
+          ]);
+          if (state.controller.signal.aborted || activeIndexSignal.aborted || state.latest.get(marker) !== version) return;
           const diff = diffSnapshots(local, remote, mapping, mappings);
           const selected = new Set<string>();
           if (selection) for (const path of pending) {
             let relative = path;
             for (;;) { selected.add(relative); if (!relative) break; relative = parentRel(relative); }
           }
-          current.pendingPaths.delete(mapping.id);
-          setComparison((previous) => {
-            const next = new Map(previous?.scope === scope ? previous.results : noResults);
+          state.pendingPaths.delete(mapping.id);
+          commitState(current, (target) => {
+            const next = new Map(target.results);
             if (selection) for (const relative of selected) next.delete(comparisonKey({ mapping, relative }));
             else for (const key of next.keys()) { try { if (JSON.parse(key)[0] === mapping.id) next.delete(key); } catch { /* ignore */ } }
             for (const [relative, status] of diff) if (!selection || selected.has(relative)) next.set(comparisonKey({ mapping, relative }), status);
-            return { scope, results: next };
+            target.results = next;
+            if (!selection) target.indexed = true;
           });
         } catch {
-          if (!current.controller.signal.aborted && !activeIndexSignal.aborted) {
+          if (!state.controller.signal.aborted && !activeIndexSignal.aborted) {
             const matches = selection ? selection.paths.flatMap((path) => {
               const match = matchMapping(mappings, selection.side, path);
               return match?.mapping.id === mapping.id ? [match] : [];
@@ -455,21 +558,44 @@ export function useMappedComparison({
         }
       }));
     } finally {
-      if (session.current === current) {
-        current.indexingCount = Math.max(0, current.indexingCount - 1);
-        if (current.indexingCount === 0) setIndexing(false);
+      commitState(current, (target) => {
         if (all) {
-          current.checkingAll = false;
-          setCheckingAll(false);
+          target.manualCount = Math.max(0, target.manualCount - 1);
+          if (target.manualCount === 0) {
+            target.checkingAll = false;
+            target.manualProgress = null;
+          }
+        } else {
+          target.backgroundCount = Math.max(0, target.backgroundCount - 1);
+          if (target.backgroundCount === 0) {
+            target.indexing = false;
+            target.backgroundProgress = null;
+          }
         }
-      }
+      });
     }
-  }, [scope, mappings, mount, indexLocal, indexRemote, check, visibleMatches]);
+  }, [scope, mappings, mount, indexLocal, indexRemote, check, visibleMatches, commitState]);
 
+  const previousIndexTrigger = useRef<{ cacheKey?: string; enabled: boolean; refreshVersion: number }>({
+    cacheKey,
+    enabled: false,
+    refreshVersion,
+  });
   useEffect(() => {
-    if (!active) return;
-    if (indexLocal && indexRemote) void refreshIndex();
-  }, [active, refreshIndex, refreshVersion, indexLocal, indexRemote, check, visibleMatches]);
+    if (!active || !indexLocal || !indexRemote) {
+      previousIndexTrigger.current = { cacheKey, enabled: false, refreshVersion };
+      return;
+    }
+    const prev = previousIndexTrigger.current;
+    previousIndexTrigger.current = { cacheKey, enabled: true, refreshVersion };
+    const current = session.current;
+    const justEnabledSameScope = prev.cacheKey === cacheKey && !prev.enabled;
+    const refreshChanged = prev.cacheKey === cacheKey && prev.refreshVersion !== refreshVersion;
+    if (!persistent || justEnabledSameScope || refreshChanged || (!current?.state.indexed && (current?.state.backgroundCount ?? 0) === 0)) {
+      void refreshIndex();
+    }
+  }, [active, cacheKey, persistent, refreshIndex, refreshVersion, indexLocal, indexRemote]);
+
   const previousRefresh = useRef(refreshVersion);
   useEffect(() => {
     if (previousRefresh.current !== refreshVersion && active && !(indexLocal && indexRemote)) void check(visibleMatches.map(({ match }) => match), false);
@@ -494,6 +620,8 @@ export function useMappedComparison({
     ready,
     checkingAll,
     indexing,
+    backgroundProgress,
+    manualProgress,
     checkPaths,
     refreshPaths: checkPaths,
     refreshAll(force = false) { if (indexLocal && indexRemote) void refreshIndex(force); else void check(visibleMatches.map(({ match }) => match), false); },

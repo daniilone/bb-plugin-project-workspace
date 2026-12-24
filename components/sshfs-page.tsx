@@ -33,7 +33,7 @@ import {
 } from "../lib/workspace-extensions";
 import {
   EMPTY_WORKSPACE_HIERARCHY,
-  defaultSpaceForHierarchy,
+  effectiveAssignmentForProject,
   isGlobalBuiltInTabEnabled,
   isGlobalPluginEnabled,
   isSpaceBuiltInTabEnabled,
@@ -70,6 +70,8 @@ import type { EditorRevealTarget } from "./code-editor";
 import type { FileSearchMatch, FileSearchOptions, FileSearchResult } from "../lib/file-search-contract";
 import { isWindowsProjectPath, openProjectFile, projectFolderHandle, validProjectEntryName, type ProjectFolderHandle } from "./project-files";
 import { comparisonLabels, isExcluded, mappingsInRepository, matchMapping, setComparisonExcluded, useMappedComparison, type RemoteListing, type VisibleComparisonEntry } from "./compare-files";
+import { ComparisonProgressBar } from "./comparison-dot";
+import { useBackgroundSyncPreference } from "./comparison-store";
 import { activateProjectServer, FolderMappingDialog, mappingPath, mappingRelative, projectWorkspace, readProjectBindings, storeProjectBindings, type FolderMapping } from "./project-folders";
 import { RemoteBrowser, type RemoteFileActions, type RemoteSelection } from "./remote-browser";
 import { ConfigDialog, type CredentialChanges } from "./config-dialog";
@@ -220,19 +222,15 @@ export function SshFsPage({
     [registeredProjectTabs],
   );
   const projectTabContext = useMemo<WorkspaceTabContext>(() => {
-    const assignedEnvId = fileProject ? hierarchy.projectAssignments[fileProject] ?? null : null;
-    const assignedEnv = assignedEnvId
-      ? hierarchy.environments.find((env) => env.id === assignedEnvId) ?? null
-      : null;
-    const fallbackSpace = assignedEnv ? null : defaultSpaceForHierarchy(hierarchy);
+    const assignment = fileProject ? effectiveAssignmentForProject(hierarchy, fileProject) : null;
     return {
       scopeKind: "project",
       scopeId: fileProject,
       scopeName: heading ?? fileProject,
       projectId: fileProject || null,
       backingProjectId: fileProject || null,
-      spaceId: assignedEnv?.spaceId ?? fallbackSpace?.id ?? null,
-      environmentId: assignedEnv?.id ?? null,
+      spaceId: assignment?.spaceId ?? null,
+      environmentId: assignment?.kind === "environment" ? assignment.environmentId : null,
     };
   }, [fileProject, heading, hierarchy]);
   const isProjectPluginActive = useCallback((candidatePluginId: string) => (
@@ -420,10 +418,18 @@ export function SshFsPage({
   }, [fileProject, fileSearch?.project, filesTabEnabled, openCurrentFileSearch, projectTool]);
 
   const mount = binding?.mount;
-  const [backgroundSync, setBackgroundSync] = useState(false);
-  useEffect(() => {
-    setBackgroundSync(false);
-  }, [fileProject, mount]);
+  const syncKey = fileProject !== "" && mount !== undefined ? JSON.stringify([fileProject, mount]) : undefined;
+  const [backgroundSync, setBackgroundSync] = useBackgroundSyncPreference(syncKey);
+  const mappingsSignature = useMemo(() => JSON.stringify(mappings.map((entry) => [
+    entry.id,
+    entry.localRoot ?? null,
+    entry.remoteRoot,
+    entry.comparisonExcludes ?? [],
+    entry.comparisonIncludes ?? [],
+  ])), [mappings]);
+  const comparisonCacheKey = fileProject !== "" && mount !== undefined
+    ? JSON.stringify([fileProject, repositoryKey ?? "", mount, mappingsSignature])
+    : undefined;
   const readRemoteFolder = useCallback((path: string) => rpc.call("fs_list", { mount: mount!, path: path || "." }), [rpc, mount]);
   const readLocalSearchFolders = useCallback(async (path: string) => {
     const { entries } = await gitRpc.call("project_directory", { ...destination!, path });
@@ -446,7 +452,20 @@ export function SshFsPage({
   }, [readRemoteFolder]);
   const indexLocal = useCallback((mapping: FolderMapping) => gitRpc.call("project_index", { ...destination!, path: mapping.localRoot || "", excludes: mapping.comparisonExcludes, includes: mapping.comparisonIncludes }), [gitRpc, destination]);
   const indexRemote = useCallback((mapping: FolderMapping, force?: boolean) => rpc.call("fs_index", { mount: mount!, path: mapping.remoteRoot || ".", excludes: mapping.comparisonExcludes, includes: mapping.comparisonIncludes, force }), [rpc, mount]);
-  const { statuses, ready: canCheck, checkingAll, indexing, checkPath, checkPaths, checkAll, refreshAll, refreshPaths } = useMappedComparison({
+  const {
+    statuses,
+    ready: canCheck,
+    checkingAll,
+    indexing,
+    backgroundProgress,
+    manualProgress,
+    checkPath,
+    checkPaths,
+    checkAll,
+    refreshAll,
+    refreshPaths,
+  } = useMappedComparison({
+    cacheKey: comparisonCacheKey,
     mount: configs?.some((config) => config.name === mount && (config.connected || config.connectionState === "reconnecting")) ? mount : undefined,
     localRoot,
     localEntries,
@@ -1714,6 +1733,12 @@ export function SshFsPage({
                   <summary title="Connection, mapping and comparison" className="flex h-6 cursor-pointer list-none items-center gap-1 rounded px-1.5 text-xs hover:bg-state-hover [&::-webkit-details-marker]:hidden">
                     <Icon name="Settings" className="size-3.5 shrink-0" />
                     <span className="truncate">{mapping?.name ?? "File settings"}</span>
+                    {backgroundSync && (
+                      <span
+                        className={cn("size-1.5 shrink-0 rounded-full", indexing ? "animate-pulse bg-amber-500" : "bg-emerald-500")}
+                        aria-hidden="true"
+                      />
+                    )}
                   </summary>
                   <div className="absolute inset-x-1 top-full z-40 space-y-2 rounded-md border border-border bg-popover p-2 shadow-md">
                     <div role="group" aria-label="Server file settings" className="flex min-w-0 flex-col gap-2 py-1">
@@ -1789,6 +1814,16 @@ export function SshFsPage({
                 </details>
               )}
             </div>
+            {fileProject !== "" && effectiveWorkspaceView === "files" && (backgroundProgress !== null || manualProgress !== null) && (
+              <div className="space-y-1.5 border-b border-border bg-muted/20 px-2 py-1.5" aria-live="polite">
+                {backgroundProgress !== null && (
+                  <ComparisonProgressBar title="Background sync" progress={backgroundProgress} tone="background" />
+                )}
+                {manualProgress !== null && (
+                  <ComparisonProgressBar title="Manual check" progress={manualProgress} tone="manual" />
+                )}
+              </div>
+            )}
             <div className={cn("min-h-0 min-w-0 flex-1", fileSide !== "local" && "hidden")}>
             <LocalBrowser
               treeRef={localTree}

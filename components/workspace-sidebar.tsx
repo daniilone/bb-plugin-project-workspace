@@ -14,7 +14,8 @@ import { Input } from "@/components/ui/input";
 import { usePortalScopeProps } from "@/lib/portal-scope";
 import { cn } from "@/lib/utils";
 import {
-  effectiveEnvironmentIdForProject,
+  defaultSpaceForHierarchy,
+  effectiveAssignmentForProject,
   environmentsForSpace,
   projectIdsForEnvironment,
   projectIdsForSpace,
@@ -121,14 +122,21 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
     () => visibleProjects.filter(({ name }) => name.toLocaleLowerCase().includes(search)),
     [visibleProjects, search],
   );
-  const assignedEnvFor = useCallback(
-    (id: string): string | null => effectiveEnvironmentIdForProject(hierarchy, id),
+  const assignmentFor = useCallback(
+    (id: string) => effectiveAssignmentForProject(hierarchy, id),
     [hierarchy],
   );
+  const assignmentKeyFor = useCallback((id: string): string => {
+    const assignment = assignmentFor(id);
+    if (!assignment) return "unassigned";
+    return assignment.kind === "environment"
+      ? `env:${assignment.environmentId}`
+      : `space:${assignment.spaceId}`;
+  }, [assignmentFor]);
 
   const unassignedMatches = useMemo(
-    () => matches.filter(({ id }) => assignedEnvFor(id) === null),
-    [matches, assignedEnvFor],
+    () => matches.filter(({ id }) => assignmentFor(id) === null),
+    [matches, assignmentFor],
   );
   const order = visibleProjects.filter(({ kind }) => kind !== "personal").map(({ id }) => id);
   const canReorder = !moving && !refreshing && error === null;
@@ -158,7 +166,7 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
   };
 
   const canDropOnProject = (id: string) => draggedId !== null && draggedId !== id && canReorder
-    && assignedEnvFor(draggedId) === assignedEnvFor(id);
+    && assignmentKeyFor(draggedId) === assignmentKeyFor(id);
 
   const endDrag = () => {
     setDraggedId(null);
@@ -191,11 +199,27 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
   };
 
   const assignProjectToEnv = async (id: string, environmentId: string | null) => {
-    if (moving || assignedEnvFor(id) === environmentId) return;
+    const current = assignmentFor(id);
+    const currentEnvId = current?.kind === "environment" ? current.environmentId : null;
+    if (moving || (environmentId !== null && currentEnvId === environmentId)) return;
     setMoving(true);
     setMoveError(null);
     try {
       await mutateHierarchy({ action: "assign_project", projectId: id, environmentId });
+    } catch (cause) {
+      setMoveError(errorMessage(cause));
+    } finally {
+      setMoving(false);
+    }
+  };
+
+  const assignProjectToSpace = async (id: string, spaceId: string) => {
+    const current = assignmentFor(id);
+    if (moving || (current?.kind === "space" && current.spaceId === spaceId)) return;
+    setMoving(true);
+    setMoveError(null);
+    try {
+      await mutateHierarchy({ action: "assign_project", projectId: id, spaceId });
     } catch (cause) {
       setMoveError(errorMessage(cause));
     } finally {
@@ -240,11 +264,22 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
   };
 
   const finishEdit = (id: string) => {
-    if (editor?.kind === "create") {
+    const currentEditor = editor;
+    if (currentEditor?.kind === "create") {
       setQuery("");
+      if (currentEditor.target?.environmentId) {
+        void assignProjectToEnv(id, currentEditor.target.environmentId);
+      } else if (currentEditor.target?.spaceId) {
+        void assignProjectToSpace(id, currentEditor.target.spaceId);
+      } else {
+        const defaultSpace = defaultSpaceForHierarchy(hierarchy);
+        if (defaultSpace) {
+          void mutateHierarchy({ action: "assign_project", projectId: id, spaceId: defaultSpace.id }).catch(() => {});
+        }
+      }
       selectProject(id);
     }
-    if (editor?.kind === "delete") {
+    if (currentEditor?.kind === "delete") {
       if (id === projectId) {
         rememberWorkspaceSubPath(PROJECT_PICKER_PATH);
         navigate.toPluginPanel(WORKSPACE_PATH, { subPath: PROJECT_PICKER_PATH, replace: true });
@@ -257,7 +292,7 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
   const renderProjectItem = (
     project: WorkspaceProject,
     siblings: readonly string[],
-    options: { environmentId: string | null; indented?: boolean },
+    options: { environmentId: string | null; spaceId?: string | null; indented?: boolean },
   ) => {
     const { id, name, kind, sourcePath } = project;
     const active = id === projectId;
@@ -270,7 +305,7 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
     const previousId = siblings[index - 1];
     const nextId = siblings[index + 1];
     const standard = kind !== "personal";
-    const draggable = standard && canReorder && (siblings.length > 1 || hasEnvironments);
+    const draggable = standard && canReorder && (siblings.length > 1 || hasEnvironments || hasSpaces);
     const projectButton = (
       <Button
         variant="ghost"
@@ -325,7 +360,7 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
         }}
         className={cn(
           "flex min-w-0 items-center rounded-md",
-          options.indented && "pl-2",
+          options.indented && "pl-6",
           active && "bg-accent",
           dropTarget === id && "ring-1 ring-inset ring-ring",
         )}
@@ -354,9 +389,9 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
             </DropdownMenu.Trigger>
             <DropdownMenu.Portal>
               <DropdownMenu.Content {...portalScope} align="end" sideOffset={4} className="z-50 min-w-44 rounded-md border border-border bg-card p-1 text-foreground shadow-md">
-                {hasEnvironments && (
-                  <DropdownMenu.Item className={menuItemClass} onSelect={() => setHierarchyDialog({ kind: "move_project", project, currentEnvironmentId: options.environmentId })}>
-                    Move to environment…
+                {(hasSpaces || hasEnvironments) && (
+                  <DropdownMenu.Item className={menuItemClass} onSelect={() => setHierarchyDialog({ kind: "move_project", project, currentTargetId: options.environmentId ?? options.spaceId ?? null })}>
+                    Move to workspace…
                   </DropdownMenu.Item>
                 )}
                 <DropdownMenu.Item className={menuItemClass} disabled={!canReorder || previousId === undefined} onSelect={() => void moveProject(id, previousId)}>
@@ -382,11 +417,20 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
   const renderSpaceNode = (space: WorkspaceSpace, spaceIndex: number) => {
     const spaceEnvs = environmentsForSpace(hierarchy, space.id);
     const spaceNameMatches = space.name.toLocaleLowerCase().includes(search);
+    const directProjects = visibleProjects.filter((project) => {
+      const assignment = assignmentFor(project.id);
+      if (assignment?.kind !== "space" || assignment.spaceId !== space.id) return false;
+      if (!search || spaceNameMatches) return true;
+      return project.name.toLocaleLowerCase().includes(search);
+    });
     const matchingEnvs = spaceEnvs.filter((env) => {
       if (!search || spaceNameMatches || env.name.toLocaleLowerCase().includes(search)) return true;
-      return visibleProjects.some((p) => assignedEnvFor(p.id) === env.id && p.name.toLocaleLowerCase().includes(search));
+      return visibleProjects.some((p) => {
+        const assignment = assignmentFor(p.id);
+        return assignment?.kind === "environment" && assignment.environmentId === env.id && p.name.toLocaleLowerCase().includes(search);
+      });
     });
-    if (search && !spaceNameMatches && matchingEnvs.length === 0) return null;
+    if (search && !spaceNameMatches && matchingEnvs.length === 0 && directProjects.length === 0) return null;
 
     const expanded = search !== "" || !collapsedNodes.has(space.id);
     const activeSpace = scopeRoute?.kind === "space" && scopeRoute.id === space.id;
@@ -395,6 +439,10 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
     const nextSpace = hierarchy.spaces[spaceIndex + 1];
     const spaceDropKey = `space:${space.id}`;
     const canDropSpaceHere = draggedSpaceId !== null && draggedSpaceId !== space.id && !moving;
+    const draggedAssignment = draggedId !== null ? assignmentFor(draggedId) : null;
+    const canDropProjectHere = draggedId !== null && !moving
+      && !(draggedAssignment?.kind === "space" && draggedAssignment.spaceId === space.id);
+    const directMovable = directProjects.filter(({ kind }) => kind !== "personal").map(({ id }) => id);
 
     return (
       <li key={space.id} className="space-y-0.5">
@@ -408,7 +456,7 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
           }}
           onDragEnd={endDrag}
           onDragOver={(event) => {
-            if (!canDropSpaceHere) return;
+            if (!canDropSpaceHere && !canDropProjectHere) return;
             event.preventDefault();
             event.dataTransfer.dropEffect = "move";
             setDropTarget(spaceDropKey);
@@ -420,17 +468,24 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
             }
           }}
           onDrop={(event) => {
-            if (!canDropSpaceHere || draggedSpaceId === null) return;
+            if (canDropSpaceHere && draggedSpaceId !== null) {
+              event.preventDefault();
+              event.stopPropagation();
+              const fromIndex = hierarchy.spaces.findIndex((item) => item.id === draggedSpaceId);
+              void reorderSpace(draggedSpaceId, space.id, fromIndex !== -1 && fromIndex < spaceIndex);
+              endDrag();
+              return;
+            }
+            if (!canDropProjectHere || draggedId === null) return;
             event.preventDefault();
             event.stopPropagation();
-            const fromIndex = hierarchy.spaces.findIndex((item) => item.id === draggedSpaceId);
-            void reorderSpace(draggedSpaceId, space.id, fromIndex !== -1 && fromIndex < spaceIndex);
+            void assignProjectToSpace(draggedId, space.id);
             endDrag();
           }}
           className={cn(
             "flex min-w-0 items-center rounded-md",
             activeSpace && "bg-accent",
-            dropTarget === spaceDropKey && "ring-1 ring-inset ring-ring",
+            dropTarget === spaceDropKey && "bg-accent/60 ring-1 ring-inset ring-ring",
           )}
         >
           <Button
@@ -471,6 +526,9 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
             </DropdownMenu.Trigger>
             <DropdownMenu.Portal>
               <DropdownMenu.Content {...portalScope} align="end" sideOffset={4} className="z-50 min-w-44 rounded-md border border-border bg-card p-1 text-foreground shadow-md">
+                <DropdownMenu.Item className={menuItemClass} onSelect={() => setEditor({ kind: "create", target: { spaceId: space.id, label: space.name } })}>
+                  New project
+                </DropdownMenu.Item>
                 <DropdownMenu.Item className={menuItemClass} onSelect={() => setHierarchyDialog({ kind: "create_environment", space })}>
                   New environment
                 </DropdownMenu.Item>
@@ -505,15 +563,19 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
         </div>
 
         {expanded && (
-          <ul aria-label={`Environments in ${space.name}`} className="ml-3 space-y-0.5 border-l border-border/60 pl-1.5">
-            {matchingEnvs.length === 0 ? (
+          <ul aria-label={`Items in ${space.name}`} className="ml-3 space-y-0.5 border-l border-border/60 pl-1.5">
+            {directProjects.map((project) =>
+              renderProjectItem(project, directMovable, { environmentId: null, spaceId: space.id, indented: true }),
+            )}
+            {matchingEnvs.map((env, envIndex) => renderEnvironmentNode(space, env, spaceEnvs, envIndex, spaceNameMatches))}
+            {directProjects.length === 0 && matchingEnvs.length === 0 && (
               <li className="flex items-center justify-between px-2 py-1 text-xs text-muted-foreground">
-                <span>No environments</span>
+                <span>Drop projects here</span>
                 <Button type="button" variant="ghost" size="sm" className="h-6 px-1.5 text-xs" onClick={() => setHierarchyDialog({ kind: "create_environment", space })}>
-                  + Add
+                  + Env
                 </Button>
               </li>
-            ) : matchingEnvs.map((env, envIndex) => renderEnvironmentNode(space, env, spaceEnvs, envIndex, spaceNameMatches))}
+            )}
           </ul>
         )}
       </li>
@@ -529,7 +591,8 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
   ) => {
     const envNameMatches = env.name.toLocaleLowerCase().includes(search);
     const envProjects = visibleProjects.filter((project) => {
-      if (assignedEnvFor(project.id) !== env.id) return false;
+      const assignment = assignmentFor(project.id);
+      if (assignment?.kind !== "environment" || assignment.environmentId !== env.id) return false;
       if (!search || spaceNameMatches || envNameMatches) return true;
       return project.name.toLocaleLowerCase().includes(search);
     });
@@ -537,7 +600,10 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
     const activeEnv = scopeRoute?.kind === "environment" && scopeRoute.id === env.id;
     const envActivity = projectActivity.get(env.backingProjectId);
     const envDropKey = `env:${env.id}`;
-    const canDropProjectHere = draggedId !== null && assignedEnvFor(draggedId) !== env.id && !moving;
+    const draggedEnvAssignment = draggedId !== null ? assignmentFor(draggedId) : null;
+    const canDropProjectHere = draggedId !== null
+      && !(draggedEnvAssignment?.kind === "environment" && draggedEnvAssignment.environmentId === env.id)
+      && !moving;
     const canDropEnvHere = draggedEnv !== null && draggedEnv.id !== env.id && draggedEnv.spaceId === env.spaceId && !moving;
     const prevEnv = allSpaceEnvs[envIndex - 1];
     const nextEnv = allSpaceEnvs[envIndex + 1];
@@ -625,6 +691,9 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
             </DropdownMenu.Trigger>
             <DropdownMenu.Portal>
               <DropdownMenu.Content {...portalScope} align="end" sideOffset={4} className="z-50 min-w-44 rounded-md border border-border bg-card p-1 text-foreground shadow-md">
+                <DropdownMenu.Item className={menuItemClass} onSelect={() => setEditor({ kind: "create", target: { environmentId: env.id, label: `${space.name} / ${env.name}` } })}>
+                  New project
+                </DropdownMenu.Item>
                 <DropdownMenu.Item className={menuItemClass} disabled={moving || prevEnv === undefined} onSelect={() => void reorderEnvironment(env.id, prevEnv.id, false)}>
                   Move up
                 </DropdownMenu.Item>
@@ -659,7 +728,7 @@ export function WorkspaceSidebar({ subPath }: { subPath: string }) {
           <ul aria-label={`Projects in ${env.name}`} className="ml-3 space-y-0.5 border-l border-border/50 pl-1">
             {envProjects.length === 0 ? (
               <li className="px-2 py-1 text-xs text-muted-foreground">Drop projects here</li>
-            ) : envProjects.map((project) => renderProjectItem(project, envMovable, { environmentId: env.id }))}
+            ) : envProjects.map((project) => renderProjectItem(project, envMovable, { environmentId: env.id, indented: true }))}
           </ul>
         )}
       </li>

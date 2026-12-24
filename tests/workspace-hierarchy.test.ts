@@ -3,8 +3,14 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
   WORKSPACE_HIERARCHY_CHANGED,
   WORKSPACE_HIERARCHY_ROUTE,
+  directProjectIdsForSpace,
+  effectiveAssignmentForProject,
+  effectiveEnvironmentIdForProject,
+  effectiveSpaceIdForProject,
   isBackingProjectId,
+  projectIdsForSpace,
   workspaceHierarchyResponseSchema,
+  workspacePluginStateFromHierarchy,
 } from "../lib/workspace-hierarchy";
 import { registerWorkspaceHierarchy } from "../lib/workspace-hierarchy-server";
 import {
@@ -135,7 +141,7 @@ function createFakeApi() {
     return { status: res.status, json };
   }
 
-  return { call, projects, folders, threads, published };
+  return { call, projects, folders, threads, published, kv };
 }
 
 describe("workspace hierarchy server & routes", () => {
@@ -154,12 +160,10 @@ describe("workspace hierarchy server & routes", () => {
     expect(createdSpace.status).toBe(200);
     const h1 = workspaceHierarchyResponseSchema.parse(createdSpace.json);
     expect(h1.spaces).toHaveLength(2);
+    expect(h1.environments).toHaveLength(0);
     const defaultSpace = h1.spaces.find((s) => s.isDefault);
-    const defaultEnv = h1.environments.find((e) => e.isDefault);
     expect(defaultSpace?.name).toBe("Other Projects");
-    expect(defaultEnv?.name).toBe("Projects");
     expect((await api.call("POST", { action: "delete_space", spaceId: defaultSpace!.id })).status).toBe(400);
-    expect((await api.call("POST", { action: "delete_environment", environmentId: defaultEnv!.id })).status).toBe(400);
 
     const space = h1.spaces.find((s) => !s.isDefault)!;
     expect(api.projects.get(space.backingProjectId)?.name).toBe("[Space] Global App");
@@ -194,29 +198,111 @@ describe("workspace hierarchy server & routes", () => {
     expect(api.projects.get(space.backingProjectId)?.name).toBe("[Space] Platform");
     expect(api.projects.get(dev.backingProjectId)?.name).toBe("[Env] Platform / dev");
 
-    // Delete dev with archive -> moves proj_front to default env (does NOT delete proj_front), archives dev threads, resyncs space
+    // Delete dev with archive -> moves proj_front to default space (does NOT delete proj_front), archives dev threads, resyncs space
     api.threads.set("thr_dev_1", { id: "thr_dev_1", projectId: dev.backingProjectId, archivedAt: null });
     const afterDeleteDev = await api.call("POST", { action: "delete_environment", environmentId: dev.id, threadDisposal: "archive" });
     expect(afterDeleteDev.status).toBe(200);
     const h3 = workspaceHierarchyResponseSchema.parse(afterDeleteDev.json);
-    expect(h3.projectAssignments.proj_front).toBe(defaultEnv!.id);
+    expect(h3.projectAssignments.proj_front).toBe(defaultSpace!.id);
     expect(api.projects.has("proj_front")).toBe(true);
     expect(api.threads.get("thr_dev_1")?.archivedAt).not.toBeNull();
     expect(isBackingProjectId(h3, dev.backingProjectId)).toBe(true);
     expect((api.folders.get(space.backingProjectId) ?? []).map((f) => f.path)).toEqual(["/repos/back"]);
 
-    // Delete space with delete -> moves proj_back to default env (keeps proj_back), deletes backing projects
+    // Delete space with delete -> moves proj_back to default space (keeps proj_back), deletes backing projects
     const afterDeleteSpace = await api.call("POST", { action: "delete_space", spaceId: space.id, threadDisposal: "delete" });
     expect(afterDeleteSpace.status).toBe(200);
     const h4 = workspaceHierarchyResponseSchema.parse(afterDeleteSpace.json);
     expect(h4.spaces).toHaveLength(1);
     expect(h4.spaces[0].isDefault).toBe(true);
-    expect(h4.environments).toHaveLength(1);
-    expect(h4.environments[0].isDefault).toBe(true);
-    expect(h4.projectAssignments).toEqual({ proj_front: defaultEnv!.id, proj_back: defaultEnv!.id });
+    expect(h4.environments).toHaveLength(0);
+    expect(h4.projectAssignments).toEqual({ proj_front: defaultSpace!.id, proj_back: defaultSpace!.id });
     expect(api.projects.has("proj_back")).toBe(true);
     expect(api.projects.has(space.backingProjectId)).toBe(false);
     expect(api.projects.has(prod.backingProjectId)).toBe(false);
     expect(api.published.some((event) => event.channel === WORKSPACE_HIERARCHY_CHANGED)).toBe(true);
+  });
+
+  it("places projects directly in a space with optional environments and syncs folders", async () => {
+    const api = createFakeApi();
+
+    const createdSpace = await api.call("POST", { action: "create_space", name: "Solo Workspace", rootPath: "/scopes/solo" });
+    expect(createdSpace.status).toBe(200);
+    const h1 = workspaceHierarchyResponseSchema.parse(createdSpace.json);
+    const defaultSpace = h1.spaces.find((s) => s.isDefault)!;
+    const space = h1.spaces.find((s) => !s.isDefault)!;
+
+    // Unassigned projects default directly to Other Projects (no default environment)
+    expect(effectiveAssignmentForProject(h1, "proj_back")).toEqual({ kind: "space", spaceId: defaultSpace.id });
+    expect(effectiveEnvironmentIdForProject(h1, "proj_back")).toBeNull();
+
+    // Assign both projects directly to the space (no environments created in this space)
+    const assignBack = await api.call("POST", { action: "assign_project", projectId: "proj_back", spaceId: space.id });
+    expect(assignBack.status).toBe(200);
+    const assignFront = await api.call("POST", { action: "assign_project", projectId: "proj_front", spaceId: space.id });
+    expect(assignFront.status).toBe(200);
+    const h2 = workspaceHierarchyResponseSchema.parse(assignFront.json);
+
+    expect(h2.projectAssignments.proj_back).toBe(space.id);
+    expect(h2.projectAssignments.proj_front).toBe(space.id);
+    expect(effectiveAssignmentForProject(h2, "proj_back")).toEqual({ kind: "space", spaceId: space.id });
+    expect(effectiveSpaceIdForProject(h2, "proj_back")).toBe(space.id);
+    expect(effectiveEnvironmentIdForProject(h2, "proj_back")).toBeNull();
+    expect(directProjectIdsForSpace(h2, space.id).sort()).toEqual(["proj_back", "proj_front"]);
+    expect(projectIdsForSpace(h2, space.id).sort()).toEqual(["proj_back", "proj_front"]);
+    expect(workspacePluginStateFromHierarchy(h2).projectSpaceIds.proj_back).toBe(space.id);
+    expect((api.folders.get(space.backingProjectId) ?? []).map((f) => f.path).sort()).toEqual(["/repos/back", "/repos/front"]);
+
+    // Optionally add an environment and move one project into it while keeping the other directly in the space
+    const createdEnv = await api.call("POST", { action: "create_environment", spaceId: space.id, name: "staging", rootPath: "/scopes/staging" });
+    expect(createdEnv.status).toBe(200);
+    const h3 = workspaceHierarchyResponseSchema.parse(createdEnv.json);
+    const staging = h3.environments.find((e) => e.spaceId === space.id)!;
+
+    // Reject passing both spaceId and environmentId
+    const bothRes = await api.call("POST", {
+      action: "assign_project",
+      projectId: "proj_back",
+      spaceId: space.id,
+      environmentId: staging.id,
+    });
+    expect(bothRes.status).toBe(400);
+
+    await api.call("POST", { action: "assign_project", projectId: "proj_back", environmentId: staging.id });
+    expect((api.folders.get(staging.backingProjectId) ?? []).map((f) => f.path)).toEqual(["/repos/back"]);
+    expect((api.folders.get(space.backingProjectId) ?? []).map((f) => f.path).sort()).toEqual(["/repos/back", "/repos/front"]);
+
+    // Move project from environment back to workspace root
+    const movedBack = await api.call("POST", { action: "assign_project", projectId: "proj_back", spaceId: space.id });
+    expect(movedBack.status).toBe(200);
+    const h4 = workspaceHierarchyResponseSchema.parse(movedBack.json);
+    expect(h4.projectAssignments.proj_back).toBe(space.id);
+    expect((api.folders.get(staging.backingProjectId) ?? []).map((f) => f.path)).toEqual([]);
+    expect((api.folders.get(space.backingProjectId) ?? []).map((f) => f.path).sort()).toEqual(["/repos/back", "/repos/front"]);
+
+    // Deleting the space moves its direct projects to Other Projects without deleting them
+    const deleted = await api.call("POST", { action: "delete_space", spaceId: space.id, threadDisposal: "delete" });
+    expect(deleted.status).toBe(200);
+    const h5 = workspaceHierarchyResponseSchema.parse(deleted.json);
+    expect(h5.projectAssignments).toEqual({ proj_back: defaultSpace.id, proj_front: defaultSpace.id });
+    expect(api.projects.has("proj_back")).toBe(true);
+    expect(api.projects.has("proj_front")).toBe(true);
+  });
+
+  it("migrates legacy wenv_default environment projects directly into Other Projects", async () => {
+    const api = createFakeApi();
+    api.kv.set("workspace-hierarchy", {
+      spaces: [{ id: "spc_default", name: "Other Projects", backingProjectId: "proj_spc_default", isDefault: true }],
+      environments: [{ id: "wenv_default", spaceId: "spc_default", name: "Projects", backingProjectId: "proj_env_default", isDefault: true }],
+      projectAssignments: { proj_back: "wenv_default" },
+      archivedBackingProjectIds: [],
+    });
+
+    const res = await api.call("GET");
+    expect(res.status).toBe(200);
+    const migrated = workspaceHierarchyResponseSchema.parse(res.json);
+    expect(migrated.environments).toHaveLength(0);
+    expect(migrated.projectAssignments).toEqual({ proj_back: "spc_default" });
+    expect(migrated.archivedBackingProjectIds).toContain("proj_env_default");
   });
 });

@@ -5,11 +5,9 @@ import { join } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { workspaceScopeKey } from "./workspace-extensions";
 import {
-  DEFAULT_ENVIRONMENT_NAME,
   DEFAULT_SPACE_NAME,
   WORKSPACE_HIERARCHY_CHANGED,
   WORKSPACE_HIERARCHY_ROUTE,
-  defaultEnvironmentForHierarchy,
   defaultSpaceForHierarchy,
   environmentBackingName,
   environmentsForSpace,
@@ -264,27 +262,24 @@ export function registerWorkspaceHierarchy(bb: BbPluginApi) {
       }
     }
 
-    let defaultEnv = defaultEnvironmentForHierarchy(state);
-    if (!defaultEnv) {
-      const id = "wenv_default";
-      try {
-        const backingProjectId = await createBackingProject(
-          bb,
-          id,
-          environmentBackingName(defaultSpace.name, DEFAULT_ENVIRONMENT_NAME),
-        );
-        defaultEnv = {
-          id,
-          spaceId: defaultSpace.id,
-          name: DEFAULT_ENVIRONMENT_NAME,
-          backingProjectId,
-          isDefault: true,
-        };
-        state.environments.push(defaultEnv);
-        changed = true;
-      } catch {
-        return changed;
+    // Migrate away any legacy built-in default environment (wenv_default) so projects live directly in Other Projects.
+    const legacyDefaultEnvs = state.environments.filter((env) => env.isDefault === true || env.id === "wenv_default");
+    if (legacyDefaultEnvs.length > 0) {
+      const legacyEnvIds = new Set(legacyDefaultEnvs.map((env) => env.id));
+      for (const [projectId, targetId] of Object.entries(state.projectAssignments)) {
+        if (legacyEnvIds.has(targetId)) {
+          state.projectAssignments[projectId] = defaultSpace.id;
+        }
       }
+      for (const env of legacyDefaultEnvs) {
+        if (!state.archivedBackingProjectIds.includes(env.backingProjectId)) {
+          state.archivedBackingProjectIds.push(env.backingProjectId);
+        }
+        delete state.scopePluginTabs[workspaceScopeKey("environment", env.id)];
+        delete state.scopeTabOrders[workspaceScopeKey("environment", env.id)];
+      }
+      state.environments = state.environments.filter((env) => !legacyEnvIds.has(env.id));
+      changed = true;
     }
 
     return changed;
@@ -354,10 +349,10 @@ export function registerWorkspaceHierarchy(bb: BbPluginApi) {
           }
           const envs = environmentsForSpace(state, space.id);
           const envIdSet = new Set(envs.map((env) => env.id));
-          const fallbackEnv = defaultEnvironmentForHierarchy(state);
-          for (const [projectId, assignedEnvId] of Object.entries(state.projectAssignments)) {
-            if (envIdSet.has(assignedEnvId)) {
-              if (fallbackEnv) state.projectAssignments[projectId] = fallbackEnv.id;
+          const fallbackSpace = defaultSpaceForHierarchy(state);
+          for (const [projectId, assignedTargetId] of Object.entries(state.projectAssignments)) {
+            if (assignedTargetId === space.id || envIdSet.has(assignedTargetId)) {
+              if (fallbackSpace && fallbackSpace.id !== space.id) state.projectAssignments[projectId] = fallbackSpace.id;
               else delete state.projectAssignments[projectId];
             }
           }
@@ -373,8 +368,8 @@ export function registerWorkspaceHierarchy(bb: BbPluginApi) {
           delete state.disabledSpaceBuiltInTabs[space.id];
           state.environments = state.environments.filter((env) => env.spaceId !== space.id);
           state.spaces = state.spaces.filter((item) => item.id !== space.id);
-          if (fallbackEnv) {
-            await syncScopeIds(bb, state, [fallbackEnv.id], [fallbackEnv.spaceId], warnings);
+          if (fallbackSpace && fallbackSpace.id !== space.id) {
+            await syncScopeIds(bb, state, [], [fallbackSpace.id], warnings);
           }
         } else if (action.action === "reorder_space") {
           state.spaces = reorderList(state.spaces, action.spaceId, action.targetSpaceId, Boolean(action.after));
@@ -411,10 +406,10 @@ export function registerWorkspaceHierarchy(bb: BbPluginApi) {
           if (env.isDefault) {
             return Response.json({ error: "The default environment cannot be deleted" }, { status: 400 });
           }
-          const fallbackEnv = defaultEnvironmentForHierarchy(state);
+          const fallbackSpace = defaultSpaceForHierarchy(state);
           for (const [projectId, assignedEnvId] of Object.entries(state.projectAssignments)) {
             if (assignedEnvId === env.id) {
-              if (fallbackEnv) state.projectAssignments[projectId] = fallbackEnv.id;
+              if (fallbackSpace) state.projectAssignments[projectId] = fallbackSpace.id;
               else delete state.projectAssignments[projectId];
             }
           }
@@ -422,9 +417,8 @@ export function registerWorkspaceHierarchy(bb: BbPluginApi) {
           delete state.scopePluginTabs[workspaceScopeKey("environment", env.id)];
           delete state.scopeTabOrders[workspaceScopeKey("environment", env.id)];
           state.environments = state.environments.filter((item) => item.id !== env.id);
-          const affectedEnvs = fallbackEnv ? [fallbackEnv.id] : [];
-          const affectedSpaces = fallbackEnv ? [env.spaceId, fallbackEnv.spaceId] : [env.spaceId];
-          await syncScopeIds(bb, state, affectedEnvs, affectedSpaces, warnings);
+          const affectedSpaces = fallbackSpace ? [env.spaceId, fallbackSpace.id] : [env.spaceId];
+          await syncScopeIds(bb, state, [], affectedSpaces, warnings);
         } else if (action.action === "reorder_environment") {
           const source = state.environments.find((item) => item.id === action.environmentId);
           const target = state.environments.find((item) => item.id === action.targetEnvironmentId);
@@ -436,33 +430,48 @@ export function registerWorkspaceHierarchy(bb: BbPluginApi) {
           if (isBackingProjectId(state, action.projectId)) {
             return Response.json({ error: "Cannot assign a space or environment scope project" }, { status: 400 });
           }
-          const resolvedEnvId = action.environmentId ?? defaultEnvironmentForHierarchy(state)?.id ?? null;
-          if (resolvedEnvId !== null) {
-            const targetEnv = state.environments.find((item) => item.id === resolvedEnvId);
+          if (action.environmentId && action.spaceId) {
+            return Response.json({ error: "Specify either spaceId or environmentId, not both" }, { status: 400 });
+          }
+          let resolvedTargetId: string | null = null;
+          if (action.environmentId) {
+            const targetEnv = state.environments.find((item) => item.id === action.environmentId);
             if (!targetEnv) return Response.json({ error: "Environment not found" }, { status: 404 });
+            resolvedTargetId = targetEnv.id;
+          } else if (action.spaceId) {
+            const targetSpace = state.spaces.find((item) => item.id === action.spaceId);
+            if (!targetSpace) return Response.json({ error: "Space not found" }, { status: 404 });
+            resolvedTargetId = targetSpace.id;
+          } else {
+            resolvedTargetId = defaultSpaceForHierarchy(state)?.id ?? null;
           }
           try {
             await bb.sdk.projects.get({ projectId: action.projectId });
           } catch {
             return Response.json({ error: "Project not available" }, { status: 404 });
           }
-          const prevEnvId = state.projectAssignments[action.projectId];
-          const prevEnv = prevEnvId ? state.environments.find((item) => item.id === prevEnvId) : undefined;
-          const nextEnv = resolvedEnvId ? state.environments.find((item) => item.id === resolvedEnvId) : undefined;
+          const prevTargetId = state.projectAssignments[action.projectId];
 
-          if (resolvedEnvId === null) delete state.projectAssignments[action.projectId];
-          else state.projectAssignments[action.projectId] = resolvedEnvId;
+          if (resolvedTargetId === null) delete state.projectAssignments[action.projectId];
+          else state.projectAssignments[action.projectId] = resolvedTargetId;
 
           const affectedEnvs: string[] = [];
           const affectedSpaces: string[] = [];
-          if (prevEnv) {
-            affectedEnvs.push(prevEnv.id);
-            affectedSpaces.push(prevEnv.spaceId);
-          }
-          if (nextEnv) {
-            affectedEnvs.push(nextEnv.id);
-            affectedSpaces.push(nextEnv.spaceId);
-          }
+          const recordAffected = (targetId: string | null | undefined) => {
+            if (!targetId) return;
+            const env = state.environments.find((item) => item.id === targetId);
+            if (env) {
+              affectedEnvs.push(env.id);
+              affectedSpaces.push(env.spaceId);
+              return;
+            }
+            const space = state.spaces.find((item) => item.id === targetId);
+            if (space) {
+              affectedSpaces.push(space.id);
+            }
+          };
+          recordAffected(prevTargetId);
+          recordAffected(resolvedTargetId);
           await syncScopeIds(bb, state, affectedEnvs, affectedSpaces, warnings);
         } else if (action.action === "sync_folders") {
           const envIds = action.environmentId

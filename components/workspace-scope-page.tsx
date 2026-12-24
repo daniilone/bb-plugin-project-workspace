@@ -230,7 +230,8 @@ export function WorkspaceScopePage({
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
             {route.kind === "space" ? (
               <span>
-                {envCount} {envCount === 1 ? "environment" : "environments"} · {childProjectIds.length} {childProjectIds.length === 1 ? "project" : "projects"}
+                {envCount > 0 ? `${envCount} ${envCount === 1 ? "environment" : "environments"} · ` : ""}
+                {childProjectIds.length} {childProjectIds.length === 1 ? "project" : "projects"}
               </span>
             ) : (
               <span title={childProjectNames.join(", ") || undefined}>

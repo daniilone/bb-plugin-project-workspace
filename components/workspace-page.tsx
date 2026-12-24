@@ -3,7 +3,7 @@ import { useBbNavigate } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import {
-  effectiveEnvironmentIdForProject,
+  effectiveAssignmentForProject,
   environmentsForSpace,
   findScopeByBackingProjectId,
   type HierarchyAction,
@@ -123,7 +123,7 @@ function ProjectPicker({ projects, hierarchy, error, onOpen, onOpenSpace, onOpen
     [projects, hierarchy],
   );
   const unassignedProjects = useMemo(
-    () => visibleProjects.filter((project) => effectiveEnvironmentIdForProject(hierarchy, project.id) === null),
+    () => visibleProjects.filter((project) => effectiveAssignmentForProject(hierarchy, project.id) === null),
     [visibleProjects, hierarchy],
   );
 
@@ -150,6 +150,10 @@ function ProjectPicker({ projects, hierarchy, error, onOpen, onOpenSpace, onOpen
                 <div className="space-y-3">
                   {hierarchy.spaces.map((space) => {
                     const envs = environmentsForSpace(hierarchy, space.id);
+                    const directProjects = visibleProjects.filter((project) => {
+                      const assignment = effectiveAssignmentForProject(hierarchy, project.id);
+                      return assignment?.kind === "space" && assignment.spaceId === space.id;
+                    });
                     return (
                       <div key={space.id} className="rounded-lg border border-border bg-card p-4 space-y-3">
                         <div className="flex items-center justify-between gap-2">
@@ -165,45 +169,66 @@ function ProjectPicker({ projects, hierarchy, error, onOpen, onOpenSpace, onOpen
                             + Environment
                           </Button>
                         </div>
-                        {envs.length === 0 ? (
-                          <p className="text-xs text-muted-foreground">No environments yet.</p>
+                        {directProjects.length === 0 && envs.length === 0 ? (
+                          <p className="text-xs text-muted-foreground">No projects or environments yet.</p>
                         ) : (
-                          <div className="grid gap-2 sm:grid-cols-2">
-                            {envs.map((env) => {
-                              const envProjects = visibleProjects.filter(
-                                (project) => effectiveEnvironmentIdForProject(hierarchy, project.id) === env.id,
-                              );
-                              return (
-                                <div key={env.id} className="rounded-md border border-border/70 bg-background/60 p-3 space-y-2">
-                                  <button
-                                    type="button"
-                                    className="flex w-full min-w-0 items-center justify-between gap-2 text-left text-sm font-medium hover:underline"
-                                    onClick={() => onOpenEnvironment(env.id)}
-                                  >
-                                    <span className="truncate">{env.name}</span>
-                                    <Icon name="ChevronRight" className="size-3.5 shrink-0 text-muted-foreground" />
-                                  </button>
-                                  {envProjects.length === 0 ? (
-                                    <p className="text-xs text-muted-foreground">No projects</p>
-                                  ) : (
-                                    <ul className="space-y-1">
-                                      {envProjects.map((project) => (
-                                        <li key={project.id}>
-                                          <button
-                                            type="button"
-                                            className="flex w-full min-w-0 items-center gap-2 rounded px-2 py-1 text-left text-xs hover:bg-accent"
-                                            onClick={() => onOpen(project.id)}
-                                          >
-                                            <Icon name="FolderOpen" className="size-3.5 shrink-0 text-muted-foreground" />
-                                            <span className="min-w-0 flex-1 truncate">{project.name}</span>
-                                          </button>
-                                        </li>
-                                      ))}
-                                    </ul>
-                                  )}
-                                </div>
-                              );
-                            })}
+                          <div className="space-y-3">
+                            {directProjects.length > 0 && (
+                              <ul className="grid gap-1.5 sm:grid-cols-2">
+                                {directProjects.map((project) => (
+                                  <li key={project.id}>
+                                    <button
+                                      type="button"
+                                      className="flex w-full min-w-0 items-center gap-2 rounded-md border border-border/70 bg-background/60 px-3 py-2 text-left text-xs font-medium hover:bg-accent"
+                                      onClick={() => onOpen(project.id)}
+                                    >
+                                      <Icon name="FolderOpen" className="size-3.5 shrink-0 text-muted-foreground" />
+                                      <span className="min-w-0 flex-1 truncate">{project.name}</span>
+                                    </button>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                            {envs.length > 0 && (
+                              <div className="grid gap-2 sm:grid-cols-2">
+                                {envs.map((env) => {
+                                  const envProjects = visibleProjects.filter((project) => {
+                                    const assignment = effectiveAssignmentForProject(hierarchy, project.id);
+                                    return assignment?.kind === "environment" && assignment.environmentId === env.id;
+                                  });
+                                  return (
+                                    <div key={env.id} className="rounded-md border border-border/70 bg-background/60 p-3 space-y-2">
+                                      <button
+                                        type="button"
+                                        className="flex w-full min-w-0 items-center justify-between gap-2 text-left text-sm font-medium hover:underline"
+                                        onClick={() => onOpenEnvironment(env.id)}
+                                      >
+                                        <span className="truncate">{env.name}</span>
+                                        <Icon name="ChevronRight" className="size-3.5 shrink-0 text-muted-foreground" />
+                                      </button>
+                                      {envProjects.length === 0 ? (
+                                        <p className="text-xs text-muted-foreground">No projects</p>
+                                      ) : (
+                                        <ul className="space-y-1">
+                                          {envProjects.map((project) => (
+                                            <li key={project.id}>
+                                              <button
+                                                type="button"
+                                                className="flex w-full min-w-0 items-center gap-2 rounded px-2 py-1 text-left text-xs hover:bg-accent"
+                                                onClick={() => onOpen(project.id)}
+                                              >
+                                                <Icon name="FolderOpen" className="size-3.5 shrink-0 text-muted-foreground" />
+                                                <span className="min-w-0 flex-1 truncate">{project.name}</span>
+                                              </button>
+                                            </li>
+                                          ))}
+                                        </ul>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
