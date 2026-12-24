@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { EditorView } from "@codemirror/view";
 import { language, syntaxTree } from "@codemirror/language";
+import { classHighlighter, highlightTree } from "@lezer/highlight";
 import { renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import type * as SdkApp from "@get-bb/plugin-sdk/app";
 import { rpcContract } from "../contract";
@@ -1623,6 +1624,44 @@ describe("Remote file editor", () => {
     );
     slot.lifecycle.unmount();
   });
+
+  it.each([".env", "config/.env.local", "config/.env.production.example", "config/backend.env"])(
+    "highlights dotenv syntax in %s",
+    async (path) => {
+      const content = 'export URL="https://example.test/#section" # link\nMODE=production # default\nNOTE="first\n# second"\n';
+      const slot = renderSlot<
+        { subPath: string; params: unknown },
+        typeof rpcContract
+      >(
+        { component: RemoteFileEditor },
+        { subPath: "", params: { mount: "prod", path } },
+        { experimental_rpcContract: rpcContract, rpc: editorRpc({ path, content }) },
+      );
+
+      const view = await findEditor(slot.container);
+      await waitFor(() => expect(view.state.facet(language)?.name).toBe("dotenv"));
+      const tokens: Array<[string, string]> = [];
+      highlightTree(syntaxTree(view.state), classHighlighter, (from, to, style) => {
+        tokens.push([content.slice(from, to).trimEnd(), style]);
+      });
+      expect(tokens).toEqual([
+        ["export", "tok-keyword"],
+        ["URL", "tok-variableName tok-definition"],
+        ["=", "tok-operator"],
+        ['"https://example.test/#section"', "tok-string"],
+        ["# link", "tok-comment"],
+        ["MODE", "tok-variableName tok-definition"],
+        ["=", "tok-operator"],
+        ["production", "tok-string"],
+        ["# default", "tok-comment"],
+        ["NOTE", "tok-variableName tok-definition"],
+        ["=", "tok-operator"],
+        ['"first', "tok-string"],
+        ['# second"', "tok-string"],
+      ]);
+      slot.lifecycle.unmount();
+    },
+  );
 
   it("restores an unsaved draft when the tab remounts", async () => {
     const props = { subPath: "", params: { mount: "prod", path: "README.md" } };

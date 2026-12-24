@@ -19,8 +19,11 @@ import { openSearchPanel } from "@codemirror/search";
 import { Compartment, EditorState, Prec, type Extension } from "@codemirror/state";
 import { Decoration, EditorView, keymap, ViewPlugin, type DecorationSet, type ViewUpdate } from "@codemirror/view";
 import { tags, type Tag } from "@lezer/highlight";
+import { dotenvLanguage } from "./dotenv-language";
 import { Button } from "./ui/button";
 import type { PluginCodeThemeData } from "@get-bb/plugin-sdk/app";
+
+const editorLanguages = [dotenvLanguage, ...languages];
 
 interface EditorColors {
   background: string;
@@ -536,7 +539,7 @@ export function RemoteCodeEditor({
     const view = viewRef.current;
     if (view === null) return;
 
-    const description = LanguageDescription.matchFilename(languages, path);
+    const description = LanguageDescription.matchFilename(editorLanguages, path);
     view.dispatch({ effects: languageCompartment.reconfigure([]) });
     if (description === null) return;
 
