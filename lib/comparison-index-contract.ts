@@ -1,7 +1,12 @@
 import { z } from "zod";
 
 export const indexEntrySchema = z.object({
-  path: z.string(), kind: z.enum(["file", "dir"]), size: z.number(), mtimeMs: z.number().nullable(),
+  path: z.string(),
+  kind: z.enum(["file", "dir"]),
+  size: z.number(),
+  mtimeMs: z.number().nullable(),
+  ctimeMs: z.number().nullable().optional(),
+  indexedAt: z.number().optional(),
 });
 export const treeSnapshotSchema = z.object({
   root: z.string(), generation: z.number(), entries: z.array(indexEntrySchema), complete: z.boolean(),

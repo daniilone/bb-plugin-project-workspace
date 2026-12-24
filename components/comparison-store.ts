@@ -1,5 +1,16 @@
 import { useSyncExternalStore } from "react";
+import type { IndexEntry } from "../lib/comparison-index-contract";
 import type { ComparisonProgress, ComparisonStatus } from "./compare-files";
+
+export interface MappingSnapshotState {
+  local: Map<string, IndexEntry>;
+  remote: Map<string, IndexEntry>;
+  localComplete: Set<string>;
+  remoteComplete: Set<string>;
+  localListed: Set<string>;
+  remoteListed: Set<string>;
+  scannedAt: Map<string, number>;
+}
 
 export interface ComparisonScopeSnapshot {
   results: ReadonlyMap<string, ComparisonStatus>;
@@ -7,15 +18,18 @@ export interface ComparisonScopeSnapshot {
   indexing: boolean;
   backgroundProgress: ComparisonProgress | null;
   manualProgress: ComparisonProgress | null;
+  indexError: string | null;
 }
 
 export interface ComparisonScopeState {
   results: ReadonlyMap<string, ComparisonStatus>;
+  snapshots: Map<string, MappingSnapshotState>;
   indexed: boolean;
   checkingAll: boolean;
   indexing: boolean;
   backgroundProgress: ComparisonProgress | null;
   manualProgress: ComparisonProgress | null;
+  indexError: string | null;
   latest: Map<string, number>;
   pendingPaths: Map<string, Set<string>>;
   sequence: number;
@@ -33,6 +47,7 @@ const emptySnapshot: ComparisonScopeSnapshot = {
   indexing: false,
   backgroundProgress: null,
   manualProgress: null,
+  indexError: null,
 };
 
 const backgroundSyncEnabled = new Set<string>();
@@ -51,14 +66,125 @@ function notifyScope(key: string): void {
   for (const listener of listeners) listener();
 }
 
+export function createMappingSnapshotState(): MappingSnapshotState {
+  return {
+    local: new Map(),
+    remote: new Map(),
+    localComplete: new Set(),
+    remoteComplete: new Set(),
+    localListed: new Set(),
+    remoteListed: new Set(),
+    scannedAt: new Map(),
+  };
+}
+
+export function getOrCreateMappingSnapshot(state: ComparisonScopeState, mappingId: string): MappingSnapshotState {
+  let snapshot = state.snapshots.get(mappingId);
+  if (snapshot === undefined) {
+    snapshot = createMappingSnapshotState();
+    state.snapshots.set(mappingId, snapshot);
+  }
+  return snapshot;
+}
+
+function isUnderPrefix(path: string, prefix: string): boolean {
+  if (!path) return false;
+  if (!prefix) return true;
+  return path.startsWith(prefix + "/");
+}
+
+function isDirectChild(path: string, prefix: string): boolean {
+  if (!path) return false;
+  if (!prefix) return !path.includes("/");
+  if (!path.startsWith(prefix + "/")) return false;
+  return !path.slice(prefix.length + 1).includes("/");
+}
+
+/**
+ * Incrementally merge fresh entries for a prefix into one side of a unified snapshot.
+ * Only writes entries whose kind, size, or mtimeMs changed (or that are new), and
+ * removes deleted entries when the scan for this prefix is complete.
+ */
+export function mergeSnapshotSubtree(
+  entries: Map<string, IndexEntry>,
+  completeSet: Set<string>,
+  listedSet: Set<string>,
+  prefix: string,
+  incoming: readonly IndexEntry[],
+  options: { recursive: boolean; complete: boolean },
+): boolean {
+  const seen = new Set<string>();
+  let changed = false;
+  if (prefix !== "") {
+    const existingDir = entries.get(prefix);
+    if (!existingDir || existingDir.kind !== "dir") {
+      entries.set(prefix, { path: prefix, kind: "dir", size: 0, mtimeMs: null });
+      changed = true;
+    }
+  }
+  for (const entry of incoming) {
+    seen.add(entry.path);
+    const prev = entries.get(entry.path);
+    if (!prev || prev.kind !== entry.kind || prev.size !== entry.size || prev.mtimeMs !== entry.mtimeMs) {
+      entries.set(entry.path, entry);
+      changed = true;
+    }
+  }
+  if (options.complete) {
+    if (options.recursive) {
+      for (const existingPath of [...entries.keys()]) {
+        if (isUnderPrefix(existingPath, prefix) && !seen.has(existingPath)) {
+          entries.delete(existingPath);
+          changed = true;
+        }
+      }
+      if (!completeSet.has(prefix)) {
+        completeSet.add(prefix);
+        changed = true;
+      }
+    } else {
+      const removedDirs: string[] = [];
+      for (const existingPath of [...entries.keys()]) {
+        if (isDirectChild(existingPath, prefix) && !seen.has(existingPath)) {
+          const prev = entries.get(existingPath);
+          entries.delete(existingPath);
+          changed = true;
+          if (prev?.kind === "dir") removedDirs.push(existingPath);
+        }
+      }
+      for (const dir of removedDirs) {
+        for (const existingPath of [...entries.keys()]) {
+          if (isUnderPrefix(existingPath, dir)) entries.delete(existingPath);
+        }
+        for (const p of [...completeSet]) {
+          if (p === dir || isUnderPrefix(p, dir)) completeSet.delete(p);
+        }
+        for (const p of [...listedSet]) {
+          if (p === dir || isUnderPrefix(p, dir)) listedSet.delete(p);
+        }
+      }
+    }
+    if (!listedSet.has(prefix)) {
+      listedSet.add(prefix);
+      changed = true;
+    }
+  } else if (options.recursive && completeSet.has(prefix)) {
+    completeSet.delete(prefix);
+    changed = true;
+  }
+  return changed;
+}
+
 export function createComparisonScopeState(): ComparisonScopeState {
   return {
     results: emptyResults,
+    snapshots: new Map(),
     indexed: false,
     checkingAll: false,
     indexing: false,
     backgroundProgress: null,
     manualProgress: null,
+    indexError: null,
     latest: new Map(),
     pendingPaths: new Map(),
     sequence: 0,
@@ -82,6 +208,7 @@ export function updateComparisonScope(
     indexing: state.indexing,
     backgroundProgress: state.backgroundProgress,
     manualProgress: state.manualProgress,
+    indexError: state.indexError,
   };
   if (cacheKey !== undefined) notifyScope(cacheKey);
 }

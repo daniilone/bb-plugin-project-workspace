@@ -2,7 +2,7 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { diffSnapshots, useMappedComparison, type RemoteListing } from "../components/compare-files";
-import { resetComparisonStore, useBackgroundSyncPreference } from "../components/comparison-store";
+import { createMappingSnapshotState, mergeSnapshotSubtree, resetComparisonStore, useBackgroundSyncPreference } from "../components/comparison-store";
 import type { TreeSnapshot } from "../lib/comparison-index-contract";
 import type { FolderMapping } from "../contract";
 import type { LocalFileHandle, LocalFolderHandle } from "../components/local-files";
@@ -405,5 +405,207 @@ describe("persistent comparison store and progress", () => {
       expect(result.current.manualProgress).toBeNull();
       expect(result.current.statuses.local.get("a")).toBe("changed");
     });
+  });
+
+  it("incrementally merges snapshot subtrees by mtimeMs, additions, and deletions", () => {
+    const snap = createMappingSnapshotState();
+    const initial = [
+      { path: "src", kind: "dir" as const, size: 0, mtimeMs: null },
+      { path: "src/a.ts", kind: "file" as const, size: 10, mtimeMs: 1000 },
+      { path: "src/b.ts", kind: "file" as const, size: 20, mtimeMs: 2000 },
+    ];
+    expect(mergeSnapshotSubtree(snap.local, snap.localComplete, snap.localListed, "src", initial, { recursive: true, complete: true })).toBe(true);
+    // Re-merging identical entries reports no change.
+    expect(mergeSnapshotSubtree(snap.local, snap.localComplete, snap.localListed, "src", initial, { recursive: true, complete: true })).toBe(false);
+    // Update mtimeMs of a.ts, remove b.ts, add c.ts.
+    const next = [
+      { path: "src", kind: "dir" as const, size: 0, mtimeMs: null },
+      { path: "src/a.ts", kind: "file" as const, size: 10, mtimeMs: 3000 },
+      { path: "src/c.ts", kind: "file" as const, size: 5, mtimeMs: 4000 },
+    ];
+    expect(mergeSnapshotSubtree(snap.local, snap.localComplete, snap.localListed, "src", next, { recursive: true, complete: true })).toBe(true);
+    expect(snap.local.get("src/a.ts")?.mtimeMs).toBe(3000);
+    expect(snap.local.has("src/b.ts")).toBe(false);
+    expect(snap.local.get("src/c.ts")?.size).toBe(5);
+  });
+
+  it("colors root files, one-sided folders, and each shared subfolder progressively as it completes", async () => {
+    const localRoot = makeLocalFolder("root", {
+      "root.txt": 10,
+      "only-local": { "x.txt": 1 },
+      fast: { "ok.txt": 5 },
+      slow: { "diff.txt": 7 },
+    });
+    const remote = makeRemoteReader({
+      "root.txt": 10,
+      fast: { "ok.txt": 5 },
+      slow: { "diff.txt": 99 },
+    });
+    const mappings: FolderMapping[] = [{ id: "m", name: "Main", localRoot: "", remoteRoot: "" }];
+    const localEntries = [
+      { path: "root.txt", file: true },
+      { path: "only-local", file: false },
+      { path: "fast", file: false },
+      { path: "slow", file: false },
+    ];
+    const remoteEntries = [
+      { path: "root.txt", file: true },
+      { path: "fast", file: false },
+      { path: "slow", file: false },
+    ];
+    let resolveSlowRemote!: (value: TreeSnapshot) => void;
+    const indexLocal = vi.fn(async (_m: FolderMapping, subpath?: string) => {
+      if (subpath === "fast") return snapshot([["ok.txt", "file", 5]]);
+      if (subpath === "slow") return snapshot([["diff.txt", "file", 7]]);
+      return snapshot([]);
+    });
+    const indexRemote = vi.fn((_m: FolderMapping, _force?: boolean, subpath?: string) => {
+      if (subpath === "fast") return Promise.resolve(snapshot([["ok.txt", "file", 5]]));
+      if (subpath === "slow") return new Promise<TreeSnapshot>((resolve) => { resolveSlowRemote = resolve; });
+      return Promise.resolve(snapshot([]));
+    });
+
+    const { result } = renderHook(() => useMappedComparison({
+      cacheKey: "proj-progressive:prod",
+      mount: "prod",
+      localRoot,
+      localEntries,
+      remoteEntries,
+      mappings,
+      remoteRead: remote.read,
+      refreshVersion: 0,
+      active: true,
+      indexLocal,
+      indexRemote,
+    }));
+
+    // Root file, one-sided folder, and fast subfolder are already colored while slow is still scanning!
+    await waitFor(() => {
+      expect(result.current.statuses.local.get("root.txt")).toBe("same");
+      expect(result.current.statuses.local.get("only-local")).toBe("local");
+      expect(result.current.statuses.local.get("fast")).toBe("same");
+      expect(result.current.statuses.local.get("slow")).toBe("unknown");
+      expect(result.current.backgroundProgress?.completed).toBe(1);
+      expect(result.current.backgroundProgress?.total).toBe(2);
+    });
+    // One-sided folder was never scanned.
+    expect(indexLocal).not.toHaveBeenCalledWith(expect.anything(), "only-local");
+    expect(indexRemote).not.toHaveBeenCalledWith(expect.anything(), expect.anything(), "only-local");
+
+    await act(async () => resolveSlowRemote(snapshot([["diff.txt", "file", 99]])));
+    await waitFor(() => {
+      expect(result.current.statuses.local.get("slow")).toBe("changed");
+      expect(result.current.statuses.local.get("fast")).toBe("same");
+      expect(result.current.backgroundProgress).toBeNull();
+    });
+  });
+
+  it("turns an opened folder green when all its files match, even without background sync", async () => {
+    const localRoot = makeLocalFolder("root", {
+      docs: {
+        "a.txt": 10,
+        "b.txt": 20,
+      },
+    });
+    const remote = makeRemoteReader({
+      docs: {
+        "a.txt": 10,
+        "b.txt": 20,
+      },
+    });
+    const mappings: FolderMapping[] = [{ id: "m", name: "Main", localRoot: "", remoteRoot: "" }];
+    const collapsed = [{ path: "docs", file: false }];
+    const expanded = [
+      { path: "docs", file: false },
+      { path: "docs/a.txt", file: true },
+      { path: "docs/b.txt", file: true },
+    ];
+
+    const { result, rerender } = renderHook(
+      ({ entries }: { entries: typeof collapsed }) => useMappedComparison({
+        cacheKey: "proj-open-dir:prod",
+        mount: "prod",
+        localRoot,
+        localEntries: entries,
+        remoteEntries: entries,
+        mappings,
+        remoteRead: remote.read,
+        refreshVersion: 0,
+        active: true,
+      }),
+      { initialProps: { entries: collapsed } },
+    );
+
+    // Before expanding, docs is unverified.
+    expect(result.current.statuses.local.get("docs")).toBe("unknown");
+
+    // User expands docs: its files are checked via the unified snapshot, and docs itself turns green!
+    rerender({ entries: expanded });
+    await waitFor(() => {
+      expect(result.current.statuses.local.get("docs/a.txt")).toBe("same");
+      expect(result.current.statuses.local.get("docs/b.txt")).toBe("same");
+      expect(result.current.statuses.local.get("docs")).toBe("same");
+    });
+  });
+
+  it("subdivides a timed-out folder into its child subfolders like a spider", async () => {
+    const localRoot = makeLocalFolder("root", {
+      big: {
+        "top.txt": 5,
+        sub1: { "a.txt": 10 },
+        sub2: { "b.txt": 20 },
+      },
+    });
+    const remote = makeRemoteReader({
+      big: {
+        "top.txt": 5,
+        sub1: { "a.txt": 10 },
+        sub2: { "b.txt": 20 },
+      },
+    });
+    const mappings: FolderMapping[] = [{ id: "m", name: "Main", localRoot: "", remoteRoot: "" }];
+    const entries = [
+      { path: "big", file: false },
+      { path: "big/top.txt", file: true },
+      { path: "big/sub1", file: false },
+      { path: "big/sub2", file: false },
+    ];
+    const indexLocal = vi.fn(async (_m: FolderMapping, subpath?: string) => {
+      if (subpath === "big/sub1") return snapshot([["a.txt", "file", 10]]);
+      if (subpath === "big/sub2") return snapshot([["b.txt", "file", 20]]);
+      return snapshot([]);
+    });
+    const indexRemote = vi.fn(async (_m: FolderMapping, _force?: boolean, subpath?: string) => {
+      if (subpath === "big") throw new Error("Index scan timed out");
+      if (subpath === "big/sub1") return snapshot([["a.txt", "file", 10]]);
+      if (subpath === "big/sub2") return snapshot([["b.txt", "file", 20]]);
+      return snapshot([]);
+    });
+
+    const { result } = renderHook(() => useMappedComparison({
+      cacheKey: "proj-subdivide:prod",
+      mount: "prod",
+      localRoot,
+      localEntries: entries,
+      remoteEntries: entries,
+      mappings,
+      remoteRead: remote.read,
+      refreshVersion: 0,
+      active: true,
+      indexLocal,
+      indexRemote,
+    }));
+
+    await waitFor(() => {
+      expect(result.current.indexing).toBe(false);
+      expect(result.current.indexError).toBeNull();
+      expect(result.current.statuses.local.get("big/top.txt")).toBe("same");
+      expect(result.current.statuses.local.get("big/sub1")).toBe("same");
+      expect(result.current.statuses.local.get("big/sub2")).toBe("same");
+      expect(result.current.statuses.local.get("big")).toBe("same");
+    });
+    expect(indexRemote).toHaveBeenCalledWith(expect.anything(), false, "big");
+    expect(indexRemote).toHaveBeenCalledWith(expect.anything(), false, "big/sub1");
+    expect(indexRemote).toHaveBeenCalledWith(expect.anything(), false, "big/sub2");
   });
 });

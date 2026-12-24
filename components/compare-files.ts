@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { FolderMapping, FsEntry } from "../contract";
-import type { TreeSnapshot } from "../lib/comparison-index-contract";
+import type { IndexEntry, TreeSnapshot } from "../lib/comparison-index-contract";
 import {
   createComparisonScopeState,
   getComparisonScopeSnapshot,
   getOrCreateComparisonScope,
+  getOrCreateMappingSnapshot,
+  mergeSnapshotSubtree,
   subscribeComparisonScope,
   updateComparisonScope,
   type ComparisonScopeSnapshot,
   type ComparisonScopeState,
+  type MappingSnapshotState,
 } from "./comparison-store";
 import { listLocalDirectory, lookupLocalDirectory, type LocalFolderHandle } from "./local-files";
 import { mappingPath, mappingRelative } from "./project-folders";
@@ -184,6 +187,7 @@ function createComparison(
   remoteRead: ReadRemoteFolder,
   signal: AbortSignal,
   run: ReturnType<typeof limitReads>,
+  snapshots?: Map<string, MappingSnapshotState>,
 ) {
   function memo<T>(read: (directory: MappingMatch) => Promise<T>) {
     const reads = new Map<string, Promise<T>>();
@@ -221,11 +225,64 @@ function createComparison(
 
   const localDirectory = memo(async (match) => {
     const directory = await lookupLocalDirectory(localRoot, mappingPath(match.mapping.localRoot ?? "", match.relative));
-    return directory === null ? null : index(match, await listLocalDirectory(directory), (entry) => entry.handle.name);
+    if (directory === null) return null;
+    const listed = await listLocalDirectory(directory);
+    if (snapshots) {
+      let snap = snapshots.get(match.mapping.id);
+      if (!snap) {
+        snap = {
+          local: new Map(),
+          remote: new Map(),
+          localComplete: new Set(),
+          remoteComplete: new Set(),
+          localListed: new Set(),
+          remoteListed: new Set(),
+          scannedAt: new Map(),
+        };
+        snapshots.set(match.mapping.id, snap);
+      }
+      const levelEntries: IndexEntry[] = [];
+      for (const item of listed) {
+        const path = joinRel(match.relative, item.handle.name);
+        if (item.kind === "directory") levelEntries.push({ path, kind: "dir", size: 0, mtimeMs: null });
+        else {
+          let size = item.handle.size;
+          let mtimeMs: number | null = null;
+          if (size === undefined) {
+            const file = await item.handle.getFile();
+            size = file.size;
+            mtimeMs = Number.isFinite(file.lastModified) ? file.lastModified : null;
+          }
+          levelEntries.push({ path, kind: "file", size, mtimeMs });
+        }
+      }
+      mergeSnapshotSubtree(snap.local, snap.localComplete, snap.localListed, match.relative, levelEntries, { recursive: false, complete: true });
+    }
+    return index(match, listed, (entry) => entry.handle.name);
   });
   const remoteDirectory = memo(async (match) => {
     try {
       const result = await remoteRead(mappingPath(match.mapping.remoteRoot, match.relative));
+      if (snapshots) {
+        let snap = snapshots.get(match.mapping.id);
+        if (!snap) {
+          snap = {
+            local: new Map(),
+            remote: new Map(),
+            localComplete: new Set(),
+            remoteComplete: new Set(),
+            localListed: new Set(),
+            remoteListed: new Set(),
+            scannedAt: new Map(),
+          };
+          snapshots.set(match.mapping.id, snap);
+        }
+        mergeSnapshotSubtree(
+          snap.remote, snap.remoteComplete, snap.remoteListed,
+          match.relative, toRemoteLevelEntries(match.relative, result.entries),
+          { recursive: false, complete: !result.truncated },
+        );
+      }
       return { ...index(match, result.entries, (entry) => entry.name), truncated: result.truncated };
     } catch (cause) {
       if (errorMessage(cause).endsWith(": not found")) return null;
@@ -294,6 +351,125 @@ function createComparison(
   return compare;
 }
 
+function isCovered(completeSet: ReadonlySet<string>, path: string): boolean {
+  if (completeSet.has("") || completeSet.has(path)) return true;
+  let current = path;
+  while (current !== "") {
+    current = parentRel(current);
+    if (completeSet.has(current)) return true;
+  }
+  return false;
+}
+
+function isParentKnown(listedSet: ReadonlySet<string>, completeSet: ReadonlySet<string>, path: string): boolean {
+  const parent = path === "" ? "" : parentRel(path);
+  return listedSet.has(parent) || isCovered(completeSet, parent);
+}
+
+/** Compare unified per-mapping snapshots supporting progressive subtree completeness. */
+export function diffUnifiedSnapshot(
+  snapshot: MappingSnapshotState,
+  mapping: FolderMapping,
+  mappings: readonly FolderMapping[],
+): Map<string, ComparisonStatus> {
+  const paths = new Set([...snapshot.local.keys(), ...snapshot.remote.keys(), ""]);
+  for (const path of [...paths]) {
+    let parent = path;
+    while (parent !== "") { parent = parentRel(parent); paths.add(parent); }
+  }
+  const result = new Map<string, ComparisonStatus>();
+  const descendants = new Map<string, { different: boolean; unknown: boolean }>();
+  for (const path of [...paths].sort((a, b) => b.split("/").length - a.split("/").length || b.length - a.length)) {
+    const match = { mapping, relative: path };
+    const l = snapshot.local.get(path), r = snapshot.remote.get(path);
+    let status: ComparisonStatus;
+    const isDir = path === "" || l?.kind === "dir" || r?.kind === "dir" || descendants.has(path)
+      || snapshot.localListed.has(path) || snapshot.remoteListed.has(path)
+      || snapshot.localComplete.has(path) || snapshot.remoteComplete.has(path);
+    if (isExcludedFromIndex(match, mappings)) status = "excluded";
+    else if (isDir) {
+      const children = descendants.get(path);
+      if (l && r && l.kind !== r.kind) status = "changed";
+      else if (path !== "" && !l && r) status = isParentKnown(snapshot.localListed, snapshot.localComplete, path) ? "server" : "unknown";
+      else if (path !== "" && l && !r) status = isParentKnown(snapshot.remoteListed, snapshot.remoteComplete, path) ? "local" : "unknown";
+      else if (children?.different) status = "changed";
+      else {
+        const localKnown = isCovered(snapshot.localComplete, path) || snapshot.localListed.has(path);
+        const remoteKnown = isCovered(snapshot.remoteComplete, path) || snapshot.remoteListed.has(path);
+        status = (!localKnown || !remoteKnown || children?.unknown) ? "unknown" : "same";
+      }
+    } else if (!l) status = isParentKnown(snapshot.localListed, snapshot.localComplete, path) ? "server" : "unknown";
+    else if (!r) status = isParentKnown(snapshot.remoteListed, snapshot.remoteComplete, path) ? "local" : "unknown";
+    else status = l.kind === r.kind && l.size === r.size ? "same" : "changed";
+    result.set(path, status);
+    if (path) {
+      const child = descendants.get(path);
+      const parent = parentRel(path);
+      const aggregate = descendants.get(parent) ?? { different: false, unknown: false };
+      aggregate.different ||= !!child?.different || status === "changed" || status === "local" || status === "server";
+      aggregate.unknown ||= !!child?.unknown || status === "unknown";
+      descendants.set(parent, aggregate);
+    }
+  }
+  return result;
+}
+
+function prefixEntries(prefix: string, entries: readonly IndexEntry[]): IndexEntry[] {
+  if (!prefix) return [...entries];
+  return entries.map((entry) => ({ ...entry, path: joinRel(prefix, entry.path) }));
+}
+
+function hasIncludedDescendant(mapping: FolderMapping, relative: string): boolean {
+  return (mapping.comparisonIncludes ?? []).some((inc) => {
+    const desc = mappingRelative(relative, inc);
+    return desc !== null && desc !== "";
+  });
+}
+
+async function listLocalLevelEntries(
+  localRoot: LocalFolderHandle,
+  mapping: FolderMapping,
+  prefix: string,
+  signal: AbortSignal,
+): Promise<IndexEntry[] | null> {
+  signal.throwIfAborted();
+  const directory = await lookupLocalDirectory(localRoot, mappingPath(mapping.localRoot ?? "", prefix));
+  if (directory === null) return null;
+  const listed = await listLocalDirectory(directory);
+  const result: IndexEntry[] = [];
+  for (const item of listed) {
+    signal.throwIfAborted();
+    const path = joinRel(prefix, item.handle.name);
+    if (item.kind === "directory") {
+      result.push({ path, kind: "dir", size: 0, mtimeMs: null });
+    } else {
+      let size = item.handle.size;
+      let mtimeMs: number | null = null;
+      if (size === undefined) {
+        const file = await item.handle.getFile();
+        size = file.size;
+        mtimeMs = Number.isFinite(file.lastModified) ? file.lastModified : null;
+      }
+      result.push({ path, kind: "file", size, mtimeMs });
+    }
+  }
+  return result;
+}
+
+function toRemoteLevelEntries(prefix: string, entries: readonly FsEntry[]): IndexEntry[] {
+  const result: IndexEntry[] = [];
+  for (const entry of entries) {
+    if (entry.kind !== "file" && entry.kind !== "dir") continue;
+    result.push({
+      path: joinRel(prefix, entry.name),
+      kind: entry.kind,
+      size: entry.kind === "dir" ? 0 : entry.size,
+      mtimeMs: entry.mtimeMs,
+    });
+  }
+  return result;
+}
+
 function stageProgressLabel(localDone: number, remoteDone: number, totalTargets: number): string {
   if (localDone >= totalTargets && remoteDone >= totalTargets) return "Comparing…";
   if (localDone >= totalTargets) return "Scanning server…";
@@ -313,8 +489,8 @@ export function useMappedComparison({
   remoteRead: ReadRemoteFolder;
   refreshVersion: number;
   active: boolean;
-  indexLocal?: (mapping: FolderMapping) => Promise<TreeSnapshot>;
-  indexRemote?: (mapping: FolderMapping, force?: boolean) => Promise<TreeSnapshot>;
+  indexLocal?: (mapping: FolderMapping, subpath?: string) => Promise<TreeSnapshot>;
+  indexRemote?: (mapping: FolderMapping, force?: boolean, subpath?: string) => Promise<TreeSnapshot>;
 }) {
   const scope = useMemo(() => ({ cacheKey, mount, localRoot, mappings, remoteRead }), [cacheKey, mount, localRoot, mappings, remoteRead]);
   const persistent = cacheKey !== undefined;
@@ -332,8 +508,9 @@ export function useMappedComparison({
       indexing: false,
       backgroundProgress: null,
       manualProgress: null,
+      indexError: null,
     });
-  const { results, checkingAll, indexing, backgroundProgress, manualProgress } = snapshot;
+  const { results, checkingAll, indexing, backgroundProgress, manualProgress, indexError } = snapshot;
 
   const session = useRef<{
     scope: typeof scope;
@@ -421,7 +598,7 @@ export function useMappedComparison({
       }
     });
 
-    const compare = createComparison(localRoot, mappings, remoteRead, controller.signal, run);
+    const compare = createComparison(localRoot, mappings, remoteRead, controller.signal, run, state.snapshots);
     try {
       await Promise.all(matches.map(async (match) => {
         const key = comparisonKey(match);
@@ -432,6 +609,14 @@ export function useMappedComparison({
           if ((latest.get(key) ?? 0) <= version) {
             latest.set(key, version);
             const next = new Map(target.results);
+            const snap = target.snapshots.get(match.mapping.id);
+            if (snap) {
+              const diff = diffUnifiedSnapshot(snap, match.mapping, mappings);
+              for (const [relative, diffStatus] of diff) {
+                const diffKey = comparisonKey({ mapping: match.mapping, relative });
+                if (diffStatus !== "unknown" || !next.has(diffKey)) next.set(diffKey, diffStatus);
+              }
+            }
             next.set(key, status);
             target.results = next;
           }
@@ -466,45 +651,152 @@ export function useMappedComparison({
     return [...matches.values()];
   }, [localEntries, remoteEntries, mappings]);
 
+  const syncDirectoryLevel = useCallback(async (mapping: FolderMapping, dir: string) => {
+    const current = session.current;
+    if (!current || current.scope !== scope || localRoot === null || mount === undefined) return;
+    const { state } = current;
+    const signal = state.controller.signal;
+    const snapshot = getOrCreateMappingSnapshot(state, mapping.id);
+    snapshot.scannedAt.set(dir, Date.now());
+    try {
+      const [localDirEntries, remoteListing] = await Promise.all([
+        listLocalLevelEntries(localRoot, mapping, dir, signal).catch(() => null),
+        remoteRead(mappingPath(mapping.remoteRoot, dir)).catch(() => null),
+      ]);
+      if (signal.aborted) return;
+      let changed = false;
+      if (localDirEntries !== null) {
+        changed = mergeSnapshotSubtree(
+          snapshot.local, snapshot.localComplete, snapshot.localListed,
+          dir, localDirEntries, { recursive: false, complete: true },
+        ) || changed;
+      }
+      if (remoteListing !== null) {
+        changed = mergeSnapshotSubtree(
+          snapshot.remote, snapshot.remoteComplete, snapshot.remoteListed,
+          dir, toRemoteLevelEntries(dir, remoteListing.entries), { recursive: false, complete: !remoteListing.truncated },
+        ) || changed;
+      }
+      if (changed || state.results.size === 0) {
+        const diff = diffUnifiedSnapshot(snapshot, mapping, mappings);
+        commitState(current, (target) => {
+          const next = new Map(target.results);
+          for (const [relative, status] of diff) {
+            const key = comparisonKey({ mapping, relative });
+            if (status !== "unknown" || !next.has(key)) next.set(key, status);
+          }
+          target.results = next;
+        });
+      }
+    } catch {
+      // Ignore transient directory listing failures.
+    }
+  }, [scope, localRoot, mount, remoteRead, mappings, commitState]);
+
   useEffect(() => {
-    if (!active || (indexLocal && indexRemote)) return;
-    const files = visibleMatches.filter(({ file }) => file).map(({ match }) => match);
-    void check(files, false);
-  }, [active, check, visibleMatches, indexLocal, indexRemote]);
+    if (!active || (indexLocal && indexRemote) || localRoot === null || mount === undefined) return;
+    const rootMappings = new Map<string, FolderMapping>();
+    for (const { match, file } of visibleMatches) {
+      if (!file || parentRel(match.relative) !== "") continue;
+      if (!rootMappings.has(match.mapping.id)) rootMappings.set(match.mapping.id, match.mapping);
+    }
+    for (const mapping of rootMappings.values()) {
+      void syncDirectoryLevel(mapping, "");
+    }
+  }, [active, localRoot, mount, visibleMatches, indexLocal, indexRemote, syncDirectoryLevel]);
+
+  const applyMappingDiff = useCallback((
+    current: { scope: typeof scope; state: ComparisonScopeState },
+    mapping: FolderMapping,
+    snapshot: MappingSnapshotState,
+    selection?: ReadonlySet<string>,
+    markIndexed = false,
+  ) => {
+    const diff = diffUnifiedSnapshot(snapshot, mapping, mappings);
+    commitState(current, (target) => {
+      const next = new Map(target.results);
+      if (selection) {
+        for (const relative of selection) next.delete(comparisonKey({ mapping, relative }));
+      } else {
+        for (const key of next.keys()) {
+          try { if (JSON.parse(key)[0] === mapping.id) next.delete(key); } catch { /* ignore */ }
+        }
+      }
+      for (const [relative, status] of diff) {
+        if (!selection || selection.has(relative)) next.set(comparisonKey({ mapping, relative }), status);
+      }
+      target.results = next;
+      if (markIndexed) target.indexed = true;
+    });
+  }, [mappings, commitState]);
+
+  const refreshSubtree = useCallback(async (mapping: FolderMapping, subpath: string, force = true) => {
+    const current = session.current;
+    if (!current || current.scope !== scope || !indexLocal || !indexRemote || !mount) return;
+    const { state } = current;
+    if (!state.indexController || state.indexController.signal.aborted) state.indexController = new AbortController();
+    const activeIndexSignal = state.indexController.signal;
+    const snapshot = getOrCreateMappingSnapshot(state, mapping.id);
+    snapshot.scannedAt.set(subpath, Date.now());
+    try {
+      const [local, remote] = await Promise.all([
+        indexLocal(mapping, subpath),
+        indexRemote(mapping, force, subpath),
+      ]);
+      if (state.controller.signal.aborted || activeIndexSignal.aborted) return;
+      if (local.error || remote.error) return;
+      const localChanged = mergeSnapshotSubtree(
+        snapshot.local, snapshot.localComplete, snapshot.localListed,
+        subpath, prefixEntries(subpath, local.entries), { recursive: true, complete: local.complete },
+      );
+      const remoteChanged = mergeSnapshotSubtree(
+        snapshot.remote, snapshot.remoteComplete, snapshot.remoteListed,
+        subpath, prefixEntries(subpath, remote.entries), { recursive: true, complete: remote.complete },
+      );
+      if (localChanged || remoteChanged || state.results.size === 0) {
+        applyMappingDiff(current, mapping, snapshot);
+      }
+    } catch {
+      // Keep existing snapshot results if a subfolder refresh fails.
+    }
+  }, [scope, mount, indexLocal, indexRemote, applyMappingDiff]);
 
   const refreshIndex = useCallback(async (force = false, selection?: { side: "local" | "remote"; paths: readonly string[] }, all = false) => {
     const current = session.current;
     if (!current || current.scope !== scope || !indexLocal || !indexRemote || !mount || (all && current.state.checkingAll)) return;
+    if (!all && !selection && current.state.backgroundCount > 0) return;
     const targets = mappings.filter((mapping) => mapping.localRoot !== undefined && (!selection || selection.paths.some((path) => matchMapping(mappings, selection.side, path)?.mapping.id === mapping.id)));
     if (targets.length === 0) return;
     const { state } = current;
     const version = ++state.sequence;
     if (!state.indexController || state.indexController.signal.aborted) state.indexController = new AbortController();
     const activeIndexSignal = state.indexController.signal;
-    const totalSteps = targets.length * 2;
-    let localDone = 0;
-    let remoteDone = 0;
-    const updateProgress = () => {
-      const progress: ComparisonProgress = {
-        completed: localDone + remoteDone,
-        total: totalSteps,
-        label: stageProgressLabel(localDone, remoteDone, targets.length),
-      };
+    const setProgress = (progress: ComparisonProgress) => {
       commitState(current, (target) => {
         if (all) target.manualProgress = progress;
         else target.backgroundProgress = progress;
       });
     };
 
+    const totalStages = targets.length * 2;
+    let localDone = 0;
+    let remoteDone = 0;
+    const updateStageProgress = () => setProgress({
+      completed: localDone + remoteDone,
+      total: totalStages,
+      label: stageProgressLabel(localDone, remoteDone, targets.length),
+    });
+
     commitState(current, (target) => {
+      target.indexError = null;
       if (all) {
         target.manualCount += 1;
         target.checkingAll = true;
-        target.manualProgress = { completed: 0, total: totalSteps, label: stageProgressLabel(0, 0, targets.length) };
+        target.manualProgress = { completed: 0, total: totalStages, label: stageProgressLabel(0, 0, targets.length) };
       } else {
         target.backgroundCount += 1;
         target.indexing = true;
-        target.backgroundProgress = { completed: 0, total: totalSteps, label: stageProgressLabel(0, 0, targets.length) };
+        target.backgroundProgress = { completed: 0, total: totalStages, label: stageProgressLabel(0, 0, targets.length) };
       }
     });
 
@@ -518,37 +810,201 @@ export function useMappedComparison({
           if (match?.mapping.id === mapping.id) pending.add(match.relative);
         }
         state.latest.set(marker, version);
-        try {
+        const snapshot = getOrCreateMappingSnapshot(state, mapping.id);
+
+        const runFullMappingIndex = async () => {
           const [local, remote] = await Promise.all([
             indexLocal(mapping).then((result) => {
               localDone += 1;
-              if (!state.controller.signal.aborted && !activeIndexSignal.aborted) updateProgress();
+              if (!state.controller.signal.aborted && !activeIndexSignal.aborted) updateStageProgress();
               return result;
             }),
             indexRemote(mapping, force).then((result) => {
               remoteDone += 1;
-              if (!state.controller.signal.aborted && !activeIndexSignal.aborted) updateProgress();
+              if (!state.controller.signal.aborted && !activeIndexSignal.aborted) updateStageProgress();
               return result;
             }),
           ]);
           if (state.controller.signal.aborted || activeIndexSignal.aborted || state.latest.get(marker) !== version) return;
-          const diff = diffSnapshots(local, remote, mapping, mappings);
+          if (local.error || remote.error) {
+            if (state.results.size === 0) throw new Error(local.error ?? remote.error);
+            return;
+          }
+          mergeSnapshotSubtree(
+            snapshot.local, snapshot.localComplete, snapshot.localListed,
+            "", local.entries, { recursive: true, complete: local.complete },
+          );
+          mergeSnapshotSubtree(
+            snapshot.remote, snapshot.remoteComplete, snapshot.remoteListed,
+            "", remote.entries, { recursive: true, complete: remote.complete },
+          );
+          snapshot.scannedAt.set("", Date.now());
           const selected = new Set<string>();
           if (selection) for (const path of pending) {
             let relative = path;
             for (;;) { selected.add(relative); if (!relative) break; relative = parentRel(relative); }
           }
           state.pendingPaths.delete(mapping.id);
-          commitState(current, (target) => {
-            const next = new Map(target.results);
-            if (selection) for (const relative of selected) next.delete(comparisonKey({ mapping, relative }));
-            else for (const key of next.keys()) { try { if (JSON.parse(key)[0] === mapping.id) next.delete(key); } catch { /* ignore */ } }
-            for (const [relative, status] of diff) if (!selection || selected.has(relative)) next.set(comparisonKey({ mapping, relative }), status);
-            target.results = next;
-            if (!selection) target.indexed = true;
-          });
-        } catch {
+          applyMappingDiff(current, mapping, snapshot, selection ? selected : undefined, !selection);
+        };
+
+        try {
+          // Progressive folder-by-folder indexing when we have localRoot and no selective subset:
+          // 1) Immediately list root on both sides so root files and one-sided folders color right away.
+          // 2) Scan each shared top-level folder and commit its status to the unified snapshot as soon as it finishes.
+          if (!selection && localRoot !== null) {
+            const [localRootEntries, remoteListing] = await Promise.all([
+              listLocalLevelEntries(localRoot, mapping, "", activeIndexSignal).catch(() => null),
+              remoteRead(mapping.remoteRoot).catch(() => null),
+            ]);
+            if (state.controller.signal.aborted || activeIndexSignal.aborted || state.latest.get(marker) !== version) return;
+            if (localRootEntries !== null && remoteListing !== null && !remoteListing.truncated) {
+              const remoteRootEntries = toRemoteLevelEntries("", remoteListing.entries);
+              mergeSnapshotSubtree(
+                snapshot.local, snapshot.localComplete, snapshot.localListed,
+                "", localRootEntries, { recursive: false, complete: true },
+              );
+              mergeSnapshotSubtree(
+                snapshot.remote, snapshot.remoteComplete, snapshot.remoteListed,
+                "", remoteRootEntries, { recursive: false, complete: true },
+              );
+              applyMappingDiff(current, mapping, snapshot);
+
+              const localDirs = new Set(localRootEntries.filter((e) => e.kind === "dir").map((e) => e.path));
+              const remoteDirs = new Set(remoteRootEntries.filter((e) => e.kind === "dir").map((e) => e.path));
+              const sharedDirs = [...localDirs].filter((dir) =>
+                remoteDirs.has(dir) && (
+                  !isExcludedFromIndex({ mapping, relative: dir }, mappings) || hasIncludedDescendant(mapping, dir)
+                ),
+              );
+
+              if (sharedDirs.length === 0) {
+                snapshot.localComplete.add("");
+                snapshot.remoteComplete.add("");
+                snapshot.scannedAt.set("", Date.now());
+                state.pendingPaths.delete(mapping.id);
+                applyMappingDiff(current, mapping, snapshot, undefined, true);
+                return;
+              }
+
+              let completedDirs = 0;
+              let totalDirs = sharedDirs.length;
+              let allComplete = true;
+              const queue = [...sharedDirs];
+              const subdivided = new Set<string>();
+              setProgress({ completed: 0, total: totalDirs, label: "Scanning folders…" });
+
+              const subdivideDir = async (dir: string): Promise<boolean> => {
+                if (subdivided.has(dir) || dir.split("/").length >= 8) return false;
+                subdivided.add(dir);
+                const [localDirEntries, remoteDirListing] = await Promise.all([
+                  listLocalLevelEntries(localRoot, mapping, dir, activeIndexSignal).catch(() => null),
+                  remoteRead(mappingPath(mapping.remoteRoot, dir)).catch(() => null),
+                ]);
+                if (state.controller.signal.aborted || activeIndexSignal.aborted || state.latest.get(marker) !== version) return true;
+                if (localDirEntries === null || remoteDirListing === null || remoteDirListing.truncated) return false;
+                const remoteDirEntries = toRemoteLevelEntries(dir, remoteDirListing.entries);
+                mergeSnapshotSubtree(
+                  snapshot.local, snapshot.localComplete, snapshot.localListed,
+                  dir, localDirEntries, { recursive: false, complete: true },
+                );
+                mergeSnapshotSubtree(
+                  snapshot.remote, snapshot.remoteComplete, snapshot.remoteListed,
+                  dir, remoteDirEntries, { recursive: false, complete: true },
+                );
+                applyMappingDiff(current, mapping, snapshot);
+                const childLocalDirs = new Set(localDirEntries.filter((e) => e.kind === "dir").map((e) => e.path));
+                const childRemoteDirs = new Set(remoteDirEntries.filter((e) => e.kind === "dir").map((e) => e.path));
+                const childSharedDirs = [...childLocalDirs].filter((child) =>
+                  childRemoteDirs.has(child) && (
+                    !isExcludedFromIndex({ mapping, relative: child }, mappings) || hasIncludedDescendant(mapping, child)
+                  ),
+                );
+                if (childSharedDirs.length === 0) {
+                  snapshot.localComplete.add(dir);
+                  snapshot.remoteComplete.add(dir);
+                  snapshot.scannedAt.set(dir, Date.now());
+                  applyMappingDiff(current, mapping, snapshot);
+                  return true;
+                }
+                queue.unshift(...childSharedDirs);
+                totalDirs += childSharedDirs.length;
+                return true;
+              };
+
+              const worker = async () => {
+                while (queue.length > 0) {
+                  if (state.controller.signal.aborted || activeIndexSignal.aborted || state.latest.get(marker) !== version) return;
+                  const dir = queue.shift()!;
+                  try {
+                    const [localSub, remoteSub] = await Promise.all([
+                      indexLocal(mapping, dir),
+                      indexRemote(mapping, force, dir),
+                    ]);
+                    if (state.controller.signal.aborted || activeIndexSignal.aborted || state.latest.get(marker) !== version) return;
+                    if (localSub.error || remoteSub.error) {
+                      const msg = localSub.error ?? remoteSub.error ?? "Index scan failed";
+                      const isTimeout = /timed out/i.test(msg);
+                      if (isTimeout && await subdivideDir(dir)) {
+                        // Subdivided into child folders; they will be scanned next.
+                      } else {
+                        allComplete = false;
+                        commitState(current, (target) => { target.indexError = `${dir}: ${msg}`; });
+                      }
+                    } else {
+                      mergeSnapshotSubtree(
+                        snapshot.local, snapshot.localComplete, snapshot.localListed,
+                        dir, prefixEntries(dir, localSub.entries), { recursive: true, complete: localSub.complete },
+                      );
+                      mergeSnapshotSubtree(
+                        snapshot.remote, snapshot.remoteComplete, snapshot.remoteListed,
+                        dir, prefixEntries(dir, remoteSub.entries), { recursive: true, complete: remoteSub.complete },
+                      );
+                      snapshot.scannedAt.set(dir, Date.now());
+                      applyMappingDiff(current, mapping, snapshot);
+                      if (!localSub.complete || !remoteSub.complete) {
+                        if (!(await subdivideDir(dir))) allComplete = false;
+                      }
+                    }
+                  } catch (cause) {
+                    const msg = errorMessage(cause);
+                    const isTimeout = /timed out/i.test(msg);
+                    if (isTimeout && await subdivideDir(dir)) {
+                      // Subdivided into child folders; they will be scanned next.
+                    } else {
+                      allComplete = false;
+                      commitState(current, (target) => { target.indexError = `${dir}: ${msg}`; });
+                    }
+                  } finally {
+                    completedDirs += 1;
+                    if (!state.controller.signal.aborted && !activeIndexSignal.aborted && state.latest.get(marker) === version) {
+                      setProgress({
+                        completed: completedDirs,
+                        total: totalDirs,
+                        label: completedDirs < totalDirs ? `Scanning ${dir}…` : "Finalizing…",
+                      });
+                    }
+                  }
+                }
+              };
+
+              await worker();
+              if (state.controller.signal.aborted || activeIndexSignal.aborted || state.latest.get(marker) !== version) return;
+              if (allComplete) {
+                snapshot.localComplete.add("");
+                snapshot.remoteComplete.add("");
+                snapshot.scannedAt.set("", Date.now());
+              }
+              state.pendingPaths.delete(mapping.id);
+              applyMappingDiff(current, mapping, snapshot, undefined, allComplete);
+              return;
+            }
+          }
+
+          await runFullMappingIndex();
+        } catch (cause) {
           if (!state.controller.signal.aborted && !activeIndexSignal.aborted) {
+            commitState(current, (target) => { target.indexError = errorMessage(cause); });
             const matches = selection ? selection.paths.flatMap((path) => {
               const match = matchMapping(mappings, selection.side, path);
               return match?.mapping.id === mapping.id ? [match] : [];
@@ -574,7 +1030,37 @@ export function useMappedComparison({
         }
       });
     }
-  }, [scope, mappings, mount, indexLocal, indexRemote, check, visibleMatches, commitState]);
+  }, [scope, localRoot, mappings, mount, remoteRead, indexLocal, indexRemote, check, visibleMatches, commitState, applyMappingDiff]);
+
+  // When the user manually expands a folder, refresh that newly opened subfolder into the unified snapshot.
+  const seenExpandedDirs = useRef<{ scope: typeof scope; dirs: Set<string> }>({ scope, dirs: new Set() });
+  useEffect(() => {
+    if (seenExpandedDirs.current.scope !== scope) {
+      seenExpandedDirs.current = { scope, dirs: new Set() };
+    }
+    if (!active) return;
+    const current = session.current;
+    if (!current || current.scope !== scope) return;
+    const newlyOpened: Array<{ mapping: FolderMapping; relative: string }> = [];
+    for (const { match } of visibleMatches) {
+      const parent = match.relative === "" ? "" : parentRel(match.relative);
+      if (parent === "") continue;
+      const key = comparisonKey({ mapping: match.mapping, relative: parent });
+      if (seenExpandedDirs.current.dirs.has(key)) continue;
+      seenExpandedDirs.current.dirs.add(key);
+      if (isExcludedFromIndex({ mapping: match.mapping, relative: parent }, mappings)) continue;
+      const snapshot = getOrCreateMappingSnapshot(current.state, match.mapping.id);
+      const alreadyComplete = isCovered(snapshot.localComplete, parent) && isCovered(snapshot.remoteComplete, parent);
+      const lastScanned = snapshot.scannedAt.get(parent) ?? (alreadyComplete ? snapshot.scannedAt.get("") ?? 0 : 0);
+      if (!alreadyComplete || Date.now() - lastScanned >= 15_000) {
+        newlyOpened.push({ mapping: match.mapping, relative: parent });
+      }
+    }
+    for (const target of newlyOpened) {
+      if (indexLocal && indexRemote) void refreshSubtree(target.mapping, target.relative, true);
+      else void syncDirectoryLevel(target.mapping, target.relative);
+    }
+  }, [active, scope, visibleMatches, mappings, indexLocal, indexRemote, refreshSubtree, syncDirectoryLevel]);
 
   const previousIndexTrigger = useRef<{ cacheKey?: string; enabled: boolean; refreshVersion: number }>({
     cacheKey,
@@ -582,7 +1068,7 @@ export function useMappedComparison({
     refreshVersion,
   });
   useEffect(() => {
-    if (!active || !indexLocal || !indexRemote) {
+    if (!active || !indexLocal || !indexRemote || !mount) {
       previousIndexTrigger.current = { cacheKey, enabled: false, refreshVersion };
       return;
     }
@@ -622,6 +1108,7 @@ export function useMappedComparison({
     indexing,
     backgroundProgress,
     manualProgress,
+    indexError,
     checkPaths,
     refreshPaths: checkPaths,
     refreshAll(force = false) { if (indexLocal && indexRemote) void refreshIndex(force); else void check(visibleMatches.map(({ match }) => match), false); },

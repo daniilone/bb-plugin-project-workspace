@@ -450,8 +450,36 @@ export function SshFsPage({
       truncated,
     };
   }, [readRemoteFolder]);
-  const indexLocal = useCallback((mapping: FolderMapping) => gitRpc.call("project_index", { ...destination!, path: mapping.localRoot || "", excludes: mapping.comparisonExcludes, includes: mapping.comparisonIncludes }), [gitRpc, destination]);
-  const indexRemote = useCallback((mapping: FolderMapping, force?: boolean) => rpc.call("fs_index", { mount: mount!, path: mapping.remoteRoot || ".", excludes: mapping.comparisonExcludes, includes: mapping.comparisonIncludes, force }), [rpc, mount]);
+  const scopeIndexRules = useCallback((rules: readonly string[] | undefined, subpath?: string) => {
+    if (!rules?.length) return undefined;
+    if (!subpath) return [...rules];
+    const scoped = rules.flatMap((rule) => {
+      const relative = mappingRelative(subpath, rule);
+      return relative === null ? [] : [relative];
+    });
+    return scoped.length > 0 ? scoped : undefined;
+  }, []);
+  const indexLocal = useCallback((mapping: FolderMapping, subpath?: string) => {
+    const excludes = scopeIndexRules(mapping.comparisonExcludes, subpath);
+    const includes = scopeIndexRules(mapping.comparisonIncludes, subpath);
+    return gitRpc.call("project_index", {
+      ...destination!,
+      path: subpath ? mappingPath(mapping.localRoot || "", subpath) : (mapping.localRoot || ""),
+      ...(excludes ? { excludes } : {}),
+      ...(includes ? { includes } : {}),
+    });
+  }, [gitRpc, destination, scopeIndexRules]);
+  const indexRemote = useCallback((mapping: FolderMapping, force?: boolean, subpath?: string) => {
+    const excludes = scopeIndexRules(mapping.comparisonExcludes, subpath);
+    const includes = scopeIndexRules(mapping.comparisonIncludes, subpath);
+    return rpc.call("fs_index", {
+      mount: mount!,
+      path: (subpath ? mappingPath(mapping.remoteRoot, subpath) : mapping.remoteRoot) || ".",
+      ...(excludes ? { excludes } : {}),
+      ...(includes ? { includes } : {}),
+      ...(force !== undefined ? { force } : {}),
+    });
+  }, [rpc, mount, scopeIndexRules]);
   const {
     statuses,
     ready: canCheck,
@@ -459,6 +487,7 @@ export function SshFsPage({
     indexing,
     backgroundProgress,
     manualProgress,
+    indexError,
     checkPath,
     checkPaths,
     checkAll,
@@ -467,7 +496,7 @@ export function SshFsPage({
   } = useMappedComparison({
     cacheKey: comparisonCacheKey,
     mount: configs?.some((config) => config.name === mount && (config.connected || config.connectionState === "reconnecting")) ? mount : undefined,
-    localRoot,
+    localRoot: comparisonRoot,
     localEntries,
     remoteEntries,
     mappings,
@@ -482,13 +511,13 @@ export function SshFsPage({
   useEffect(() => {
     if (!backgroundSync || effectiveWorkspaceView !== "files" || !canCheck || !mappings.some((entry) => entry.localRoot !== undefined)) return;
     let last = 0;
-    const refresh = () => { if (Date.now() - last >= 5000) { last = Date.now(); comparisonActions.current.refreshAll(true); } };
+    const refresh = () => { if (Date.now() - last >= 60_000) { last = Date.now(); comparisonActions.current.refreshAll(false); } };
     window.addEventListener("focus", refresh);
     return () => window.removeEventListener("focus", refresh);
   }, [backgroundSync, effectiveWorkspaceView, canCheck, mappings]);
   useEffect(() => {
     if (!backgroundSync || effectiveWorkspaceView !== "files" || !mount || !configs?.some((config) => config.name === mount && config.connected)) return;
-    const timer = setInterval(() => { if (document.visibilityState === "visible") comparisonActions.current.refreshAll(true); }, 60_000);
+    const timer = setInterval(() => { if (document.visibilityState === "visible") comparisonActions.current.refreshAll(true); }, 300_000);
     return () => clearInterval(timer);
   }, [backgroundSync, effectiveWorkspaceView, mount, configs]);
   const watchIds = useRef(new Set<string>());
@@ -1814,13 +1843,18 @@ export function SshFsPage({
                 </details>
               )}
             </div>
-            {fileProject !== "" && effectiveWorkspaceView === "files" && (backgroundProgress !== null || manualProgress !== null) && (
+            {fileProject !== "" && effectiveWorkspaceView === "files" && (backgroundProgress !== null || manualProgress !== null || indexError !== null) && (
               <div className="space-y-1.5 border-b border-border bg-muted/20 px-2 py-1.5" aria-live="polite">
                 {backgroundProgress !== null && (
                   <ComparisonProgressBar title="Background sync" progress={backgroundProgress} tone="background" />
                 )}
                 {manualProgress !== null && (
                   <ComparisonProgressBar title="Manual check" progress={manualProgress} tone="manual" />
+                )}
+                {indexError !== null && (
+                  <div className="truncate text-[11px] text-destructive" title={indexError}>
+                    Sync error: {indexError}
+                  </div>
                 )}
               </div>
             )}

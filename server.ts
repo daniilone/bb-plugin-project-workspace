@@ -42,7 +42,8 @@ import {
   type ConnectionEntry,
 } from "./lib/connection-file";
 import { contentDisposition, createFolderZip, downloadName } from "./lib/download";
-import { RemoteIndexCache, scanRemoteTree } from "./lib/remote-index";
+import { scanRemoteChangesSince, scanRemoteTree } from "./lib/remote-index";
+import { RemoteIndexDb } from "./lib/remote-index-db";
 import { searchRemoteFiles } from "./lib/remote-search";
 import { isBinaryBuffer, resolveRemote } from "./lib/paths";
 import { isTmuxMissing, isTmuxSessionGone, parseTmuxList, shellQuote, tmuxSessionNameForHost, TMUX_MISSING_MESSAGE } from "./lib/tmux";
@@ -225,8 +226,14 @@ async function capturePaneTail(session: string): Promise<string> {
 }
 
 export default async function plugin(bb: BbPluginApi): Promise<void> {
-  const indexCache = new RemoteIndexCache();
-  function fileChanged(name: string, paths: string[]) { indexCache.invalidate(name, paths); bb.realtime.publish(SSHF_CHANGED, { kind: "file", name, paths }); }
+  const indexDb = new RemoteIndexDb(
+    () => bb.storage.database(),
+    (db, statements) => bb.storage.migrate(db, statements),
+  );
+  function fileChanged(name: string, paths: string[]) {
+    try { indexDb.invalidate(name, paths); } catch { /* ignore storage errors */ }
+    bb.realtime.publish(SSHF_CHANGED, { kind: "file", name, paths });
+  }
   registerWorkspaceGit(bb);
   registerProjectSections(bb);
   registerWorkspaceHierarchy(bb);
@@ -325,10 +332,13 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   }
 
   async function reconcileSshState(): Promise<void> {
-    indexCache.clear();
     const state = await loadState();
+    const activeNames = new Set(state.configs.map((candidate) => candidate.name));
     for (const name of manager.trackedNames()) {
       const config = state.configs.find((candidate) => candidate.name === name);
+      if (!activeNames.has(name)) {
+        try { indexDb.clearMount(name); } catch { /* ignore */ }
+      }
       try { manager.reconcile(name, config ?? null, config ? sshConnectConfig(config, state.secrets) : undefined); }
       catch { await manager.disconnect(name); }
     }
@@ -842,19 +852,75 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
     },
     fs_index: async ({ mount, path, excludes, includes, force }, { experimental_signal: signal }) => {
       await guardPaths(mount, [path]);
-      return indexCache.get(mount, path, { excludes, includes, force, signal }, () => withMount(mount, async (session, root) => {
-        const snapshot = await scanRemoteTree(session, resolveRemote(root, path), { excludes, includes, signal });
+      const normalizedScope = path === "." ? "" : path.replace(/^\/+|\/+$/g, "");
+      bb.log.info(`fs_index start ${mount}:${normalizedScope || "/"} force=${Boolean(force)}`);
+      const existingScope = indexDb.getScope(mount, normalizedScope);
+      const FRESH_TTL_MS = 60_000;
+
+      // Return immediately from SQLite when recently indexed and not forced.
+      if (!force && existingScope?.complete && Date.now() - existingScope.indexedAt < FRESH_TTL_MS) {
+        bb.log.debug(`fs_index ${mount}:${normalizedScope || "/"} -> sqlite cache hit`);
+        return indexDb.readSnapshot(mount, path, { excludes, includes });
+      }
+
+      return withMount(mount, async (session, root) => {
+        const absRoot = resolveRemote(root, path);
+
+        // Try fast incremental SSH check when we already have a complete SQLite snapshot.
+        if (!force && existingScope?.complete && existingScope.maxModifiedAt !== null) {
+          const delta = await scanRemoteChangesSince(session, absRoot, existingScope.maxModifiedAt, {
+            excludes,
+            includes,
+            signal,
+          });
+          const now = Date.now();
+          if (delta.kind === "unchanged") {
+            bb.log.debug(`fs_index ${mount}:${normalizedScope || "/"} -> incremental unchanged`);
+            indexDb.touchScope(mount, existingScope.scopePath, now);
+            return indexDb.readSnapshot(mount, path, { excludes, includes });
+          }
+          if (delta.kind === "delta") {
+            bb.log.debug(`fs_index ${mount}:${normalizedScope || "/"} -> incremental delta (${delta.changedEntries.length} entries, ${delta.refreshedDirs.length} dirs)`);
+            indexDb.applyIncrementalDelta(mount, normalizedScope, delta.changedEntries, delta.refreshedDirs, { indexedAt: now });
+            return indexDb.readSnapshot(mount, path, { excludes, includes });
+          }
+        }
+
+        // Full scan (SSH find or SFTP/FTP spider), persisting into unified SQLite index.
+        const snapshot = await scanRemoteTree(session, absRoot, {
+          excludes,
+          includes,
+          maxSpiderDirs: 12,
+          signal,
+          onDirectory: (relDir, dirEntries, complete) => {
+            const fullDir = normalizedScope ? (relDir ? `${normalizedScope}/${relDir}` : normalizedScope) : relDir;
+            try {
+              indexDb.upsertDirectoryLevel(mount, fullDir, dirEntries, { complete, indexedAt: Date.now() });
+            } catch { /* ignore incremental spider write error */ }
+          },
+        });
+        bb.log.debug(`fs_index ${mount}:${normalizedScope || "/"} -> full scan (${snapshot.entries.length} entries, complete=${snapshot.complete}${snapshot.error ? `, error=${snapshot.error}` : ""})`);
+        if (!snapshot.error) {
+          indexDb.replaceSubtree(mount, normalizedScope, snapshot.entries, {
+            complete: snapshot.complete,
+            indexedAt: snapshot.scannedAt,
+          });
+        }
         return { ...snapshot, root: path };
-      }, { retry: "read" }));
+      }, { retry: "read" });
     },
     fs_list: async ({ mount, path }) => {
       await guardPaths(mount, [path]);
       return withMount(mount, async (session, root) => {
         const entries = await session.listDir(resolveRemote(root, path));
+        const truncated = entries.length > CLI_LIST_MAX_ENTRIES;
+        try {
+          indexDb.upsertDirectoryLevel(mount, path, entries, { complete: !truncated, indexedAt: Date.now() });
+        } catch { /* ignore SQLite persistence errors on list */ }
         return {
           path,
           entries: entries.slice(0, CLI_LIST_MAX_ENTRIES),
-          truncated: entries.length > CLI_LIST_MAX_ENTRIES,
+          truncated,
         };
       }, { retry: "read" });
     },
