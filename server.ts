@@ -358,9 +358,11 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       if (!parsed.success) return jsonResponse(400, "Invalid project workspace settings");
       const workspace = parsed.data;
       const config = (await loadState()).configs.find((candidate) => candidate.name === workspace.mount);
-      if (config === undefined) return jsonResponse(400, "Choose an existing SSH connection");
+      if (config === undefined) return jsonResponse(400, "Choose an existing server connection");
       try {
-        for (const mapping of workspace.mappings) resolveRemote("/", mapping.remoteRoot || ".");
+        for (const server of [workspace, ...workspace.otherServers ?? []]) {
+          for (const mapping of server.mappings) resolveRemote("/", mapping.remoteRoot || ".");
+        }
       } catch {
         return jsonResponse(400, "Server folder must be inside the connection root");
       }
@@ -532,7 +534,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         }
         return jsonValueResponse(200, { discarded: true });
       }
-      await ensureRemoteDir(lease.session, parentAbs);
+      await ensureRemoteDir(lease.session, lease.root, parentAbs);
 
       let payload: unknown;
       try {
@@ -594,6 +596,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       ...(resolvedRoot && resolvedRoot !== config.root ? { resolvedRoot } : {}),
       connectionState: manager.connectionState(config.name),
       hasPassword: secrets[config.name]?.password !== undefined,
+      ...(secrets[config.name]?.passphrase !== undefined ? { hasPassphrase: true } : {}),
     };
   }
 
@@ -648,16 +651,16 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
    * segments are left alone; a missing one is created and a real failure
    * (permission, not a directory) propagates with the SFTP error.
    */
-  async function ensureRemoteDir(session: SftpSession, absDir: string): Promise<void> {
-    if (absDir === "" || absDir === "/") return;
+  async function ensureRemoteDir(session: SftpSession, root: string, absDir: string): Promise<void> {
+    if (absDir === root) return;
     try {
       await session.stat(absDir);
       return;
     } catch (cause) {
       if (!(cause instanceof Error && cause.message.endsWith(": not found"))) throw cause;
     }
-    const parts = absDir.split("/").filter((part) => part !== "");
-    let current = "";
+    const parts = absDir.slice(root.length).split("/").filter(Boolean);
+    let current = root === "/" ? "" : root;
     for (const part of parts) {
       current = `${current}/${part}`;
       try {
@@ -774,14 +777,16 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
       const { configs, secrets } = await loadState();
       return encodeConnectionFile(configs, secrets);
     },
-    secrets_set: async ({ name, password }) => {
+    secrets_set: async ({ name, password, passphrase }) => {
       const state = await loadState();
       if (!state.configs.some((config) => config.name === name)) {
         throw new Error(`No SSH connection config named "${name}". Run "bb project-workspace list".`);
       }
       const entry = state.secrets[name] ?? {};
       if (password === null) delete entry.password;
-      else entry.password = password;
+      else if (password !== undefined) entry.password = password;
+      if (passphrase === null) delete entry.passphrase;
+      else if (passphrase !== undefined) entry.passphrase = passphrase;
       const next: ConfigSecrets = { ...state.secrets };
       if (entry.passphrase === undefined && entry.password === undefined) delete next[name];
       else next[name] = entry;
@@ -807,7 +812,7 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
       publishState(name, false);
       return { disconnected };
     },
-    mounts_test: async ({ name, config, password }) => {
+    mounts_test: async ({ name, config, password, passphrase }) => {
       // The config dialog can test unsaved values before they are stored.
       // Use a synthetic mount name so a real connection is never reused or
       // disturbed, and always close the probe connection afterwards.
@@ -815,14 +820,12 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
         return { ok: true, latencyMs: await testConnection(name) };
       }
       const parsed = configSchema.parse(config);
-      let secrets: ConfigSecrets = {};
-      if (password !== null && password !== undefined) {
-        secrets = { [parsed.name]: { password } };
-      } else if (password === undefined) {
-        const state = await loadState();
-        const saved = state.secrets[parsed.name];
-        if (saved !== undefined) secrets = { [parsed.name]: saved };
-      }
+      const state = await loadState();
+      const saved = state.secrets[parsed.name];
+      const secrets: ConfigSecrets = { [parsed.name]: {
+        password: password === null ? undefined : password ?? saved?.password,
+        passphrase: passphrase === null ? undefined : passphrase ?? saved?.passphrase,
+      } };
       const probeName = `__config_test_${randomUUID()}`;
       const started = Date.now();
       try {
@@ -875,7 +878,7 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
       await withMount(mount, async (session, root) => {
         const absolute = resolveRemote(root, path);
         if (recursive) {
-          await ensureRemoteDir(session, absolute);
+          await ensureRemoteDir(session, root, absolute);
           if ((await session.stat(absolute)).kind !== "dir") throw new Error("The server destination is not a folder.");
         } else await session.mkdir(absolute);
       });
@@ -912,6 +915,7 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
       const { configs, secrets } = await loadState();
       const config = configs.find((candidate) => candidate.name === name);
       if (config === undefined) throw new Error(`No SSH connection config named "${name}". Run "bb project-workspace list".`);
+      if (config.protocol === "ftp") throw new Error("FTP connections do not support a terminal.");
       // Local tmux (machine running bb): the tmux session lives here, not on
       // the SSH host. The pane already runs `ssh` to the mount's host (started
       // when the session was created via `tmux_create`). Just attach to it.
@@ -975,10 +979,10 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
   // -- CLI (`bb project-workspace …`) ---------------------------------------------------
   const cli = defineCli({
     name: "project-workspace",
-    summary: "Mount remote directories over SSH and browse, open, and edit files via SFTP",
+    summary: "Browse, open, and edit remote files over SFTP or FTP",
     commands: {
       list: cliCommand({
-        summary: "List SSH connection configs and connection state",
+        summary: "List server connection configs and connection state",
         options: { json: { type: "boolean", description: "Print JSON" } },
         run: async ({ options }) => {
           const { configs, secrets } = await loadState();
@@ -1035,7 +1039,7 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
         },
       }),
       connect: cliCommand({
-        summary: "Open the SSH connection for a config",
+        summary: "Open a server connection",
         positionals: [{ name: "name", description: "Config name", required: true }],
         run: async ({ positionals }) => {
           try {
@@ -1051,7 +1055,7 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
         },
       }),
       disconnect: cliCommand({
-        summary: "Close the SSH connection for a config",
+        summary: "Close a server connection",
         positionals: [{ name: "name", description: "Config name", required: true }],
         run: async ({ positionals }) => {
           const closed = await manager.disconnect(positionals.name);
@@ -1063,7 +1067,7 @@ async function openLocalTmuxTerminal(tmuxSession: string): Promise<{ sessionId: 
         },
       }),
       test: cliCommand({
-        summary: "Verify the SSH connection (auth + SFTP + root) for a config",
+        summary: "Verify server authentication and the mounted directory",
         positionals: [{ name: "name", description: "Config name", required: true }],
         run: async ({ positionals }) => {
           try {

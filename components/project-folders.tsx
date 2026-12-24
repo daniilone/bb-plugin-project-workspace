@@ -44,6 +44,23 @@ export async function projectWorkspace(
   return result?.workspace == null ? null : projectFoldersSchema.parse(result.workspace);
 }
 
+/** Keep each server's mappings when another server becomes active. */
+export function activateProjectServer(workspace: ProjectFolders | undefined, mount: string): ProjectFolders {
+  if (workspace?.mount === mount) return workspace;
+  if (workspace === undefined) return { mount, mappings: [], activeMapping: "" };
+  const { otherServers = [], ...active } = workspace;
+  const next = otherServers.find((server) => server.mount === mount) ?? {
+    mount, mappings: [], activeMapping: "",
+  };
+  return {
+    ...next,
+    otherServers: [
+      ...otherServers.filter((server) => server.mount !== mount),
+      active,
+    ],
+  };
+}
+
 export function mappingRelative(root: string, path: string): string | null {
   if (root === "") return path;
   if (root === path) return "";
@@ -136,14 +153,14 @@ export function FolderMappingDialog({
             <Input id="sshfs-mapping-name" autoFocus value={name} onChange={(event) => setName(event.target.value)} placeholder="For example, Website" />
           </div>
           <div className="space-y-1">
-            <Label htmlFor="sshfs-mapping-mount">Project SSH connection</Label>
+            <Label htmlFor="sshfs-mapping-mount">Project server</Label>
             <select id="sshfs-mapping-mount" className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm" value={mount} onChange={(event) => {
               const next = event.target.value;
               setMount(next);
               setRemote(openServerPath(next));
             }}>
               <option value="">Choose a connection</option>
-              {configs.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
+              {configs.map((item) => <option key={item.name} value={item.name}>{item.label ?? item.name}</option>)}
             </select>
           </div>
           <div className="space-y-1">

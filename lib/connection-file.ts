@@ -24,6 +24,8 @@ export type ConnectionEntry = ImportConfigEntry;
 const VIEW_FIELDS: Record<string, true> = {
   connected: true,
   hasPassword: true,
+  hasPassphrase: true,
+  connectionState: true,
   secrets: true,
   resolvedRoot: true,
 };

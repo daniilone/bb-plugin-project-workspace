@@ -1,8 +1,8 @@
 # Project Workspace for BB
 
 Project Workspace brings each BB project's threads, local files, and server
-files into one place. Open a BB project, connect to a server over SSH,
-and configure which folders to compare and transfer over SFTP.
+files into one place. Open a BB project, connect to servers over SSH/SFTP
+or FTP, and configure which folders to compare and transfer.
 
 Based on [SSH FS by mifhud](https://github.com/mifhud/bb-plugin-sshfs), under the
 MIT license. See [LICENSE](LICENSE) for the original copyright notice.
@@ -266,15 +266,19 @@ Git commands, interactive editors, and credential prompts available on that
 machine. With a connected SSH mapping, **SSH Git terminal** opens in the
 mapped server folder.
 
-1. In **Files**, open **SSH connection** to create or edit the project's
-   connection. Use the separate **SSH connections** page to manage shared
-   connection settings.
-2. Click **Add mapping** and fill in **Local folder** and **Server folder**.
+1. In **Files**, open **File settings**. Use **Add server** to create a connection
+   or **Add saved server** to attach an existing one. Use **Edit server** to change
+   the active connection's settings.
+2. Select **SSH / SFTP** or **FTP**. SSH supports a password, a private key with
+   an optional passphrase, or an SSH agent. FTP uses a username and password.
+   Terminal and server-side content search require SSH.
+3. Use the server selector in the **Files** toolbar to switch between attached
+   servers. Each server keeps its own folder mappings and open server folder.
+4. Click **Add mapping** and fill in **Local folder** and **Server folder**.
    The local path is relative to the selected checkout root. For example, pair
    `src/assets` with `public/images`. Use `.` for the checkout root itself.
    The server path can be relative to the connection root or a full path
-   within that root. The project's mappings and SSH connection are shared
-   across its checkouts.
+   within that root.
 
 When you select a repository inside a checkout, matching still includes its
 path from the checkout root. With `.` mapped to `deploy`, a file named

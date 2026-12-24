@@ -8,7 +8,7 @@
   },
   "bb": {
     "name": "Project Workspace",
-    "description": "Browse project threads and local and server files in BB. Map folders over SSH, compare files on demand, edit them, and transfer changes with SFTP.",
+    "description": "Browse project threads and local and server files in BB. Connect to servers over SFTP or FTP, map folders, compare files, edit them, and transfer changes.",
     "branding": {
       "icon": "FolderOpen"
     },
@@ -20,12 +20,13 @@
   "bbMarketplace": {
     "category": "file-viewers-and-editors"
   },
-  "description": "Browse project threads and local and server files in BB. Map folders over SSH, compare files on demand, edit them, and transfer changes with SFTP.",
+  "description": "Browse project threads and local and server files in BB. Connect to servers over SFTP or FTP, map folders, compare files, edit them, and transfer changes.",
   "keywords": [
     "bb",
     "project-workspace",
     "ssh",
     "sftp",
+    "ftp",
     "git",
     "file-comparison"
   ],
@@ -38,6 +39,7 @@
     "@radix-ui/react-slot": "^1.3.0",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
+    "basic-ftp": "^6.2.7",
     "codemirror": "^6.0.2",
     "cpu-features": "file:scripts/cpu-features-stub",
     "diff": "^9.0.0",

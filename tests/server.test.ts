@@ -418,7 +418,7 @@ describe("project workspace settings", () => {
       pluginId: "project-workspace",
       sdk: { projects: { get: async ({ projectId }) => ({ id: projectId }) as never } },
     });
-    await bb.storage.kv.set("ssh-configs", [makeConfig()]);
+    await bb.storage.kv.set("ssh-configs", [makeConfig(), makeConfig({ name: "staging", protocol: "ftp" })]);
     await plugin(bb);
     try {
       const workspace = {
@@ -441,6 +441,17 @@ describe("project workspace settings", () => {
       expect(await updated.json()).toEqual({
         workspace: { ...workspace, mappings: [{ ...workspace.mappings[0], localRoot: "src/assets" }] },
       });
+
+      const staging = { ...workspace, mount: "staging", activeMapping: "", mappings: [], otherServers: [workspace] };
+      const saveWorkspace = (value: unknown) => harness.behavior.fetchHttp("POST", "/project-workspace?project=proj_one", {
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(value),
+      });
+      expect(await (await saveWorkspace(staging)).json()).toEqual({ workspace: staging });
+      expect((await saveWorkspace({ ...staging, otherServers: [workspace, workspace] })).status).toBe(400);
+      const escaping = { ...workspace, mappings: [{ ...workspace.mappings[0], remoteRoot: "../outside" }] };
+      expect((await saveWorkspace({ ...staging, otherServers: [escaping] })).status).toBe(400);
+      await expect((await harness.behavior.fetchHttp("GET", "/project-workspace?project=proj_one")).json()).resolves.toEqual({ workspace: staging });
     } finally {
       await harness.lifecycle.dispose();
     }

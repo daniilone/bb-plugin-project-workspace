@@ -273,18 +273,20 @@ export function HybridBrowser({
                   onDoubleClick={(event) => event.stopPropagation()}>
                   <Icon name="ChevronRight" className={cn("size-3.5", open && "rotate-90")} />
                 </button> : <span aria-hidden="true" className={fileTreeSlot} />}
-                <button type="button" data-select-row aria-label={row.name} className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                  onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); activate(row); } }}>
-                  {row.local?.entry.kind === "file" && !row.folder ? <LocalFileTypeIcon file={row.local.entry.handle} /> :
-                    <FileTypeIcon kind={row.folder ? "dir" : row.remote?.entry.kind ?? "file"} name={row.name} />}
-                  <span className="truncate">{row.name}</span>
-                </button>
-                {status && <span onClick={(event) => event.stopPropagation()}>
-                  <ComparisonDot name={row.name} status={status} onCheck={() => {
-                    if (row.local) onCheck("local", row.local.path);
-                    else if (row.remote) onCheck("remote", row.remote.path);
-                  }} />
-                </span>}
+                <div className="flex min-w-0 max-w-full items-center gap-1">
+                  <button type="button" data-select-row aria-label={row.name} className="flex min-w-0 max-w-full items-center gap-2 text-left"
+                    onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); activate(row); } }}>
+                    {row.local?.entry.kind === "file" && !row.folder ? <LocalFileTypeIcon file={row.local.entry.handle} /> :
+                      <FileTypeIcon kind={row.folder ? "dir" : row.remote?.entry.kind ?? "file"} name={row.name} />}
+                    <span className="truncate">{row.name}</span>
+                  </button>
+                  {status && <span onClick={(event) => event.stopPropagation()}>
+                    <ComparisonDot name={row.name} status={status} onCheck={() => {
+                      if (row.local) onCheck("local", row.local.path);
+                      else if (row.remote) onCheck("remote", row.remote.path);
+                    }} />
+                  </span>}
+                </div>
               </li>;
             })}
           </ul>

@@ -806,7 +806,7 @@ export function RemoteBrowser({
       ] },
       { label: "Deployment", actions: deployment },
       ...(paths.length ? [{ label: "Copy path", actions: paths }] : []),
-      { actions: [{ label: "Open terminal", run: () => openTerminal(parent, parent || "/") }] },
+      ...(config.protocol === "ftp" ? [] : [{ actions: [{ label: "Open terminal", run: () => openTerminal(parent, parent || "/") }] }]),
     ];
   };
 
@@ -956,38 +956,9 @@ export function RemoteBrowser({
           <span className="hidden w-24 shrink-0 whitespace-nowrap text-right text-[11px] tabular-nums text-muted-foreground @lg:block">
             {formatMtime(entry.mtimeMs)}
           </span>
-          <Button type="button" variant="ghost" size="icon" className="size-5 shrink-0 pointer-coarse:size-9 @lg:pointer-fine:hidden" aria-label={`Actions for ${entry.name}`} aria-haspopup="dialog" onClick={() => showActions({ entry, path })}>
+          <Button type="button" variant="ghost" size="icon" className="size-5 shrink-0 pointer-coarse:size-9" aria-label={`Actions for ${entry.name}`} aria-haspopup="dialog" onClick={() => showActions({ entry, path })}>
             <Icon name="MoreHorizontal" aria-hidden="true" />
           </Button>
-          <div className="hidden w-11 shrink-0 items-center justify-end gap-0.5 @lg:pointer-fine:flex">
-            {depth === 0 ? (
-              <>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="size-5 text-muted-foreground/70 hover:text-foreground"
-                  aria-label={`Rename "${entry.name}"`}
-                  title={`Rename ${entry.name}`}
-                  onClick={() => {
-                    setDialogError(null);
-                    setDialog({ kind: "rename", entry, path });
-                  }}
-                >
-                  <Icon name="EditFile" className="size-3.5" />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="size-5 text-muted-foreground/70 hover:text-destructive"
-                  aria-label={`Delete "${entry.name}"`}
-                  title={`Delete ${entry.name}`}
-                  onClick={() => requestDelete({ entry, path })}
-                >
-                  <Icon name="Trash2" className="size-3.5" />
-                </Button>
-              </>
-            ) : null}
-          </div>
         </li>,
       );
       if (!isOpen) continue;
@@ -1060,7 +1031,7 @@ export function RemoteBrowser({
             <Button variant="ghost" size="sm" className="h-5 shrink-0 gap-0.5 px-1 text-xs pointer-coarse:h-8"
               onClick={() => navigate("")} aria-label="Mount root"
               aria-current={cwd === "" ? "location" : undefined}>
-              <span className="max-w-24 truncate">{mount}</span>
+              <span className="max-w-24 truncate">{config.label ?? mount}</span>
             </Button>
             {crumbs.length > 1 && (
               <Button type="button" variant="ghost" size="icon" className="size-5 shrink-0 pointer-coarse:size-8 @lg:hidden"

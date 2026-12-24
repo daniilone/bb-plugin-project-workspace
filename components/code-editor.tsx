@@ -7,6 +7,7 @@
 // `@codemirror/language-data` is resolved from the filename.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { basicSetup } from "codemirror";
+import { indentLess } from "@codemirror/commands";
 import {
   HighlightStyle,
   LanguageDescription,
@@ -16,7 +17,7 @@ import {
 import { languages } from "@codemirror/language-data";
 import { openSearchPanel } from "@codemirror/search";
 import { Compartment, EditorState, Prec, type Extension } from "@codemirror/state";
-import { EditorView, keymap } from "@codemirror/view";
+import { Decoration, EditorView, keymap, ViewPlugin, type DecorationSet, type ViewUpdate } from "@codemirror/view";
 import { tags, type Tag } from "@lezer/highlight";
 import { Button } from "./ui/button";
 import type { PluginCodeThemeData } from "@get-bb/plugin-sdk/app";
@@ -266,13 +267,17 @@ function editorTheme(theme: PluginCodeThemeData | null, mode: "light" | "dark"):
         padding: "8px 0",
         caretColor: cursor,
       },
-      ".cm-line": { padding: "0 12px" },
+      ".cm-line": {
+        padding: "0 12px 0 4px",
+      },
       ".cm-gutters": {
         backgroundColor: background,
         color: gutter,
         border: "none",
+        borderRight: `1px solid ${border}`,
         paddingLeft: "4px",
       },
+      ".cm-foldGutter": { marginLeft: "6px" },
       ".cm-activeLine": { backgroundColor: activeLine },
       ".cm-activeLineGutter": {
         backgroundColor: activeLine,
@@ -333,6 +338,56 @@ function contentAttributes(label: string): Extension {
   });
 }
 
+function detectTabSize(value: string): number {
+  const indents = value.split(/\r?\n/)
+    .map((line) => line.match(/^ +(?=\S)/)?.[0].length ?? 0)
+    .filter((size) => size > 0);
+  if (indents.length === 0) return 4;
+  const gcd = indents.reduce((a, b) => {
+    let left = a;
+    let right = b;
+    while (right) [left, right] = [right, left % right];
+    return left;
+  });
+  return gcd >= 2 && gcd <= 8 ? gcd : 4;
+}
+
+const indentGuides = ViewPlugin.fromClass(class {
+  decorations: DecorationSet;
+
+  constructor(view: EditorView) {
+    this.decorations = this.build(view);
+  }
+
+  update(update: ViewUpdate) {
+    if (update.docChanged || update.viewportChanged) this.decorations = this.build(update.view);
+  }
+
+  build(view: EditorView) {
+    const marks = [];
+    for (const range of view.visibleRanges) {
+      for (let position = range.from; position <= range.to;) {
+        const line = view.state.doc.lineAt(position);
+        const leading = line.text.match(/^[ \t]+(?=\S)/)?.[0];
+        if (leading) {
+          const indentWidth = [...leading].reduce((width, character) => width + (character === "\t" ? 4 : 1), 0);
+          const levels = Math.max(0, Math.ceil(indentWidth / 4) - 1);
+          const guides = Array.from({ length: levels }, (_, index) => {
+            const position = `${(index + 1) * 4}ch`;
+            return `linear-gradient(to right, transparent calc(${position} - 1px), color-mix(in srgb, currentColor 12%, transparent) calc(${position} - 1px), color-mix(in srgb, currentColor 12%, transparent) ${position}, transparent ${position})`;
+          });
+          marks.push(Decoration.line({
+            class: "cm-indent-guides",
+            attributes: { style: `background-image: ${guides.join(",")}; background-position: 4px 0; background-repeat: no-repeat` },
+          }).range(line.from));
+        }
+        position = line.to + 1;
+      }
+    }
+    return Decoration.set(marks);
+  }
+}, { decorations: (value) => value.decorations });
+
 export type EditorRevealTarget = { line: number; column?: number; endColumn?: number; token?: number };
 
 export interface RemoteCodeEditorProps {
@@ -372,6 +427,7 @@ export function RemoteCodeEditor({
   const [languageCompartment] = useState(() => new Compartment());
   const [themeCompartment] = useState(() => new Compartment());
   const [attributesCompartment] = useState(() => new Compartment());
+  const [tabSizeCompartment] = useState(() => new Compartment());
 
   const [extraCompartment] = useState(() => new Compartment());
   const callbacksRef = useRef({ onChange, onSave, onLineChange });
@@ -379,6 +435,14 @@ export function RemoteCodeEditor({
 
   const valueRef = useRef(value);
   valueRef.current = value;
+  const [tabSize, setTabSize] = useState(() => detectTabSize(value));
+  const [encoding, setEncoding] = useState("UTF-8");
+  const [lineSeparator, setLineSeparator] = useState(() => value.includes("\r\n") ? "CRLF" : value.includes("\r") ? "CR" : "LF");
+  const tabSizeRef = useRef(tabSize);
+  tabSizeRef.current = tabSize;
+  useEffect(() => {
+    if (contentLoaded) setTabSize(detectTabSize(value));
+  }, [path, contentLoaded]);
   const ariaLabelRef = useRef(ariaLabel);
   ariaLabelRef.current = ariaLabel;
 
@@ -401,13 +465,19 @@ export function RemoteCodeEditor({
         extensions: [
           extraCompartment.of([]),
           basicSetup,
+          indentGuides,
           EditorView.lineWrapping,
-          EditorState.tabSize.of(2),
+          tabSizeCompartment.of(EditorState.tabSize.of(tabSizeRef.current)),
           languageCompartment.of([]),
           themeCompartment.of(themeExtensionRef.current),
           attributesCompartment.of(contentAttributes(ariaLabelRef.current)),
           Prec.highest(
             keymap.of([
+              { key: "Tab", preventDefault: true, run: (view) => {
+                view.dispatch(view.state.replaceSelection(" ".repeat(tabSizeRef.current)));
+                return true;
+              } },
+              { key: "Shift-Tab", preventDefault: true, run: indentLess },
               {
                 key: "Mod-s",
                 preventDefault: true,
@@ -438,7 +508,11 @@ export function RemoteCodeEditor({
       lastAppliedRevealRef.current = undefined;
       view.destroy();
     };
-  }, [attributesCompartment, extraCompartment, languageCompartment, themeCompartment]);
+  }, [attributesCompartment, extraCompartment, languageCompartment, tabSizeCompartment, themeCompartment]);
+
+  useEffect(() => {
+    viewRef.current?.dispatch({ effects: tabSizeCompartment.reconfigure(EditorState.tabSize.of(tabSize)) });
+  }, [tabSize, tabSizeCompartment]);
 
   useEffect(() => {
     viewRef.current?.dispatch({
@@ -525,8 +599,28 @@ export function RemoteCodeEditor({
       <div
         ref={hostRef}
         className="min-h-0 w-full flex-1 overflow-hidden bg-background"
+        style={{ "--editor-tab-size": tabSize } as React.CSSProperties}
         data-bb-sshfs-code-editor=""
       />
+      <div className="flex h-7 shrink-0 items-center justify-end gap-3 border-t border-border bg-muted/30 px-2 text-[11px] text-muted-foreground">
+        <label className="flex items-center gap-1">Spaces
+          <select className="h-5 rounded border border-border bg-background px-1 text-foreground" value={tabSize} onChange={(event) => setTabSize(Number(event.target.value))}>
+            {[2, 4, 8].map((size) => <option key={size} value={size}>{size}</option>)}
+          </select>
+        </label>
+        <label className="flex items-center gap-1">Encoding
+          <select className="h-5 rounded border border-border bg-background px-1 text-foreground" value={encoding} onChange={(event) => setEncoding(event.target.value)}>
+            {['UTF-8', 'UTF-16 LE', 'UTF-16 BE', 'Windows-1251'].map((item) => <option key={item}>{item}</option>)}
+          </select>
+        </label>
+        <label className="flex items-center gap-1">Line Separator
+          <select className="h-5 rounded border border-border bg-background px-1 text-foreground" value={lineSeparator} onChange={(event) => setLineSeparator(event.target.value)}>
+            <option value="LF">LF - Unix (\n)</option>
+            <option value="CRLF">CRLF - Windows (\r\n)</option>
+            <option value="CR">CR - Classic Mac (\r)</option>
+          </select>
+        </label>
+      </div>
     </div>
   );
 }

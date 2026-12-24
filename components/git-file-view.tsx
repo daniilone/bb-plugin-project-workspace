@@ -23,7 +23,10 @@ export function GitFileEditor({ revision, ...editor }: RemoteCodeEditorProps & {
   const [reveal, setReveal] = useState<EditorRevealTarget | undefined>(editor.reveal);
   useEffect(() => { setReveal(editor.reveal); }, [editor.reveal]);
   const model = useMemo(() => gitLineChanges(revision.baseline ?? "", editor.value, revision.annotations), [revision, editor.value]);
-  const gutter = useMemo(() => model?.changes.length ? gitEditorGutter(model.changes, setSelected) : [], [model]);
+  // Keep the gutter mounted even when there are no changes yet. This reserves
+  // its width while the comparison is calculated, so the editor text does not
+  // shift when change markers become available.
+  const gutter = useMemo(() => gitEditorGutter(model?.changes ?? [], setSelected), [model]);
   const change = selected === null ? undefined : model?.changes[selected];
   const author = model?.authors.get(line);
   const date = author && new Date(author.date * 1000).toLocaleDateString();

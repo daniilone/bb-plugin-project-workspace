@@ -47,6 +47,10 @@ const POSIX_PATH_PATTERN = /^[^\x00\n]*$/;
 export const configSchema = z
   .object({
     name: mountNameSchema,
+    /** Display name for renamed profiles. The original name identifies saved bindings and secrets. */
+    label: mountNameSchema.optional(),
+    protocol: z.enum(["ssh", "ftp"]).optional(),
+    auth: z.enum(["password", "key", "agent"]).optional(),
     /** Sidebar group this connection belongs to; missing = DEFAULT_GROUP. */
     group: groupNameSchema.optional(),
     host: z
@@ -98,6 +102,7 @@ export const configViewSchema = configSchema.extend({
   resolvedRoot: z.string().optional(),
   connectionState: z.enum(["disconnected", "connecting", "connected", "reconnecting"]).optional(),
   hasPassword: z.boolean(),
+  hasPassphrase: z.boolean().optional(),
 });
 
 export type ConfigView = z.infer<typeof configViewSchema>;
@@ -159,11 +164,17 @@ export const folderMappingSchema = z.object({
   comparisonExcludes: z.array(localMappingPathSchema).max(128).optional(),
   comparisonIncludes: z.array(localMappingPathSchema).max(128).optional(),
 });
-export const projectFoldersSchema = z.object({
+const projectServerSchema = z.object({
   mount: mountNameSchema,
   activeMapping: z.string().max(120),
   mappings: z.array(folderMappingSchema).max(64),
 });
+export const projectFoldersSchema = projectServerSchema.extend({
+  /** Settings for the other attached servers. Legacy records store only the active server. */
+  otherServers: z.array(projectServerSchema).max(63).optional(),
+}).refine(({ mount, otherServers = [] }) =>
+  new Set([mount, ...otherServers.map((server) => server.mount)]).size === otherServers.length + 1,
+  "Each project server must be unique");
 export type FolderMapping = z.infer<typeof folderMappingSchema>;
 export type ProjectFolders = z.infer<typeof projectFoldersSchema>;
 /** Maximum characters of text written in one call. */
@@ -255,7 +266,8 @@ export const rpcContract = defineRpcContract({
   secrets_set: {
     input: z.object({
       name: mountNameSchema,
-      password: z.string().max(512).nullable(),
+      password: z.string().max(512).nullable().optional(),
+      passphrase: z.string().max(512).nullable().optional(),
     }),
     output: z.object({ hasPassword: z.boolean() }),
   },
@@ -290,6 +302,7 @@ export const rpcContract = defineRpcContract({
       config: configSchema.optional(),
       /** Password for the ad-hoc config: null = none, omitted = saved secret. */
       password: z.string().max(512).nullable().optional(),
+      passphrase: z.string().max(512).nullable().optional(),
     }),
     output: z.object({ ok: z.boolean(), latencyMs: z.number().int().min(0) }),
   },

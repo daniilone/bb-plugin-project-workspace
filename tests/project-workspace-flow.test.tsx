@@ -287,9 +287,9 @@ describe("Project Workspace end to end", () => {
     const disconnectProject = await screen.findByRole("button", { name: "Disconnect" });
     for (const row of unmappedRows) expect(row.classList.contains("bg-orange-500/5")).toBe(true);
     fireEvent.click(disconnectProject);
-    await screen.findByRole("button", { name: "Connect project SSH" });
+    await screen.findByRole("button", { name: "Connect server" });
     for (const row of unmappedRows) expect(row.classList.contains("bg-orange-500/5")).toBe(false);
-    fireEvent.click(screen.getByRole("button", { name: "Connect project SSH" }));
+    fireEvent.click(screen.getByRole("button", { name: "Connect server" }));
     await waitFor(() => {
       for (const row of unmappedRows) expect(row.classList.contains("bg-orange-500/5")).toBe(true);
     });
@@ -693,7 +693,7 @@ describe("Project Workspace end to end", () => {
     expect(document.activeElement).toBe(serverTree);
     fireEvent.click(screen.getByRole("button", { name: "Threads" }));
     fireEvent.click(await screen.findByRole("button", { name: "Project discussion" }));
-    expect(screen.queryByRole("button", { name: "SSH connection" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit server" })).toBeNull();
     expect((await screen.findByTestId("bb-thread-chat")).getAttribute("data-thread-id")).toBe("thr_demo");
 
     // Opening the workspace from the navigation rail sends an empty subPath
@@ -736,12 +736,38 @@ describe("Project Workspace end to end", () => {
     openFileSettings();
     const serverSettings = within(screen.getByRole("group", { name: "Server file settings" }));
     const connection = within(serverSettings.getByRole("group", { name: "Connection" }));
-    expect(connection.getByRole("button", { name: "SSH connection" })).toBeTruthy();
+    expect(connection.getByRole("button", { name: "Edit server" })).toBeTruthy();
     expect(connection.getByRole("button", { name: "Disconnect" })).toBeTruthy();
     const mappingSettings = within(serverSettings.getByRole("group", { name: "Mappings" }));
     expect(mappingSettings.getByRole("combobox", { name: "Folder mapping" })).toBeTruthy();
     expect(mappingSettings.getByRole("button", { name: "Add mapping" })).toBeTruthy();
     expect(mappingSettings.getByRole("button", { name: "Edit mapping" })).toBeTruthy();
+
+    fireEvent.click(connection.getByRole("button", { name: "Add server" }));
+    const serverForm = within(await screen.findByRole("dialog", { name: "Add server" }));
+    const protocol = serverForm.getByLabelText("Protocol");
+    const authentication = serverForm.getByLabelText("Authentication");
+    fireEvent.change(authentication, { target: { value: "key" } });
+    expect(serverForm.getByLabelText("Key path")).toBeTruthy();
+    expect(serverForm.getByLabelText("Passphrase")).toBeTruthy();
+    fireEvent.change(protocol, { target: { value: "ftp" } });
+    expect(serverForm.getByRole<HTMLInputElement>("spinbutton", { name: "Port" }).value).toBe("21");
+    expect(serverForm.getByLabelText("Password")).toBeTruthy();
+    expect(serverForm.queryByLabelText("Key path")).toBeNull();
+    fireEvent.click(serverForm.getByRole("button", { name: "Cancel" }));
+
+    const originalWorkspace = projectSettings.get("proj_main");
+    const savedServers = connection.getByRole("combobox", { name: "Add saved server" });
+    fireEvent.change(savedServers, { target: { value: "unrelated" } });
+    const activeServer = await screen.findByRole<HTMLSelectElement>("combobox", { name: "Active project server" });
+    expect(activeServer.value).toBe("unrelated");
+    expect(mappingSettings.queryByRole("combobox", { name: "Folder mapping" })).toBeNull();
+    expect(projectSettings.get("proj_main")).toMatchObject({ mount: "unrelated", otherServers: [originalWorkspace] });
+    fireEvent.change(activeServer, { target: { value: "prod" } });
+    await waitFor(() => expect(activeServer.value).toBe("prod"));
+    expect(mappingSettings.getByRole("combobox", { name: "Folder mapping" })).toBeTruthy();
+    expect(await screen.findByTitle("Edit server-only.txt")).toBeTruthy();
+
 
     expect(screen.queryByRole("navigation", { name: "Open projects" })).toBeNull();
     const sidebarSlot = renderSlot({ component: WorkspaceSidebar }, { subPath: "project/proj_main" }, options);

@@ -10,6 +10,8 @@ import {
 import { validateConfigList } from "./connection-file";
 import { normalizeRoot } from "./paths";
 
+export type ConnectionOptions = ConnectConfig & { protocol?: "ftp" };
+
 /**
  * Full ssh2 options for one config, with secrets applied. The SSH username
  * always comes from the `user` field — `host` is the host only.
@@ -17,10 +19,14 @@ import { normalizeRoot } from "./paths";
 export function sshConnectConfig(
   config: SshFsConfig,
   secrets: ConfigSecrets,
-): ConnectConfig {
+): ConnectionOptions {
   const user = config.user;
-  if (!user) throw new Error(`No SSH user for "${config.host}" (set "user" in the config)`);
+  if (!user) throw new Error(`No ${config.protocol === "ftp" ? "FTP" : "SSH"} user for "${config.host}" (set "user" in the config)`);
   const secret = secrets[config.name] ?? {};
+
+  if (config.protocol === "ftp") {
+    return { protocol: "ftp", host: config.host, port: config.port ?? 21, username: user, password: secret.password };
+  }
 
   const options: ConnectConfig = {
     host: config.host,
@@ -38,12 +44,14 @@ export function sshConnectConfig(
   // Explicit credentials win: keyPath/password auth, else ssh-agent (the
   // vscode-sshfs default). Mixing agent + password makes ssh2 attempt the
   // agent first and fail confusingly when it holds no matching key.
-  if (config.keyPath) {
+  const auth = config.auth ?? (config.keyPath ? "key" : secret.password ? "password" : "agent");
+  if (auth === "key") {
+    if (!config.keyPath) throw new Error("Private key path is required");
     const path = config.keyPath.replace(/^~(?=\/|\\|$)/, process.env.HOME || homedir());
     if (!existsSync(path)) throw new Error(`Private key not found: ${config.keyPath}`);
     options.privateKey = readFileSync(path);
     if (secret.passphrase) options.passphrase = secret.passphrase;
-  } else if (secret.password) {
+  } else if (auth === "password") {
     options.password = secret.password;
   } else {
     options.agent = process.env.SSH_AUTH_SOCK;

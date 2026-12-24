@@ -23,7 +23,7 @@ import type { ConfigView, SshFsConfig } from "../contract";
 import { DEFAULT_GROUP } from "../contract";
 import { errorMessage } from "./utils";
 
-export type PasswordAction = { kind: "set"; value: string } | { kind: "clear" };
+export type CredentialChanges = { password?: string | null; passphrase?: string | null };
 
 export function ConfigDialog({
   open,
@@ -38,18 +38,22 @@ export function ConfigDialog({
   /** Existing group names offered as suggestions. */
   groups: string[];
   onClose: () => void;
-  onSave: (config: SshFsConfig, passwordAction?: PasswordAction) => Promise<void>;
+  onSave: (config: SshFsConfig, credentials: CredentialChanges) => Promise<void>;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const [name, setName] = useState("");
   const [group, setGroup] = useState(DEFAULT_GROUP);
   const [host, setHost] = useState("");
   const [user, setUser] = useState("");
+  const [protocol, setProtocol] = useState<"ssh" | "ftp">("ssh");
+  const [auth, setAuth] = useState<NonNullable<SshFsConfig["auth"]>>("agent");
   const [port, setPort] = useState("22");
   const [root, setRoot] = useState("/");
   const [keyPath, setKeyPath] = useState("");
   const [password, setPassword] = useState("");
   const [clearPassword, setClearPassword] = useState(false);
+  const [passphrase, setPassphrase] = useState("");
+  const [clearPassphrase, setClearPassphrase] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -57,15 +61,19 @@ export function ConfigDialog({
 
   useEffect(() => {
     if (!open) return;
-    setName(initial?.name ?? "");
+    setName(initial?.label ?? initial?.name ?? "");
     setGroup(initial?.group ?? groups[0] ?? DEFAULT_GROUP);
     setHost(initial?.host ?? "");
     setUser(initial?.user ?? "");
-    setPort(initial?.port === undefined ? "22" : String(initial.port));
+    setProtocol(initial?.protocol ?? "ssh");
+    setAuth(initial?.auth ?? (initial?.keyPath ? "key" : initial?.hasPassword ? "password" : "agent"));
+    setPort(String(initial?.port ?? (initial?.protocol === "ftp" ? 21 : 22)));
     setRoot(initial?.root ?? "/");
     setKeyPath(initial?.keyPath ?? "");
     setPassword("");
     setClearPassword(false);
+    setPassphrase("");
+    setClearPassphrase(false);
     setError(null);
     setSaving(false);
     setTesting(false);
@@ -76,9 +84,13 @@ export function ConfigDialog({
   // form changes so a stale "Connection OK" is never shown for new input.
   useEffect(() => {
     setTestResult(null);
-  }, [name, group, host, user, port, root, keyPath, password, clearPassword]);
+  }, [name, group, host, user, port, root, protocol, auth, keyPath, password, clearPassword, passphrase, clearPassphrase]);
 
-  const hasSavedPassword = initial?.hasPassword === true;
+  const mode = protocol === "ftp" ? "password" : auth;
+  const credentials = (): CredentialChanges => ({
+    ...(mode === "password" && (clearPassword || password !== "") ? { password: clearPassword ? null : password } : {}),
+    ...(mode === "key" && (clearPassphrase || passphrase !== "") ? { passphrase: clearPassphrase ? null : passphrase } : {}),
+  });
 
   const buildConfig = (): SshFsConfig | null => {
     if (name.trim() === "" || name.trim().length > 100) {
@@ -98,19 +110,30 @@ export function ConfigDialog({
       setError("Host is the host only — put the username in the User field");
       return null;
     }
-    const parsedPort = Number.parseInt(port, 10);
+    const parsedPort = Number(port);
     if (port.trim() !== "" && !(Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535)) {
       setError("Port must be a number between 1 and 65535");
       return null;
     }
+    if (user.trim() === "") {
+      setError("User is required");
+      return null;
+    }
+    if (mode === "key" && keyPath.trim() === "") {
+      setError("Key path is required");
+      return null;
+    }
     return {
-      name: name.trim(),
+      name: initial?.name ?? name.trim(),
+      ...(initial && initial.name !== name.trim() ? { label: name.trim() } : {}),
+      protocol,
+      auth: mode,
       group: trimmedGroup,
       host: host.trim(),
       ...(user.trim() === "" ? {} : { user: user.trim() }),
       ...(port.trim() === "" ? {} : { port: parsedPort }),
       root: root.trim() === "" ? "/" : root.trim(),
-      ...(keyPath.trim() === "" ? {} : { keyPath: keyPath.trim() }),
+      ...(mode === "key" ? { keyPath: keyPath.trim() } : {}),
     };
   };
 
@@ -119,13 +142,10 @@ export function ConfigDialog({
     if (saving) return;
     const config = buildConfig();
     if (config === null) return;
-    let passwordAction: PasswordAction | undefined;
-    if (clearPassword) passwordAction = { kind: "clear" };
-    else if (password !== "") passwordAction = { kind: "set", value: password };
     setError(null);
     setSaving(true);
     try {
-      await onSave(config, passwordAction);
+      await onSave(config, credentials());
     } catch (cause) {
       setError(errorMessage(cause));
       setSaving(false);
@@ -143,12 +163,7 @@ export function ConfigDialog({
       const result = await rpc.call("mounts_test", {
         name: config.name,
         config,
-        // null forces "no password"; omitted reuses the saved secret.
-        ...(clearPassword
-          ? { password: null }
-          : password === ""
-            ? {}
-            : { password }),
+        ...credentials(),
       });
       setTestResult({ ok: true, message: `Connection OK (${result.latencyMs} ms)` });
     } catch (cause) {
@@ -162,157 +177,90 @@ export function ConfigDialog({
     <Dialog open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
       <DialogContent className="max-h-[85vh] w-full max-w-md overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>{initial === null ? "Add SSH FS config" : `Edit ${initial.name}`}</DialogTitle>
-          <DialogDescription>
-            Mount a remote directory over SSH. File paths in the browser are
-            relative to the root below.
-          </DialogDescription>
+          <DialogTitle>{initial === null ? "Add server" : "Edit server"}</DialogTitle>
+          <DialogDescription>Configure access to a remote directory.</DialogDescription>
         </DialogHeader>
         <form onSubmit={submit} className="space-y-4">
-          <div className="space-y-2.5">
-            <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-              Connection
-            </p>
-            <div className="space-y-1.5">
+          <div className="space-y-1.5">
+            <Label htmlFor="cfg-name">Name</Label>
+            <Input id="cfg-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="Production" />
+          </div>
+          <div className="grid grid-cols-[minmax(0,1fr)_5.5rem] gap-3">
+            <div className="min-w-0 space-y-1.5">
               <Label htmlFor="cfg-host">Host</Label>
-              <Input
-                id="cfg-host"
-                value={host}
-                onChange={(event) => setHost(event.target.value)}
-                placeholder="10.0.0.5 or my-server.local"
-                autoComplete="off"
-              />
-            </div>
-            <div className="grid grid-cols-[minmax(0,1fr)_5.5rem] gap-3">
-              <div className="min-w-0 space-y-1.5">
-                <Label htmlFor="cfg-user">User</Label>
-                <Input
-                  id="cfg-user"
-                  value={user}
-                  onChange={(event) => setUser(event.target.value)}
-                  placeholder="deploy"
-                  autoComplete="off"
-                />
-              </div>
-              <div className="min-w-0 space-y-1.5">
-                <Label htmlFor="cfg-port">Port</Label>
-                <Input
-                  id="cfg-port"
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={port}
-                  onChange={(event) => setPort(event.target.value)}
-                />
-              </div>
+              <Input id="cfg-host" value={host} onChange={(event) => setHost(event.target.value)} placeholder="server.example.com" autoComplete="off" />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="cfg-name">Name</Label>
-              <Input
-                id="cfg-name"
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-                placeholder="prod"
-                autoComplete="off"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="cfg-group">Group</Label>
-              <Input
-                id="cfg-group"
-                list="cfg-group-options"
-                value={group}
-                onChange={(event) => setGroup(event.target.value)}
-                placeholder="SIT or DEV"
-                autoComplete="off"
-              />
-              <datalist id="cfg-group-options">
-                {groups.map((option) => (
-                  <option key={option} value={option} />
-                ))}
-              </datalist>
-              <p className="text-[11px] leading-relaxed text-muted-foreground">
-                Connections with the same group are listed together in the sidebar.
-              </p>
+              <Label htmlFor="cfg-port">Port</Label>
+              <Input id="cfg-port" type="number" min={1} max={65535} value={port} onChange={(event) => setPort(event.target.value)} />
             </div>
           </div>
-
-          <div className="space-y-2.5">
-            <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-              Mount
-            </p>
-            <div className="space-y-1.5">
-              <Label htmlFor="cfg-root">Root (mounted directory)</Label>
-              <Input
-                id="cfg-root"
-                value={root}
-                onChange={(event) => setRoot(event.target.value)}
-                placeholder="/srv/app or ~/code"
-                autoComplete="off"
-              />
-              <p className="text-[11px] leading-relaxed text-muted-foreground">
-                File paths in the browser are relative to this directory.
-              </p>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="min-w-0 space-y-1.5">
+              <Label htmlFor="cfg-protocol">Protocol</Label>
+              <select id="cfg-protocol" className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm" value={protocol} onChange={(event) => {
+                const next = event.target.value as typeof protocol;
+                if (port === (protocol === "ftp" ? "21" : "22")) setPort(next === "ftp" ? "21" : "22");
+                setProtocol(next);
+              }}>
+                <option value="ssh">SSH / SFTP</option>
+                <option value="ftp">FTP</option>
+              </select>
             </div>
+            <div className="min-w-0 space-y-1.5">
+              <Label htmlFor="cfg-auth">Authentication</Label>
+              <select id="cfg-auth" className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm" disabled={protocol === "ftp"} value={mode}
+                onChange={(event) => setAuth(event.target.value as typeof auth)}>
+                <option value="password">Password</option>
+                {protocol === "ssh" && <option value="key">Private key</option>}
+                {protocol === "ssh" && <option value="agent">SSH agent</option>}
+              </select>
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="cfg-user">User</Label>
+            <Input id="cfg-user" value={user} onChange={(event) => setUser(event.target.value)} autoComplete="off" />
+          </div>
+          {mode === "key" && (
             <div className="space-y-1.5">
               <Label htmlFor="cfg-key">Key path</Label>
-              <Input
-                id="cfg-key"
-                value={keyPath}
-                onChange={(event) => setKeyPath(event.target.value)}
-                placeholder="~/.ssh/id_ed25519 (optional)"
-                autoComplete="off"
-              />
+              <Input id="cfg-key" value={keyPath} onChange={(event) => setKeyPath(event.target.value)} placeholder="~/.ssh/id_ed25519" autoComplete="off" />
             </div>
-          </div>
-
-          <div className="space-y-2.5">
-            <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-              Authentication
-            </p>
-            <div className="space-y-1.5">
-              <div className="flex min-h-5 items-center justify-between gap-2">
-                <Label htmlFor="cfg-password">Password</Label>
-                {hasSavedPassword ? (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 px-1.5 text-xs text-muted-foreground"
-                    onClick={() => {
-                      setClearPassword(true);
-                      setPassword("");
-                    }}
-                  >
-                    Clear saved password
-                  </Button>
-                ) : null}
+          )}
+          {mode !== "agent" && (() => {
+            const keyMode = mode === "key";
+            const id = keyMode ? "cfg-passphrase" : "cfg-password";
+            const label = keyMode ? "Passphrase" : "Password";
+            const saved = keyMode ? initial?.hasPassphrase : initial?.hasPassword;
+            const cleared = keyMode ? clearPassphrase : clearPassword;
+            const setCleared = keyMode ? setClearPassphrase : setClearPassword;
+            const setValue = keyMode ? setPassphrase : setPassword;
+            return (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <Label htmlFor={id}>{label}</Label>
+                  {saved && <Button type="button" variant="ghost" size="sm" className="h-6 text-xs" onClick={() => {
+                    setCleared(!cleared);
+                    setValue("");
+                  }}>{cleared ? "Keep saved credential" : `Clear saved ${label.toLowerCase()}`}</Button>}
+                </div>
+                <Input id={id} type="password" value={keyMode ? passphrase : password} onChange={(event) => {
+                  setValue(event.target.value);
+                  setCleared(false);
+                }} placeholder={saved && !cleared ? "Leave blank to keep the saved value" : undefined} autoComplete="new-password" />
               </div>
-              <Input
-                id="cfg-password"
-                type="password"
-                value={password}
-                onChange={(event) => {
-                  setPassword(event.target.value);
-                  setClearPassword(false);
-                }}
-                placeholder={
-                  hasSavedPassword
-                    ? "Password saved — leave blank to keep it"
-                    : "Server password (optional)"
-                }
-                autoComplete="new-password"
-              />
-              {hasSavedPassword && clearPassword ? (
-                <p className="text-xs text-muted-foreground">
-                  The saved password will be removed on save.
-                </p>
-              ) : (
-                <p className="text-[11px] leading-relaxed text-muted-foreground">
-                  Stored server-side; never written to the config or browser storage.
-                </p>
-              )}
-            </div>
+            );
+          })()}
+          <div className="space-y-1.5">
+            <Label htmlFor="cfg-root">Root directory</Label>
+            <Input id="cfg-root" value={root} onChange={(event) => setRoot(event.target.value)} placeholder="/srv/app or ~/code" />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="cfg-group">Group</Label>
+            <Input id="cfg-group" list="cfg-group-options" value={group} onChange={(event) => setGroup(event.target.value)} autoComplete="off" />
+            <datalist id="cfg-group-options">
+              {groups.map((option) => <option key={option} value={option} />)}
+            </datalist>
           </div>
 
           {error === null ? null : (

@@ -70,9 +70,9 @@ import type { EditorRevealTarget } from "./code-editor";
 import type { FileSearchMatch, FileSearchOptions, FileSearchResult } from "../lib/file-search-contract";
 import { isWindowsProjectPath, openProjectFile, projectFolderHandle, validProjectEntryName, type ProjectFolderHandle } from "./project-files";
 import { comparisonLabels, isExcluded, mappingsInRepository, matchMapping, setComparisonExcluded, useMappedComparison, type RemoteListing, type VisibleComparisonEntry } from "./compare-files";
-import { FolderMappingDialog, mappingPath, mappingRelative, projectWorkspace, readProjectBindings, storeProjectBindings, type FolderMapping } from "./project-folders";
+import { activateProjectServer, FolderMappingDialog, mappingPath, mappingRelative, projectWorkspace, readProjectBindings, storeProjectBindings, type FolderMapping } from "./project-folders";
 import { RemoteBrowser, type RemoteFileActions, type RemoteSelection } from "./remote-browser";
-import { ConfigDialog, type PasswordAction } from "./config-dialog";
+import { ConfigDialog, type CredentialChanges } from "./config-dialog";
 import { ConfirmDialog } from "./confirm-dialog";
 import { EmptyState, LoadingState } from "./empty-state";
 import { ImportDialog } from "./import-dialog";
@@ -332,6 +332,8 @@ export function SshFsPage({
   const [projectTool, setProjectTool] = useState<{ kind: "terminal"; mount: string; path: string; name: string } | null>(null);
   const [bindings, setBindings] = useState(readProjectBindings);
   const workspaceWrites = useRef(new Map<string, number>());
+  const workspaceWritePending = useRef(false);
+  const [savingWorkspace, setSavingWorkspace] = useState(false);
   const [mappingToDelete, setMappingToDelete] = useState<{ projectId: string; id: string; name: string }>();
   const [mappingDialog, setMappingDialog] = useState<"add" | "edit" | null>(null);
   const [comparisonRuleSaving, setComparisonRuleSaving] = useState(false);
@@ -373,7 +375,12 @@ export function SshFsPage({
   const [remoteRefresh, setRemoteRefresh] = useState(0);
   const binding = fileProject === "" ? undefined : bindings[fileProject];
   const mapping = binding?.mappings.find((entry) => entry.id === binding.activeMapping);
-  const projectCwd = projectFolders.server ?? "";
+  const projectServerFolderKey = `server:${binding?.mount ?? ""}`;
+  const projectCwd = projectFolders[projectServerFolderKey] ?? (binding?.otherServers === undefined ? projectFolders.server : undefined) ?? "";
+  useEffect(() => {
+    setRemoteEntries([]);
+    setFileSearch((current) => current?.side === "server" ? undefined : current);
+  }, [binding?.mount]);
   const getProjectCwd = useCallback(() => projectCwd, [projectCwd]);
   const checkoutMappings = useMemo(() => [...binding?.mappings ?? []].sort(
     (a, b) => Number(b.id === binding?.activeMapping) - Number(a.id === binding?.activeMapping),
@@ -532,13 +539,19 @@ export function SshFsPage({
   }, [pluginId, fileProject, cacheWorkspace]);
 
   const persistWorkspace = async (id: string, workspace: ProjectFolders) => {
-    const version = (workspaceWrites.current.get(id) ?? 0) + 1;
-    workspaceWrites.current.set(id, version);
-    const result = await projectWorkspace(pluginId, id, workspace);
-    if (result === null) throw new Error("The server did not save the workspace.");
-    if (workspaceWrites.current.get(id) !== version) return;
-    cacheWorkspace(id, result);
-    return result;
+    if (workspaceWritePending.current) throw new Error("Project settings are already being saved.");
+    workspaceWritePending.current = true;
+    setSavingWorkspace(true);
+    workspaceWrites.current.set(id, (workspaceWrites.current.get(id) ?? 0) + 1);
+    try {
+      const result = await projectWorkspace(pluginId, id, workspace);
+      if (result === null) throw new Error("The server did not save the workspace.");
+      cacheWorkspace(id, result);
+      return result;
+    } finally {
+      workspaceWritePending.current = false;
+      setSavingWorkspace(false);
+    }
   };
 
   const [selected, setSelected] = useState<string | null>(null);
@@ -890,7 +903,19 @@ export function SshFsPage({
     rememberSeconds > 0 &&
     selectedSession?.lastConnectedAt != null &&
     selectedSession.lastConnectedAt >= Date.now() - rememberSeconds * 1000;
-  const workspaceConfigs = configs?.filter((config) => config.name === binding?.mount) ?? null;
+  const attachedMounts = binding === undefined ? [] : [binding.mount, ...binding.otherServers?.map(({ mount }) => mount) ?? []];
+  const availableConfigs = configs?.filter((config) => !attachedMounts.includes(config.name)) ?? [];
+  const workspaceConfigs = selectedConfig === null ? [] : [selectedConfig];
+
+  const chooseServer = async (name: string) => {
+    if (name === "" || name === activeMount || workspaceWritePending.current) return;
+    try {
+      if (binding?.otherServers === undefined && activeMount && projectCwd) changeFolder(projectServerFolderKey, projectCwd);
+      await persistWorkspace(fileProject, activateProjectServer(binding, name));
+    } catch (cause) {
+      toast.error(errorMessage(cause));
+    }
+  };
 
   // Pointer-driven resize of the mounts panel (clamped, no layout thrash).
   const onResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -971,7 +996,7 @@ export function SshFsPage({
     }
   };
 
-  const saveConfig = async (config: SshFsConfig, passwordAction?: PasswordAction) => {
+  const saveConfig = async (config: SshFsConfig, credentials: CredentialChanges) => {
     if (configs === null) throw new Error("Configs not loaded yet");
     const exists = configs.some((candidate) => candidate.name === config.name);
     if (configDialog?.mode === "add" && exists) throw new Error("A connection with this name already exists.");
@@ -982,18 +1007,12 @@ export function SshFsPage({
     );
     if (!exists) next.push({ ...config, connected: false, hasPassword: false });
     await rpc.call("configs_save", { configs: next.map(stripConnected) });
-    if (passwordAction !== undefined) {
-      await rpc.call("secrets_set", {
-        name: config.name,
-        password: passwordAction.kind === "set" ? passwordAction.value : null,
-      });
+    if (credentials.password !== undefined || credentials.passphrase !== undefined) {
+      await rpc.call("secrets_set", { name: config.name, ...credentials });
     }
-    if (fileProject !== "") {
-      await persistWorkspace(fileProject, {
-        mappings: binding?.mappings ?? [],
-        activeMapping: binding?.activeMapping ?? "",
-        mount: config.name,
-      });
+    if (fileProject !== "" && configDialog?.mode === "add") {
+      if (binding?.otherServers === undefined && activeMount && projectCwd) changeFolder(projectServerFolderKey, projectCwd);
+      await persistWorkspace(fileProject, activateProjectServer(binding, config.name));
     }
     toast.success(exists ? `Saved ${config.name}` : `Added ${config.name}`);
     setConfigDialog(null);
@@ -1089,13 +1108,13 @@ export function SshFsPage({
   const saveMapping = async (mount: string, next: FolderMapping) => {
     const mappings = binding?.mappings ?? [];
     const saved = await persistWorkspace(fileProject, {
-      mount,
+      ...activateProjectServer(binding, mount),
       activeMapping: next.id,
       mappings: mappings.some((entry) => entry.id === next.id)
         ? mappings.map((entry) => entry.id === next.id ? next : entry)
         : [...mappings, next],
     });
-    if (saved !== undefined) openMappedLocalFolder(saved);
+    openMappedLocalFolder(saved);
     setFilesRefresh((value) => value + 1);
   };
 
@@ -1103,7 +1122,7 @@ export function SshFsPage({
     if (binding === undefined || id === binding.activeMapping) return;
     try {
       const saved = await persistWorkspace(fileProject, { ...binding, activeMapping: id });
-      if (saved !== undefined) openMappedLocalFolder(saved);
+      openMappedLocalFolder(saved);
     } catch (cause) {
       toast.error(errorMessage(cause));
     }
@@ -1301,7 +1320,7 @@ export function SshFsPage({
   };
 
   const downloadMappedSelection = async (targets: MappedDownloadTarget[]) => {
-    if (!selectedConfig?.connected || comparisonRoot === null || location === undefined) throw new Error("The project or its SSH connection is unavailable.");
+    if (!selectedConfig?.connected || comparisonRoot === null || location === undefined) throw new Error("The project or its server is unavailable.");
     const root = comparisonRoot;
     const windows = isWindowsProjectPath(location.rootPath);
     const mountName = selectedConfig.name;
@@ -1396,7 +1415,7 @@ export function SshFsPage({
 
   const uploadRemoteSelection = async (selection: RemoteSelection[]) => {
     if (!selectedConfig?.connected || comparisonRoot === null || location === undefined) {
-      throw new Error("The project or its SSH connection is unavailable.");
+      throw new Error("The project or its server is unavailable.");
     }
     const root = comparisonRoot;
     const files: SelectedLocalFile[] = [];
@@ -1443,7 +1462,7 @@ export function SshFsPage({
   };
 
   const uploadLocalFiles = async (selection: SelectedLocalFile[], emptyFolders: string[] = []) => {
-    if (!selectedConfig?.connected) throw new Error("Connect the SSH connection before uploading.");
+    if (!selectedConfig?.connected) throw new Error("Connect the server before uploading.");
     const mountName = selectedConfig.name;
     const fallback = fileProject === "" ? getMountCwd(mountName) : getProjectCwd();
     for (const path of emptyFolders) {
@@ -1468,7 +1487,7 @@ export function SshFsPage({
   };
 
   const uploadProjectFiles = async (location: GitFileLocation, paths: string[]) => {
-    if (!selectedConfig?.connected) throw new Error("Connect the project's SSH connection before uploading.");
+    if (!selectedConfig?.connected) throw new Error("Connect the project's server before uploading.");
     const mountName = selectedConfig.name;
     const prefix = repositoryPrefix(location);
     const targets = paths.map((path) => {
@@ -1537,7 +1556,7 @@ export function SshFsPage({
     onSetEditorOpen: setGitEditorOpen,
     onOpenFile: isProjectBuiltInTabActive("files") ? openGitWorkingFile : undefined,
     onUpload: selectedConfig?.connected ? uploadProjectFiles : undefined,
-    onSshTerminal: selectedConfig?.connected && mapping !== undefined ? () => setProjectTool({
+    onSshTerminal: selectedConfig?.connected && selectedConfig.protocol !== "ftp" && mapping !== undefined ? () => setProjectTool({
       kind: "terminal", mount: selectedConfig.name, path: mapping.remoteRoot || ".", name: "Git terminal",
     }) : undefined,
   });
@@ -1668,6 +1687,16 @@ export function SshFsPage({
                   <Icon name="Search" className="size-4" aria-hidden="true" />
                 </Button>
               )}
+              {attachedMounts.length > 1 && (
+                <select aria-label="Active project server" value={activeMount} disabled={savingWorkspace || comparisonRuleSaving}
+                  className="h-6 min-w-0 max-w-32 rounded-md border border-input bg-background px-1.5 text-xs pointer-coarse:h-9"
+                  onChange={(event) => void chooseServer(event.target.value)}>
+                  {attachedMounts.map((name) => {
+                    const config = configs?.find((candidate) => candidate.name === name);
+                    return <option key={name} value={name}>{config?.label ?? name}{config?.protocol === "ftp" ? " (FTP)" : ""}</option>;
+                  })}
+                </select>
+              )}
               {compact && activeFile !== undefined && (
                 <Button
                   type="button"
@@ -1689,10 +1718,20 @@ export function SshFsPage({
                   <div className="absolute inset-x-1 top-full z-40 space-y-2 rounded-md border border-border bg-popover p-2 shadow-md">
                     <div role="group" aria-label="Server file settings" className="flex min-w-0 flex-col gap-2 py-1">
                       <div role="group" aria-label="Connection" className="flex flex-wrap items-center gap-1">
-                        <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" onClick={() => setConfigDialog(selectedConfig === null ? { mode: "add" } : { mode: "edit", config: selectedConfig })}>SSH connection</Button>
+                        <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={savingWorkspace || comparisonRuleSaving} onClick={() => setConfigDialog({ mode: "add" })}>Add server</Button>
+                        {availableConfigs.length > 0 && (
+                          <select aria-label="Add saved server" value="" disabled={savingWorkspace || comparisonRuleSaving}
+                            className="h-6 min-w-0 max-w-48 rounded-md border border-input bg-background px-1.5 text-xs pointer-coarse:h-9"
+                            onChange={(event) => void chooseServer(event.target.value)}>
+                            <option value="">Add saved server</option>
+                            {availableConfigs.map((config) => <option key={config.name} value={config.name}>{config.label ?? config.name}{config.protocol === "ftp" ? " (FTP)" : ""}</option>)}
+                          </select>
+                        )}
                         {selectedConfig !== null && (
                           <>
-                            <span className="max-w-32 truncate text-muted-foreground" title={selectedConfig.host}>{selectedConfig.host}</span>
+                            <Button variant="ghost" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={savingWorkspace}
+                              onClick={() => setConfigDialog({ mode: "edit", config: selectedConfig })}>Edit server</Button>
+                            <span className="max-w-32 truncate text-muted-foreground" title={selectedConfig.host}>{selectedConfig.label ?? selectedConfig.name}</span>
                             <Button variant="ghost" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={busyName === selectedConfig.name} onClick={() => void (selectedConfig.connected ? disconnect(selectedConfig.name) : connect(selectedConfig.name))}>
                               {selectedConfig.connected ? "Disconnect" : "Connect"}
                             </Button>
@@ -1703,16 +1742,16 @@ export function SshFsPage({
                         {binding !== undefined && binding.mappings.length > 0 && (
                           <label className="flex items-center gap-1.5">
                             Mapping
-                            <select aria-label="Folder mapping" disabled={comparisonRuleSaving} value={mapping?.id ?? ""} onChange={(event) => void chooseMapping(event.target.value)} className="h-6 min-w-0 max-w-32 rounded-md border border-input bg-background px-1.5 text-xs pointer-coarse:h-9">
+                            <select aria-label="Folder mapping" disabled={savingWorkspace || comparisonRuleSaving} value={mapping?.id ?? ""} onChange={(event) => void chooseMapping(event.target.value)} className="h-6 min-w-0 max-w-32 rounded-md border border-input bg-background px-1.5 text-xs pointer-coarse:h-9">
                               {binding.mappings.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
                             </select>
                           </label>
                         )}
-                        <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={selectedConfig === null || comparisonRuleSaving} onClick={() => setMappingDialog("add")}>Add mapping</Button>
-                        {mapping !== undefined && <Button variant="ghost" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={comparisonRuleSaving} onClick={() => setMappingDialog("edit")}>Edit mapping</Button>}
+                        <Button variant="outline" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={selectedConfig === null || savingWorkspace || comparisonRuleSaving} onClick={() => setMappingDialog("add")}>Add mapping</Button>
+                        {mapping !== undefined && <Button variant="ghost" size="sm" className="h-6 px-2 text-xs pointer-coarse:h-9" disabled={savingWorkspace || comparisonRuleSaving} onClick={() => setMappingDialog("edit")}>Edit mapping</Button>}
                         {mapping !== undefined && (
                           <Button variant="ghost" size="sm" className="h-6 px-2 text-xs text-destructive pointer-coarse:h-9"
-                            disabled={comparisonRuleSaving} onClick={() => setMappingToDelete({ projectId: fileProject, id: mapping.id, name: mapping.name })}>
+                            disabled={savingWorkspace || comparisonRuleSaving} onClick={() => setMappingToDelete({ projectId: fileProject, id: mapping.id, name: mapping.name })}>
                             Delete mapping
                           </Button>
                         )}
@@ -1771,7 +1810,7 @@ export function SshFsPage({
               mappings={mappings}
               statuses={statuses.local}
               onCheckStatuses={canCheck ? (paths) => checkPaths("local", paths) : undefined}
-              comparisonRuleSaving={comparisonRuleSaving}
+              comparisonRuleSaving={savingWorkspace || comparisonRuleSaving}
               onSetComparisonExcluded={fileProject === "" ? undefined : (paths, excluded) => void updateComparisonRule("local", paths, excluded)}
               onFindInFiles={fileProject === "" ? undefined : (path) => openFileSearch("local", path)}
               onOpenFile={(file, path) => openLocalFile(path, file, "local")}
@@ -1797,14 +1836,14 @@ export function SshFsPage({
                   icon="FolderOpen"
                   title={
                     selectedConfig === null
-                      ? fileProject === "" ? "No mount selected" : "Set up project SSH"
+                      ? fileProject === "" ? "No mount selected" : "Set up a project server"
                       : selectedWillReconnect
                         ? `Reconnecting to ${selectedConfig.name}…`
                         : "Mount not connected"
                   }
                   description={
                     selectedConfig === null
-                      ? fileProject !== "" ? "Configure this project's SSH connection to browse its server files." : `Pick a mount to browse its files${
+                      ? fileProject !== "" ? "Add a server to browse its files." : `Pick a mount to browse its files${
                           subPath === "" ? "" : ` (subPath: ${subPath})`
                         }.`
                       : selectedWillReconnect
@@ -1813,10 +1852,10 @@ export function SshFsPage({
                   }
                   className="h-full"
                   action={fileProject !== "" && selectedConfig === null ? (
-                    <Button variant="outline" size="sm" onClick={() => setConfigDialog({ mode: "add" })}>Set up SSH connection</Button>
+                    <Button variant="outline" size="sm" onClick={() => setConfigDialog({ mode: "add" })}>Add server</Button>
                   ) : fileProject !== "" && selectedConfig !== null && !selectedWillReconnect ? (
                     <Button variant="outline" size="sm" disabled={busyName === selectedConfig.name} onClick={() => void connect(selectedConfig.name)}>
-                      Connect project SSH
+                      Connect server
                     </Button>
                   ) : undefined}
                 />
@@ -1834,12 +1873,12 @@ export function SshFsPage({
                   initialPath={fileProject === "" ? getMountCwd(selectedConfig.name) : projectCwd}
                   onCwdChange={(cwd) => {
                     if (fileProject === "") setMountCwd(selectedConfig.name, cwd);
-                    else changeFolder("server", cwd);
+                    else changeFolder(projectServerFolderKey, cwd);
                   }}
                   mappings={mappings}
                   onVisibleEntries={fileProject === "" || fileSide === "hybrid" ? undefined : setRemoteEntries}
                   onFindInFiles={fileProject === "" ? undefined : (path) => openFileSearch("server", path)}
-                  comparisonRuleSaving={comparisonRuleSaving}
+                  comparisonRuleSaving={savingWorkspace || comparisonRuleSaving}
                   onSetComparisonExcluded={fileProject === "" ? undefined : (paths, excluded) => void updateComparisonRule("remote", paths, excluded)}
                   projectId={fileProject || undefined}
                   isEditorOpen={(mount, path) => projectTabs.some(({ target }) => target.server?.mount === mount && target.server.path === path)}
@@ -2013,8 +2052,8 @@ export function SshFsPage({
             currentFolder: projectCwd,
             mappingFolder: mapping?.remoteRoot,
             presets: mappings.flatMap(({ name, remoteRoot }) => remoteRoot ? [{ label: name, path: remoteRoot }] : []),
-            readFolders: selectedConfig?.connected && mount ? readServerSearchFolders : undefined,
-            unavailable: selectedConfig?.connected ? undefined : "Connect an SSH server to search its files.",
+            readFolders: selectedConfig?.connected && selectedConfig.protocol !== "ftp" && mount ? readServerSearchFolders : undefined,
+            unavailable: selectedConfig?.protocol === "ftp" ? "Server content search requires an SSH connection." : selectedConfig?.connected ? undefined : "Connect an SSH server to search its files.",
           },
         }}
         onClose={() => setFileSearch(undefined)}
@@ -2324,7 +2363,7 @@ function TransferStatusRow({ job }: { job: TransferView }) {
 }
 
 function stripConnected(config: ConfigView): SshFsConfig {
-  const { connected: _connected, connectionState: _connectionState, hasPassword: _hasPassword, resolvedRoot: _resolvedRoot, ...rest } = config;
+  const { connected: _connected, connectionState: _connectionState, hasPassword: _hasPassword, hasPassphrase: _hasPassphrase, resolvedRoot: _resolvedRoot, ...rest } = config;
   return rest;
 }
 

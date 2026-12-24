@@ -357,13 +357,9 @@ describe("end-to-end over a real SSH transport", () => {
     const content = Buffer.alloc(130_000, 0xd3);
     writeFileSync(join(server.home, "compare.bin"), content);
     const config = { name: "smoke", host: "127.0.0.1", user: USER, port: server.port, root: server.home };
-    const { bb, harness } = createFakePluginHost({
-      pluginId: "project-workspace",
-      settings: {
-        configs: JSON.stringify([config]),
-        secrets: JSON.stringify({ smoke: { password: PASSWORD } }),
-      },
-    });
+    const { bb, harness } = createFakePluginHost({ pluginId: "project-workspace" });
+    await bb.storage.kv.set("ssh-configs", [config]);
+    await bb.storage.kv.set("ssh-secrets", { smoke: { password: PASSWORD } });
     await plugin(bb);
     try {
       const response = await harness.behavior.fetchHttp("GET", "/download?mount=smoke&path=compare.bin&fingerprint=true");
@@ -381,13 +377,9 @@ describe("end-to-end over a real SSH transport", () => {
     writeFileSync(destination, "previous version", { mode: 0o600 });
     const originalPermissions = (await stat(destination)).mode & 0o777;
     const config = { name: "smoke", host: "127.0.0.1", user: USER, port: server.port, root: server.home };
-    const { bb, harness } = createFakePluginHost({
-      pluginId: "project-workspace",
-      settings: {
-        configs: JSON.stringify([config]),
-        secrets: JSON.stringify({ smoke: { password: PASSWORD } }),
-      },
-    });
+    const { bb, harness } = createFakePluginHost({ pluginId: "project-workspace" });
+    await bb.storage.kv.set("ssh-configs", [config]);
+    await bb.storage.kv.set("ssh-secrets", { smoke: { password: PASSWORD } });
     await plugin(bb);
     const base = "/upload?mount=smoke&path=project.txt&staging=365dae90-65b9-4c23-b3d2-1c87324068a7";
     const send = (extra: string, content: string) => harness.behavior.fetchHttp("POST", base + extra, {

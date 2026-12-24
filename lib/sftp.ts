@@ -6,6 +6,8 @@
 // an in-flight call is never cut off by the idle timer.
 import { createHash } from "node:crypto";
 import { Client, type ConnectConfig, type SFTPWrapper, type Stats } from "ssh2";
+import type { ConnectionOptions } from "./config";
+import { connectFtpSession } from "./ftp";
 import type { Readable } from "node:stream";
 import { kindFromMode, sortEntries } from "./paths";
 import type { FsEntry, SshFsConfig } from "../contract";
@@ -560,7 +562,7 @@ interface Mount {
   closed: boolean;
 }
 
-type ConnectSession = (options: ConnectConfig) => Promise<SftpSession>;
+type ConnectSession = (options: ConnectionOptions) => Promise<SftpSession>;
 
 /** One open shell (PTY) channel, tracked by the manager. */
 interface ShellEntry {
@@ -571,6 +573,7 @@ interface ShellEntry {
 
 /** Real ssh2-backed session factory (also used by the smoke test). */
 export const connectSession: ConnectSession = async (options) => {
+  if (options.protocol === "ftp") return connectFtpSession(options);
   const client = await connectClient(options);
   try {
     const sftp = await openSftp(client);
@@ -585,7 +588,7 @@ export type ConnectionState = "disconnected" | "connecting" | "connected" | "rec
 type Control = { state: ConnectionState; generation: number; auto: boolean; fingerprint: string; promise?: Promise<Mount>; timer?: ReturnType<typeof setTimeout>; recovery?: Promise<Mount>; resolve?: (mount: Mount) => void; reject?: (error: Error) => void; attempt: number };
 
 export interface SftpManagerOptions {
-  resolveConnect?: (name: string) => Promise<{ config: SshFsConfig; connectOptions: ConnectConfig } | null>;
+  resolveConnect?: (name: string) => Promise<{ config: SshFsConfig; connectOptions: ConnectionOptions } | null>;
   onStateChange?: (name: string, state: ConnectionState, reason?: string) => void;
   reconnectDelays?: number[];
   reconnectJitter?: number;
@@ -618,11 +621,11 @@ export class SftpManager {
     c.state = state;
     this.options.onStateChange?.(name, state, reason);
   }
-  private fingerprint(config: SshFsConfig, options: ConnectConfig): string {
-    return createHash("sha256").update(JSON.stringify([config.host, config.port, config.user, config.root, config.keyPath, options.host, options.port, options.username, options.password, options.passphrase, options.privateKey, options.agent])).digest("hex");
+  private fingerprint(config: SshFsConfig, options: ConnectionOptions): string {
+    return createHash("sha256").update(JSON.stringify([options.protocol, config.host, config.port, config.user, config.root, config.keyPath, options.host, options.port, options.username, options.password, options.passphrase, options.privateKey, options.agent])).digest("hex");
   }
   /** Invalidate a connection if its connection settings or credentials changed. */
-  reconcile(name: string, config: SshFsConfig | null, options?: ConnectConfig): void {
+  reconcile(name: string, config: SshFsConfig | null, options?: ConnectionOptions): void {
     const c = this.controls.get(name);
     if (c && (!config || !options || c.fingerprint !== this.fingerprint(config, options))) void this.disconnect(name);
   }
@@ -708,7 +711,7 @@ export class SftpManager {
   async withSession<T>(
     name: string,
     config: SshFsConfig,
-    connectOptions: ConnectConfig,
+    connectOptions: ConnectionOptions,
     fn: (session: SftpSession, root: string) => Promise<T>,
     options: { retry?: "read" } = {},
   ): Promise<T> {
@@ -760,7 +763,7 @@ export class SftpManager {
   async lease(
     name: string,
     config: SshFsConfig,
-    connectOptions: ConnectConfig,
+    connectOptions: ConnectionOptions,
   ): Promise<{ session: SftpSession; root: string; release(): void }> {
     const mount = await this.ensureConnected(name, config, connectOptions);
     mount.leases += 1;
@@ -778,7 +781,7 @@ export class SftpManager {
     };
   }
 
-  private async ensureConnected(name: string, config: SshFsConfig, connectOptions: ConnectConfig, reconnect = false, auto = true): Promise<Mount> {
+  private async ensureConnected(name: string, config: SshFsConfig, connectOptions: ConnectionOptions, reconnect = false, auto = true): Promise<Mount> {
     const c = this.control(name);
     const fingerprint = this.fingerprint(config, connectOptions);
     if (c.fingerprint && c.fingerprint !== fingerprint) { this.cancel(name, "config changed"); this.controls.set(name, c); }
@@ -812,7 +815,7 @@ export class SftpManager {
   private async open(
     name: string,
     config: SshFsConfig,
-    connectOptions: ConnectConfig,
+    connectOptions: ConnectionOptions,
   ): Promise<Mount> {
     let session: SftpSession;
     try {
@@ -864,7 +867,7 @@ export class SftpManager {
   async connect(
     name: string,
     config: SshFsConfig,
-    connectOptions: ConnectConfig,
+    connectOptions: ConnectionOptions,
     options: { autoReconnect?: boolean } = {},
   ): Promise<MountInfo> {
     const mount = await this.ensureConnected(name, config, connectOptions, false, options.autoReconnect !== false);
@@ -885,7 +888,7 @@ export class SftpManager {
   async openShell(
     name: string,
     config: SshFsConfig,
-    connectOptions: ConnectConfig,
+    connectOptions: ConnectionOptions,
     cols: number,
     rows: number,
   ): Promise<{ channel: ShellChannel; root: string }> {
